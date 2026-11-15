@@ -71,8 +71,9 @@ A policy using every provider lives in [`zks.policy.example.json`](./zks.policy.
 | `init --detect` (1.0.0) | reads `.env.example`, `vercel.json`, `railway.toml`, `netlify.toml`, `docker-compose.yml` and drafts a `zks.policy.json` with targets and variables already wired | [Quick start](#quick-start) |
 | Capture recipes (1.0.0) | 8 recipes (`hostgator`, `cpanel`, `github`, `vercel`, `railway`, `supabase`, `netlify`, `cloudflare`) for `zks capture login --recipe NAME` | [Login](#login-capture-login) |
 | Shell completions (1.0.0) | `zks completions <bash|zsh|fish>` prints a completion script to source in your shell | [Commands](#commands) |
+| `zks mcp` (2.0.0) | A stdio MCP server exposing zks as tools (`zks_version`, `zks_init`, `zks_validate`, `zks_plan`, `zks_inventory`, `zks_where`, `zks_auth_status`, `zks_audit_list`, `zks_audit_verify`, `zks_doctor`, `zks_capture_recipes`); `zks_apply`, `zks_rotate` and `zks capture` return `not_approved` because the server has no GUI dialog | [MCP](#mcp) |
 
-Planned next (not built yet): a Playwright/Chrome capture backend, capture inside modals and shadow DOM, a `zks mcp` stdio server so any agent can call `plan`/`apply`/`capture` without a shell, and more sinks (Cloudflare Workers, Fly.io, Render, Heroku, GCP Secret Manager). Tracked in [`odd/tasks/zks-v2.md`](./odd/tasks/zks-v2.md).
+Planned next (not built yet): more sinks (Cloudflare Workers, Fly.io, Render, Heroku, GCP Secret Manager), more sources (Bitwarden, AWS Secrets Manager), verifying the 8 capture recipes on real runs, a Playwright/Chrome capture backend, `zks audit export`, backup/restore and policy lint. Tracked in [`odd/tasks/zks-v2.md`](./odd/tasks/zks-v2.md).
 
 ## Commands
 
@@ -146,6 +147,10 @@ zks doctor [--fix]                          Check tools, tokens, audit and insta
                                             --fix creates/chmods ~/.config/zks, ~/.local/state/zks
                                             (700) and their files (600) and lists what it cannot fix
 zks completions <bash|zsh|fish>             Print a shell completion script to source in your shell
+zks mcp                                      Start a stdio MCP server exposing zks as tools
+                                            (init, validate, plan, inventory, where, auth_status,
+                                             audit_list, audit_verify, doctor, capture_recipes,
+                                             version; apply and capture require a terminal dialog)
 zks --version | zks help
 ```
 
@@ -492,6 +497,33 @@ zks capture login --origin https://app.example.com --url https://app.example.com
 | 3 | not approved (denied, timed out or no GUI) |
 
 `zks run` exits with the command's own exit code (`128 + N` when signal N killed it) once the command started; the codes above apply before that.
+
+## MCP
+
+`zks mcp` runs a stdio MCP server (protocol version `2024-11-05`) that exposes zks as tools, so any MCP client (Claude Desktop, a coding agent, an MCP gateway) can call zks without a shell:
+
+```sh
+zks mcp          # reads NDJSON requests on stdin, writes NDJSON responses to stdout
+```
+
+| Tool | zks command | Writes? |
+|---|---|---|
+| `zks_version` | `zks --version` | no |
+| `zks_init` | `zks init [--detect] [--project NAME]` | no |
+| `zks_validate` | `zks validate` | no |
+| `zks_plan` | `zks plan` | no |
+| `zks_inventory` | `zks inventory` | no |
+| `zks_where` | `zks where NAME` | no |
+| `zks_auth_status` | `zks auth status` | no |
+| `zks_audit_list` | `zks audit list` | no |
+| `zks_audit_verify` | `zks audit verify` | no |
+| `zks_doctor` | `zks doctor [--fix]` | no (fix only touches `~/.config/zks` permissions) |
+| `zks_capture_recipes` | `zks capture recipes` | no |
+| `zks_apply` | `zks apply` | **no** — returns `not_approved` (exit code 3) |
+| `zks_rotate` | `zks rotate` | **no** — returns `not_approved` |
+| `zks_capture_login` / `zks_capture_read` / `zks_capture_fill` | `zks capture ...` | **no** — returns `not_approved` |
+
+The MCP server has no GUI: every operation that needs a macOS approval dialog (`apply`, `rotate`, `capture login/read/fill`) returns a structured `not_approved` result naming the command to run in the terminal instead. Read-only tools and `init`/`doctor --fix` work normally. It uses the same keychain, audit store, tool pins and trust store as the CLI, so behaviour matches `zks` exactly.
 
 ## Audit
 

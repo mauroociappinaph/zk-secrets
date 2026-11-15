@@ -89,6 +89,10 @@ Usage:
   zks config unset capture-profile
   zks doctor [--fix]                          Check tools, tokens, audit and install integrity;
   zks completions <bash|zsh|fish>              Print a shell completion script
+  zks mcp                                      Start a stdio MCP server exposing zks as tools
+                                              (init, validate, plan, inventory, where, auth_status,
+                                               audit_list, audit_verify, doctor, capture_recipes,
+                                               version; apply and capture require a terminal dialog)
                                               --fix creates/chmods ~/.config/zks, ~/.local/state/zks
                                               (700) and their files (600) and lists what it cannot fix
   zks --version | zks help

@@ -7,6 +7,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [2.0.0] - 2026-11-15
+
+### Added
+
+- `zks mcp`: a stdio MCP server (protocol version `2024-11-05`) exposing zks as tools (`zks_version`, `zks_init`, `zks_validate`, `zks_plan`, `zks_inventory`, `zks_where`, `zks_auth_status`, `zks_audit_list`, `zks_audit_verify`, `zks_doctor`, `zks_capture_recipes`). Read-only tools work normally; `zks_apply`, `zks_rotate` and `zks capture login/read/fill` return a structured `not_approved` (exit code 3) because the server has no GUI dialog. Uses the same keychain, audit store, tool pins and trust store as the CLI.
+
 ## [1.0.0] - 2026-11-15
 
 ### Added
