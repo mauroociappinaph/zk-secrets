@@ -854,6 +854,15 @@ test("S2: a cPanel token account is captured with the origin its name encodes", 
   }
 });
 
+test("S2: another spelling of the service and prototype keys are refused for cPanel accounts too", async () => {
+  for (const service of ["Zks", "ZKS"]) {
+    await refused([...replace(READ, "--store", `${service}/${CPANEL_ACCOUNT}`), "--origin", CPANEL_ORIGIN], ZKS_ONLY);
+  }
+  for (const account of ["__proto__", "toString", "constructor", "cpanel_cpuser_0x7f.1", "cpanel__host.example.com"]) {
+    await refused([...replace(READ, "--store", `zks/${account}`), "--origin", "https://vercel.com"], ZKS_ONLY);
+  }
+});
+
 test("S2: a cPanel token account with another or no origin is refused", async () => {
   const pinned = `zks/${CPANEL_ACCOUNT} can only be captured with --origin ${CPANEL_ORIGIN}`;
   await refused(replace(READ, "--store", `zks/${CPANEL_ACCOUNT}`), pinned);

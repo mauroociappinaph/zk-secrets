@@ -89,6 +89,65 @@ test("S1: a failed read writes nothing", async () => {
   assert.equal(c.fetch.calls.length, 1);
 });
 
+test("S1: an unexpected read answer writes nothing", async () => {
+  const message = `cannot read /home/cpuser/app/.env at ${ORIGIN}; create the file (empty) in cPanel File Manager and check the token, then apply again`;
+  const answers: Array<[number, unknown]> = [
+    [200, { status: 1, data: { content: 5 } }],
+    [200, { status: 1, data: null }],
+    [200, { status: "1", data: { content: "" } }],
+    [200, "<html>login</html>"],
+    [200, ""],
+    [500, { status: 1, data: { content: "" } }],
+    [200, { result: { status: 0, data: { content: "" } } }],
+  ];
+  for (const [status, body] of answers) {
+    const c = ctx(() => ({ status, body }));
+    await rejects(cpanelSink.apply(op(), SecretBuffer.fromString(CANARY), c.context), "cpanel_read_failed", message, status);
+    assert.equal(c.fetch.calls.length, 1);
+  }
+});
+
+test("S1: the answer is read with or without the documented result wrapper", async () => {
+  const c = ctx((call) =>
+    call.init.method === "GET" ? { body: { apiversion: 3, result: { status: 1, data: { content: "A=1\n" } } } } : { body: { apiversion: 3, result: { status: 1, data: null } } },
+  );
+  assert.deepEqual(await cpanelSink.apply(op(), SecretBuffer.fromString(CANARY), c.context), {});
+  assert.equal(form(c.fetch.calls[1]!).content, `A=1\nAPI_KEY="${CANARY}"\n`);
+});
+
+test("S1: HTTP 200 with status 0 on the write is cpanel_failed", async () => {
+  const c = ctx((call) => (call.init.method === "GET" ? { body: { status: 1, data: { content: "" } } } : { body: { status: 0, errors: [CANARY] } }));
+  await rejects(cpanelSink.apply(op(), SecretBuffer.fromString(CANARY), c.context), "cpanel_failed", "cPanel HTTP 200", 200);
+});
+
+test("S1: hostile cpanel origins, users and paths are refused", () => {
+  const refusedTarget = (target: unknown): boolean => {
+    try {
+      validatePolicy({ version: 1, project: "p", targets: { cp: target }, variables: {} });
+      return false;
+    } catch (error) {
+      return error instanceof PolicyError;
+    }
+  };
+  const origins = [
+    `${ORIGIN}/`,
+    "https://u@host.example.com",
+    "https://host.example.com.",
+    "https://HOST.example.com",
+    "https://host.example.com:443",
+    "https://[::1]",
+    "https://host.example.com#x",
+    "https://host.example.com?x",
+    "https://0x7f.1",
+    "https://127.1",
+    `https://${"a".repeat(90)}.com`,
+  ];
+  for (const origin of origins) assert.ok(refusedTarget({ ...TARGET, origin }), origin);
+  for (const user of ["cp_user", "CPUSER", "1cp", "cp\r\nX", "a".repeat(33)]) assert.ok(refusedTarget({ ...TARGET, user }), user);
+  for (const path of ["/home/./" + TARGET.path.split("/").pop(), `/${"a".repeat(200)}/x`]) assert.ok(refusedTarget({ ...TARGET, path }), path);
+  assert.ok(!refusedTarget(TARGET));
+});
+
 test("S1: a failed write is cpanel_failed with the HTTP status only", async () => {
   const c = ctx((call) => (call.init.method === "GET" ? { body: { status: 1, data: { content: "" } } } : { status: 500, body: { status: 0, errors: [CANARY] } }));
   await rejects(cpanelSink.apply(op(), SecretBuffer.fromString(CANARY), c.context), "cpanel_failed", "cPanel HTTP 500", 500);

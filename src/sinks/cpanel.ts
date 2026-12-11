@@ -57,8 +57,17 @@ async function request(fetchFn: typeof fetch, url: string, init: RequestInit): P
   return { status: response.status, ok: response.ok, body };
 }
 
-const result = (body: unknown): { status?: unknown; data?: { content?: unknown } | null } | null =>
-  typeof body === "object" && body !== null ? (body as { status?: unknown; data?: { content?: unknown } | null }) : null;
+type UapiResult = { status?: unknown; data?: { content?: unknown } | null };
+
+/**
+ * The UAPI result of an answer. The API reference documents it inside `result`; HTTP clients of
+ * `/execute` report it at the top level. Both are read; anything else is no result.
+ */
+function result(body: unknown): UapiResult | null {
+  if (typeof body !== "object" || body === null) return null;
+  const wrapped = (body as { result?: unknown }).result;
+  return (typeof wrapped === "object" && wrapped !== null ? wrapped : body) as UapiResult;
+}
 
 /**
  * Upserts `NAME="value"` in an existing .env file of a cPanel account through UAPI Fileman: the
