@@ -9,7 +9,7 @@ import { createSheetsMirror } from "../audit/mirror.ts";
 import { createExec, createSpawnInherited, isExecutableFile } from "../platform/exec.ts";
 import { createFileIo } from "../platform/files.ts";
 import { checkIntegrity, checkOwnership } from "../platform/integrity.ts";
-import { ZKS_KEYCHAIN_SERVICE, createKeychain } from "../platform/keychain.ts";
+import { ZKS_KEYCHAIN_SERVICE, createKeychain, type Keychain } from "../platform/keychain.ts";
 import { SYSTEM_LIBEXEC, installLayout, zksPaths } from "../platform/paths.ts";
 import { fixPermissions } from "../platform/permissions.ts";
 import { NO_PINS, TOOLS_FILE, TOOL_NAMES, parseToolPins, pinnedExec, resolveTools, sha256File, type ToolPaths, type ToolPins } from "../platform/tools.ts";
@@ -59,7 +59,7 @@ export interface McpIdentity {
 
 /** Builds the same Deps as main.ts, but without macOS dialogs: human.approve always returns false,
  * so any operation requiring approval returns a structured not_approved result instead of a dialog. */
-export async function buildMcpDeps(identity: McpIdentity): Promise<Deps> {
+export async function buildMcpDeps(identity: McpIdentity, keychainOverride?: Keychain): Promise<Deps> {
   const paths = zksPaths(identity.home);
   const readConfig = async (): Promise<ZksConfig> => {
     try {
@@ -87,7 +87,8 @@ export async function buildMcpDeps(identity: McpIdentity): Promise<Deps> {
     hashFile: sha256File,
     warn: () => {},
   });
-  const keychain = createKeychain(exec);
+  // Tests pass their own Keychain: the real one needs macOS and would read the developer's items.
+  const keychain = keychainOverride ?? createKeychain(exec);
   const pkg = JSON.parse(await readFile(join(appRoot, "package.json"), "utf8")) as { version: string };
 
   const deps: Deps = {
