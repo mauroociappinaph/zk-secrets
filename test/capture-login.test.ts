@@ -391,10 +391,10 @@ test("S4: capture recipes lists every recipe with its fields and verified flag",
     recipes: [
       {
         name: "hostgator",
-        origin: "https://portal.hostgator.com",
-        url: "https://portal.hostgator.com/login",
-        userSelector: "input[name=email]",
-        passwordSelector: "input[name=password]",
+        origin: "https://www.hostgator.com",
+        url: "https://www.hostgator.com/my-account/login",
+        userSelector: "#userLoginName",
+        passwordSelector: "#password",
         submitSelector: "button[type=submit]",
         successSelector: null,
         requiresOrigin: false,
@@ -494,17 +494,17 @@ test("S4: capture recipes lists every recipe with its fields and verified flag",
 
 test("S4: --recipe fills the missing flags; explicit flags win", async () => {
   const base = ["capture", "login", "--recipe", "hostgator", "--space", "4", "--page", "p1", "--user", USER, "--from", ITEM];
-  const h = withItem({ exec: ego('ZKS_RESULT {"ok":true,"loggedIn":true,"finalOrigin":"https://portal.hostgator.com"}') });
+  const h = withItem({ exec: ego('ZKS_RESULT {"ok":true,"loggedIn":true,"finalOrigin":"https://www.hostgator.com"}') });
   const out = await run(base, h.deps);
   assert.equal(out.exitCode, 0, out.stdout);
-  assert.equal(parse(out.stdout).origin, "https://portal.hostgator.com");
+  assert.equal(parse(out.stdout).origin, "https://www.hostgator.com");
   const script = egoCalls(h)[0]!.input;
-  assert.ok(script.includes('"selector":"input[name=password]"'));
-  assert.ok(script.includes('"origin":"https://portal.hostgator.com"'));
-  assert.ok(script.includes('"login":{"url":"https://portal.hostgator.com/login","user":"admin@example.com","userSelector":"input[name=email]","submitSelector":"button[type=submit]","successSelector":null}'));
-  assert.equal(h.human.approvals[0]![0], "Log in to https://portal.hostgator.com?");
+  assert.ok(script.includes('"selector":"#password"'));
+  assert.ok(script.includes('"origin":"https://www.hostgator.com"'));
+  assert.ok(script.includes('"login":{"url":"https://www.hostgator.com/my-account/login","user":"admin@example.com","userSelector":"#userLoginName","submitSelector":"button[type=submit]","successSelector":null}'));
+  assert.equal(h.human.approvals[0]![0], "Log in to https://www.hostgator.com?");
 
-  const own = withItem({ exec: ego('ZKS_RESULT {"ok":true,"loggedIn":true,"finalOrigin":"https://portal.hostgator.com"}') });
+  const own = withItem({ exec: ego('ZKS_RESULT {"ok":true,"loggedIn":true,"finalOrigin":"https://www.hostgator.com"}') });
   await run([...base, "--submit-selector", "#go", "--success-selector", "#dashboard"], own.deps);
   const ownScript = egoCalls(own)[0]!.input;
   assert.ok(ownScript.includes('"submitSelector":"#go","successSelector":"#dashboard"'));
@@ -522,6 +522,7 @@ test("S6: help documents capture login and capture recipes", () => {
   assert.ok(HELP_TEXT.includes("zks capture login --origin ORIGIN --url URL --user USERNAME --user-selector CSS --password-selector CSS"));
   assert.ok(HELP_TEXT.includes("zks capture recipes"));
   assert.ok(HELP_TEXT.includes("--recipe NAME"));
+  for (const name of Object.keys(LOGIN_RECIPES)) assert.ok(HELP_TEXT.includes(name), `help misses recipe ${name}`);
 });
 
 // Script, run against a fake ego page and a fake security; never the real ones.

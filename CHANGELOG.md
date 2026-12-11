@@ -7,6 +7,20 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [2.0.1] - 2026-12-11
+
+### Fixed
+
+- `hostgator` login recipe: `https://portal.hostgator.com/login` now redirects to `https://www.hostgator.com/my-account/login`, so the recipe ended in `login_redirected` and its selectors matched nothing. Origin, URL and selectors (`#userLoginName`, `#password`, `button[type=submit]`) now match the live form. Still `verified: false`: the form was checked, a real login was not run.
+- `zks help` listed 2 of the 8 login recipes.
+- `package.json` still said `1.0.0` after the 2.0.0 changes, so `zks --version`, `zks doctor` and the install path reported `1.0.0`. The package and the MCP `serverInfo.version` are now `2.0.1`.
+
+## [2.0.0] - 2026-11-15
+
+### Added
+
+- `zks mcp`: a stdio MCP server (protocol version `2024-11-05`) exposing zks as tools (`zks_version`, `zks_init`, `zks_validate`, `zks_plan`, `zks_inventory`, `zks_where`, `zks_auth_status`, `zks_audit_list`, `zks_audit_verify`, `zks_doctor`, `zks_capture_recipes`). Read-only tools work normally; `zks_apply`, `zks_rotate` and `zks capture login/read/fill` return a structured `not_approved` (exit code 3) because the server has no GUI dialog. Uses the same keychain, audit store, tool pins and trust store as the CLI.
+
 ## [1.0.0] - 2026-11-15
 
 ### Added

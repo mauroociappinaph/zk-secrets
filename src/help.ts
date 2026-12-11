@@ -74,9 +74,9 @@ Usage:
                                               directory) in a Keychain item exactly as read, then delete
                                               the file; always asks first (path, size, store); length only;
                                               the file is kept on any failure (fileDeleted false if unlink failed)
-  zks capture recipes                         List login recipes (hostgator, cpanel); --recipe NAME fills
-                                              the flags not given; verified:false = selectors not yet
-                                              confirmed on a real run
+  zks capture recipes                         List login recipes (hostgator, cpanel, github, vercel, railway,
+                                              supabase, netlify, cloudflare); --recipe NAME fills the flags
+                                              not given; verified:false = not yet confirmed on a real login
   zks audit list [--limit N] [--project P]    Show audit records (metadata only)
   zks audit verify                            Check the audit hash chain
   zks audit sync                              Push pending audit records to Google Sheets
@@ -89,6 +89,10 @@ Usage:
   zks config unset capture-profile
   zks doctor [--fix]                          Check tools, tokens, audit and install integrity;
   zks completions <bash|zsh|fish>              Print a shell completion script
+  zks mcp                                      Start a stdio MCP server exposing zks as tools
+                                              (init, validate, plan, inventory, where, auth_status,
+                                               audit_list, audit_verify, doctor, capture_recipes,
+                                               version; apply and capture require a terminal dialog)
                                               --fix creates/chmods ~/.config/zks, ~/.local/state/zks
                                               (700) and their files (600) and lists what it cannot fix
   zks --version | zks help

@@ -43,6 +43,7 @@ import { SinkError, type AwsClientFactory, type Sink } from "./sinks/types.ts";
 import { TokenBucketRateLimiter, checkRateLimit } from "./rate-limit/rate-limiter.ts";
 import { detectPolicy } from "./init/detect.ts";
 import { bashCompletion, zshCompletion, fishCompletion } from "./completions/index.ts";
+import { mcpStdio } from "./mcp/server.ts";
 import { SourceError, clearClipboard, createResolver, pasteClipboard } from "./sources/resolve.ts";
 import { HELP_TEXT } from "./help.ts";
 import { constants as osConstants } from "node:os";
@@ -198,6 +199,8 @@ const COMMAND_FLAGS: Record<string, string[]> = {
   "capture recipes": [],
   "capture clipboard": ["--store"],
   "capture file": ["--store"],
+  mcp: [],
+  completions: [],
 };
 const SUBCOMMANDS: Record<string, string[]> = {
   auth: ["status", "set", "delete"],
@@ -206,7 +209,7 @@ const SUBCOMMANDS: Record<string, string[]> = {
   trust: ["list", "remove"],
   capture: ["read", "fill", "login", "recipes", "clipboard", "file"],
 };
-const COMMANDS = ["init", "validate", "plan", "apply", "rotate", "run", "inventory", "where", "doctor", "completions", ...Object.keys(SUBCOMMANDS)];
+const COMMANDS = ["init", "validate", "plan", "apply", "rotate", "run", "inventory", "where", "doctor", "completions", "mcp", ...Object.keys(SUBCOMMANDS)];
 
 interface ParsedArgs {
   positionals: string[];
@@ -271,6 +274,10 @@ function positionalLimit(command: string, sub: string | undefined): number | und
     case "capture":
       if (sub === "file") return 3;
       return sub === "read" || sub === "fill" || sub === "login" || sub === "recipes" || sub === "clipboard" ? 2 : undefined;
+    case "mcp":
+      return 1;
+    case "completions":
+      return 2;
     default:
       return undefined;
   }
@@ -443,6 +450,9 @@ async function dispatch(argv: string[], deps: Deps, redactor: Redactor): Promise
       if (shell === "zsh") return { exitCode: 0, stdout: zshCompletion() };
       if (shell === "fish") return { exitCode: 0, stdout: fishCompletion() };
       throw new UsageError("usage: zks completions <bash|zsh|fish>");
+    }
+    case "mcp": {
+      return { exitCode: await mcpStdio({ home: deps.home, user: deps.user, agentId: deps.agentId }), stdout: "" };
     }
     case "doctor": {
       if (!flags.has("--fix")) return json(EXIT_OK, { ok: true, ...(await deps.doctor()) });
