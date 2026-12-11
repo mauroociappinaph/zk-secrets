@@ -9,6 +9,7 @@ export const PROVIDERS = [
   "docker-swarm",
   "compose",
   "dotenv",
+  "cpanel",
 ] as const;
 export type Provider = (typeof PROVIDERS)[number];
 
@@ -88,6 +89,16 @@ export interface DotenvTarget {
   path: string;
 }
 
+export interface CpanelTarget {
+  provider: "cpanel";
+  /** `https://<host>[:port]` of the cPanel server (lower-case host, no path). */
+  origin: string;
+  /** cPanel account name; the API token is Keychain zks/cpanelTokenAccount(origin, user). */
+  user: string;
+  /** Absolute path of an existing .env* file in that account. */
+  path: string;
+}
+
 export type TargetConfig =
   | VercelTarget
   | AwsSsmTarget
@@ -98,7 +109,8 @@ export type TargetConfig =
   | NetlifyTarget
   | DockerSwarmTarget
   | ComposeTarget
-  | DotenvTarget;
+  | DotenvTarget
+  | CpanelTarget;
 
 export const GENERATE_FORMATS = ["random", "uuid", "jwt-secret", "password", "rsa-private-key", "ed25519-private-key"] as const;
 export type GenerateFormat = (typeof GENERATE_FORMATS)[number];

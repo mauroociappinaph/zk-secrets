@@ -62,6 +62,8 @@ export function trustKeyOf(op: Operation): string {
       return `compose:${target.dir}`;
     case "dotenv":
       return `dotenv:${target.path}`;
+    case "cpanel":
+      return `cpanel:${target.user}@${target.origin}:${target.path}`;
   }
 }
 
@@ -94,6 +96,10 @@ export function describeTrustKey(key: string): string {
       return `Compose secrets directory ${parts.slice(1).join(":")}`;
     case "dotenv":
       return `dotenv file ${parts.slice(1).join(":")}`;
+    case "cpanel": {
+      const match = /^cpanel:([^@]+)@(https:\/\/[^/]+):(\/.*)$/.exec(key);
+      return match ? `cPanel file ${match[3]} at ${match[2]} as ${match[1]}` : "unknown destination";
+    }
     default:
       return "unknown destination";
   }

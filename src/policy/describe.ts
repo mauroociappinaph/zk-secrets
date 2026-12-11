@@ -31,6 +31,8 @@ export function describeDestination(op: Operation): string {
       return `compose file ${join(target.dir, op.name)}`;
     case "dotenv":
       return `dotenv file ${target.path}`;
+    case "cpanel":
+      return `cpanel file ${target.path} at ${target.origin} as ${target.user}`;
   }
 }
 
@@ -57,6 +59,8 @@ export function describeEffect(op: Operation): string {
       return "restart the Compose stack to use it";
     case "dotenv":
       return "restart processes that read the file";
+    case "cpanel":
+      return "restart the app that reads the file";
   }
 }
 

@@ -7,6 +7,24 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [2.1.0] - 2026-12-11
+
+### Added
+
+- `cpanel` target `{origin, user, path}`: `zks apply` upserts `NAME="value"` in an existing `.env*` file of a cPanel hosting account (HostGator included) through the cPanel UAPI (`Fileman::get_file_content`, then `Fileman::save_file_content`), with the same rules as the `dotenv` sink. The value travels only in the POST form body, never in a URL; both requests refuse redirects; a failed read writes nothing (`cpanel_read_failed`) and zks never creates the file; errors are `cpanel_failed` (HTTP status only), `cpanel_unreachable` and `missing_token`. Same approval dialog, trust (`cpanel:<user>@<origin>:<path>`) and audit as any other destination.
+- cPanel API token capture: the token lives in the Keychain item `zks/cpanel_<user>_<host>` or `zks/cpanel_<user>_<host>_<port>`, one per cPanel account. `zks capture read --store zks/<that account>` is accepted only with `--origin https://<host>[:<port>]` as the name encodes it; a malformed `zks/cpanel_...` account is refused. `zks auth set` and `zks auth delete` take the account too; `zks auth status` and `zks doctor` keep their fixed list. The skill's Flow A has the cPanel steps (log in with the `cpanel` recipe, Security » Manage API Tokens, selectors found by snapshot).
+
+### Changed
+
+- The refusals of `zks capture read --store zks/...` and `zks auth set|delete` now also name cPanel token accounts. `capture fill`, `capture login`, `--from` and policy Keychain sources still refuse the service `zks`.
+- Package and MCP `serverInfo.version`: `2.1.0`.
+
+### Limits
+
+- The `.env` file stays as plain text on a shared hosting disk; its mode is whatever cPanel gives it (zks cannot set `600` through UAPI); the read brings the whole remote file into zks memory (never printed).
+- Nothing was run against a live cPanel server: the POST form body for `save_file_content` is not in the cPanel documentation, and the Manage API Tokens screen and its selectors were not verified. The hosting provider can disable API tokens, and team users cannot create them.
+- A cPanel token account names its own server, so the origin pin ties the token to the server the sink sends it to; it does not limit which server an agent captures from.
+
 ## [2.0.1] - 2026-12-11
 
 ### Fixed

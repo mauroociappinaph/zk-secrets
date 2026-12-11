@@ -38,9 +38,9 @@ Usage:
                                               of NAME writes it), unmanaged (zks does not know it) and
                                               consumers (code, scripts); read-only, exit 0
   zks auth status                             Show which provider tokens are in the Keychain
-  zks auth set <vercel|railway|supabase|netlify|sheets-hmac>
+  zks auth set <vercel|railway|supabase|netlify|sheets-hmac|cpanel_<user>_<host>[_<port>]>
                                               Store a token through a hidden dialog
-  zks auth delete <vercel|railway|supabase|netlify|sheets-hmac>
+  zks auth delete <vercel|railway|supabase|netlify|sheets-hmac|cpanel_<user>_<host>[_<port>]>
   zks capture read --space ID --page LABEL --selector CSS --store SERVICE/ACCOUNT [--click SELECTOR] [--origin ORIGIN]
                                               In an ego-browser page: click, read the token element
                                               into the Keychain, blank it (value never shown)
@@ -107,13 +107,16 @@ Sources (variables.<NAME>.source.kind): op, keychain, prompt, clipboard, generat
   template {template: "postgres://\${USER}:\${PASS:url}@\${HOST}/db"}: built in memory, $\${ is a literal \${
 Non-sensitive env vars may use "value" instead of a source. Sensitive ones never can.
 Targets (targets.<key>.provider): vercel, aws-ssm, aws-sm, github, railway, supabase, netlify, docker-swarm,
-  compose, dotenv.
+  compose, dotenv, cpanel.
   netlify {accountId, siteId?, context: all|production|deploy-preview|branch-deploy|dev}: token zks/netlify
   docker-swarm {host: unix:///path, replace?}: docker --host HOST secret create NAME - (value on
   stdin); unix:// must be a real socket, not a symlink (docker_host_invalid); no ssh://; an existing secret is
   secret_exists unless replace: true (rm, then create)
   compose {dir}: writes <dir>/<NAME> (mode 600, dir 700, no symlinks) for Compose secrets: file:
   dotenv {path}: upserts NAME="value" (escaped) in a .env* file, other lines kept, mode 600, atomic, no symlinks
+  cpanel {origin, user, path}: upserts NAME="value" in an existing .env* file of a cPanel account (UAPI Fileman,
+  value in the POST body, no redirects); a failed read writes nothing (cpanel_read_failed); token
+  zks/cpanel_<user>_<host>[_<port>]
 Run: the child gets HOME, USER, LOGNAME, LANG, PATH=<cwd>/node_modules/.bin:<fixed system PATH> and the
   selected variables (every policy variable without --only); a bare command name is looked up on that PATH.
   generated variables are skipped unless named: a generated variable, or one derived from it, in --only is a
@@ -121,7 +124,8 @@ Run: the child gets HOME, USER, LOGNAME, LANG, PATH=<cwd>/node_modules/.bin:<fix
   On success zks exits with the command's own code: a denial is the not_approved JSON on stdout (exit 3).
   The command holds the values: \`zks run -- printenv\` shows them, so wrap single commands, never an agent session.
 Capture: zks/<vercel|railway|supabase|netlify|sheets-hmac> only from their own site (--origin https://vercel.com,
-https://railway.com, https://supabase.com, https://app.netlify.com, https://script.google.com), never from the clipboard
+https://railway.com, https://supabase.com, https://app.netlify.com, https://script.google.com);
+zks/cpanel_<user>_<host>[_<port>] only with --origin https://<host>[:<port>]; never from the clipboard
 or a file;
 replacing an item asks first,
 and a replaced item gets its old value back when the capture fails.

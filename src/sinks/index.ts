@@ -1,6 +1,7 @@
 import type { Provider } from "../policy/types.ts";
 import { awsSmSink, awsSsmSink } from "./aws.ts";
 import { composeSink } from "./compose.ts";
+import { cpanelSink } from "./cpanel.ts";
 import { dockerSwarmSink } from "./docker.ts";
 import { dotenvSink } from "./dotenv.ts";
 import { githubSink } from "./github.ts";
@@ -22,5 +23,6 @@ export function createSinks(): Record<Provider, Sink> {
     "docker-swarm": dockerSwarmSink,
     compose: composeSink,
     dotenv: dotenvSink,
+    cpanel: cpanelSink,
   };
 }
