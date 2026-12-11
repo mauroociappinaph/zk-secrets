@@ -46,7 +46,7 @@ Files on disk:
 | `~/.config/zks/config.json` | Sheets webhook URL; `capture.profileId` (ego-browser profile for `capture --isolated`) | `600` |
 | `~/.config/zks/trust.json` | trusted destination keys with `addedAt`/`addedBy`, HMAC-SHA256 `mac` | `600` in `700` dir |
 | `~/.local/state/zks/audit.db` | audit log | owner only (umask `077`) |
-| Keychain service `zks` | `vercel`, `railway`, `supabase`, `sheets-hmac` tokens (stored by `zks capture` or `zks auth set`); `audit-head` anchor (`<count>:<hash>`); `trust-hmac` key that signs `trust.json` | Keychain ACL |
+| Keychain service `zks` | `vercel`, `railway`, `supabase`, `sheets-hmac` tokens; one cPanel API token per cPanel account (`cpanel_<user>_<host>[_<port>]`) (stored by `zks capture` or `zks auth set`); `audit-head` anchor (`<count>:<hash>`); `trust-hmac` key that signs `trust.json` | Keychain ACL |
 | Other Keychain services | items `zks capture` stored (`<service>/<account>`), for policies' `keychain` sources or local tools | Keychain ACL |
 
 ## Trust boundaries
@@ -56,7 +56,7 @@ Files on disk:
 | Agent ↔ zks | argv (commands, names, target keys, policy path), stdout JSON metadata | secret values, provider tokens |
 | zks ↔ human | approval dialog text (name → real destination, secret/plain, source description with the absolute dotenv path, target key, `[NEW destination]`; printable ASCII only) and its answer (Deny / Approve once / Always allow); hidden prompt input | values echoed back on screen |
 | zks ↔ sources | `op read` stdout, `security` stdout, dotenv file bytes | argv carrying a value |
-| zks ↔ providers | HTTPS body with the value (GitHub secrets as a libsodium sealed box); token in an HTTP header; `gh auth token` stdout (the GitHub token) | values in URLs, argv or env |
+| zks ↔ providers | HTTPS body with the value (GitHub secrets as a libsodium sealed box; cPanel: the whole updated `.env` file in a POST form body, after reading the whole file into memory); token in an HTTP header; `gh auth token` stdout (the GitHub token) | values in URLs, argv or env |
 | zks ↔ audit | metadata only | values or hashes of values |
 | zks ↔ ego-browser | the capture script on stdin (space id, page label, selectors, origin, Keychain service/account, all JSON-encoded); one `ZKS_RESULT` line back with `ok`, `length` or an error code | values: the script moves them page → `security -i` (stdin, hex) or `security find-generic-password` stdout → one main-frame `page.evaluate` that sets a password input, inside the ego runtime |
 | zks ↔ isolated ego profile (`--isolated`) | the same script, plus `{profileId, url, name}`; zks creates the space `zks-capture-<hex>` in the configured non-default profile and finishes it with `keep: []`, except a `capture login` left pending (2FA/captcha), which keeps its page open and reports the space name so the human can finish there | the agent's session: the agent never drives that space |
@@ -103,6 +103,7 @@ The policy file is written by the agent and is **not trusted**: it is validated 
 | Environment variables (`AWS_ENDPOINT_URL`, `HTTPS_PROXY`, `NODE_EXTRA_CA_CERTS`, `GH_HOST`, `XDG_*`, `OP_*`, `PATH`, `HOME`) | Launcher runs node through `env -i` with only `HOME`, `USER`, `LOGNAME`, `LANG`, `PATH=SAFE_PATH` (`/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin`) and the agent label, with node's path fixed at install; `cli.ts` empties `process.env` again; children get the same five keys; zks paths use `os.userInfo().homedir`; values are never put in env | A same-user agent can still edit what zks reads after that: `~/.aws/config` (`credential_process`; `endpoint_url` is ignored), the token in `~/.config/gh`, binaries in `/opt/homebrew/bin`. 1Password `OP_SESSION_*` is no longer forwarded (use the desktop app integration) |
 | stdout / stderr | JSON metadata only; every output passes `Redactor.scrub` (raw, JSON-escaped, URL-encoded, base64, base64url, hex forms); child stderr is never forwarded | Values shorter than 4 characters are not scrubbed (they are not secrets worth the name) |
 | Provider error echo | Errors are reduced to status codes and short identifiers (`safeCode`); messages are scrubbed and truncated to 300 chars | A provider could encode a value in an unknown form; still scrubbed for the known forms |
+| cPanel `.env` destination | Only an existing `.env*` file at an absolute path (no `.`/`..` segment) of an `https://` origin is written; the value travels only in the POST form body, never in a URL (no GET fallback); both requests refuse redirects, so the token and the file never follow one; a failed or unexpected read writes nothing and zks never creates the file; errors carry the HTTP status only; response buffers are zeroed; the approval dialog shows file, origin and account | The file is plain text on a shared hosting disk with whatever mode cPanel gives it; the whole remote file passes through zks memory as JavaScript strings that cannot be zeroed; anyone holding the cPanel token can read the file; the POST form body for `save_file_content` is not in the cPanel documentation and was not run against a live server |
 | Temp files | zks writes no temp files; values stay in memory | — |
 | Core dumps | Launcher runs `ulimit -c 0` | A privileged debugger can still attach |
 | Swap / memory | Buffers are zeroed after use; values live for one apply | OS paging and immutable JavaScript strings during the HTTPS request cannot be zeroed |
@@ -218,6 +219,8 @@ Target (by provider)
   github    repo "owner/name" (at most 100 characters), environment? ^[A-Za-z0-9_.-]{1,255}$
   railway   projectId, environmentId, serviceId? (each ^[A-Za-z0-9-]{1,64}$), tokenType? account|project, skipDeploys?
   supabase  projectRef [a-z0-9]{20}
+  cpanel    origin https://<lower-case host>[:port] (at most 96 characters), user ^[a-z][a-z0-9]{0,31}$,
+            path absolute .env* file, printable ASCII, at most 200 characters, no "." or ".." segment
 
 Variable
   sensitive: boolean            must be true when a source other than public-key is used

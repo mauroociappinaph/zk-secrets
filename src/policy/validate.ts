@@ -32,6 +32,13 @@ const DOCKER_SECRET_NAME = /^[A-Za-z0-9](?:[A-Za-z0-9_.-]{0,62}[A-Za-z0-9])?$/;
 /** A file system path zks shows in the dialog: printable ASCII, at most 200 characters. */
 const FILE_PATH = /^[\x20-\x7E]{1,200}$/;
 const DOTENV_FILE_NAME = /(^|\/)\.env[A-Za-z0-9_.-]*$/;
+/**
+ * `https://host[:port]` with a lower-case DNS name or IPv4 host, no path; at most 96 characters so
+ * the token account (cpanelTokenAccount) stays within the Keychain id limit of 128.
+ */
+const CPANEL_ORIGIN = /^(?=.{1,96}$)https:\/\/[a-z0-9](?:[a-z0-9-]*[a-z0-9])?(?:\.[a-z0-9](?:[a-z0-9-]*[a-z0-9])?)*(?::[0-9]{1,5})?$/;
+/** cPanel account names: lower-case letters and digits, starting with a letter (never `_`, so the token account is injective). */
+const CPANEL_USER = /^[a-z][a-z0-9]{0,31}$/;
 const AWS_PROFILE = /^[A-Za-z0-9_.-]{1,64}$/;
 const KMS_KEY_ID = /^(alias\/[A-Za-z0-9\/_-]{1,250}|[0-9a-f-]{36}|arn:aws[a-z-]*:kms:[a-z0-9-]+:\d{12}:(key|alias)\/[A-Za-z0-9\/_-]+)$/;
 const KEYCHAIN_ID = /^[A-Za-z0-9_.-]{1,128}$/;
@@ -202,6 +209,30 @@ function validateTarget(path: string, target: unknown, issues: string[]): void {
         issues.push(`${path}.path: must be a path of 1 to 200 printable characters to a .env* file`);
       }
       break;
+    case "cpanel":
+      if (typeof target.origin !== "string" || !CPANEL_ORIGIN.test(target.origin) || !isCanonicalOrigin(target.origin)) {
+        issues.push(`${path}.origin: must be an https:// origin with a lower-case host and an optional port, no path, at most 96 characters`);
+      }
+      requireString(`${path}.user`, target.user, CPANEL_USER, issues);
+      if (
+        typeof target.path !== "string" ||
+        !FILE_PATH.test(target.path) ||
+        !target.path.startsWith("/") ||
+        !DOTENV_FILE_NAME.test(target.path) ||
+        target.path.split("/").some((s) => DOT_SEGMENTS.includes(s))
+      ) {
+        issues.push(`${path}.path: must be an absolute path of 1 to 200 printable characters to a .env* file, without . or .. segments`);
+      }
+      break;
+  }
+}
+
+/** The URL parser keeps it unchanged: a valid port and no default port written out (`:443`). */
+function isCanonicalOrigin(origin: string): boolean {
+  try {
+    return new URL(origin).origin === origin;
+  } catch {
+    return false;
   }
 }
 
