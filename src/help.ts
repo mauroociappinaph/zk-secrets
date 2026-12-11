@@ -38,9 +38,9 @@ Usage:
                                               of NAME writes it), unmanaged (zks does not know it) and
                                               consumers (code, scripts); read-only, exit 0
   zks auth status                             Show which provider tokens are in the Keychain
-  zks auth set <vercel|railway|supabase|netlify|sheets-hmac>
+  zks auth set <vercel|railway|supabase|netlify|sheets-hmac|cpanel_<user>_<host>[_<port>]>
                                               Store a token through a hidden dialog
-  zks auth delete <vercel|railway|supabase|netlify|sheets-hmac>
+  zks auth delete <vercel|railway|supabase|netlify|sheets-hmac|cpanel_<user>_<host>[_<port>]>
   zks capture read --space ID --page LABEL --selector CSS --store SERVICE/ACCOUNT [--click SELECTOR] [--origin ORIGIN]
                                               In an ego-browser page: click, read the token element
                                               into the Keychain, blank it (value never shown)
@@ -124,7 +124,8 @@ Run: the child gets HOME, USER, LOGNAME, LANG, PATH=<cwd>/node_modules/.bin:<fix
   On success zks exits with the command's own code: a denial is the not_approved JSON on stdout (exit 3).
   The command holds the values: \`zks run -- printenv\` shows them, so wrap single commands, never an agent session.
 Capture: zks/<vercel|railway|supabase|netlify|sheets-hmac> only from their own site (--origin https://vercel.com,
-https://railway.com, https://supabase.com, https://app.netlify.com, https://script.google.com), never from the clipboard
+https://railway.com, https://supabase.com, https://app.netlify.com, https://script.google.com);
+zks/cpanel_<user>_<host>[_<port>] only with --origin https://<host>[:<port>]; never from the clipboard
 or a file;
 replacing an item asks first,
 and a replaced item gets its old value back when the capture fails.

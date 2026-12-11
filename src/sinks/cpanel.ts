@@ -1,6 +1,7 @@
 import { posix } from "node:path";
 import { ZKS_KEYCHAIN_SERVICE } from "../platform/keychain.ts";
 import type { CpanelTarget } from "../policy/types.ts";
+import { isCpanelOrigin, isCpanelUser } from "../policy/validate.ts";
 import { dotenvLine, upsertDotenv } from "./dotenv.ts";
 import { SinkError, type Sink } from "./types.ts";
 
@@ -15,6 +16,17 @@ const CHARSET = "UTF-8";
  */
 export function cpanelTokenAccount(origin: string, user: string): string {
   return `cpanel_${user}_${origin.slice("https://".length).replace(":", "_")}`;
+}
+
+/**
+ * The `https://host[:port]` a cPanel token account encodes, or null when the account is not one
+ * `cpanelTokenAccount` builds from a valid policy origin and user.
+ */
+export function cpanelTokenOrigin(account: string): string | null {
+  const [prefix, user, host, port, ...rest] = account.split("_");
+  if (prefix !== "cpanel" || user === undefined || host === undefined || rest.length > 0 || !isCpanelUser(user)) return null;
+  const origin = `https://${host}${port === undefined ? "" : `:${port}`}`;
+  return isCpanelOrigin(origin) && cpanelTokenAccount(origin, user) === account ? origin : null;
 }
 
 interface CpanelResponse {

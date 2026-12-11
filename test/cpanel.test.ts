@@ -6,9 +6,10 @@ import { describeTrustKey, trustKeyOf } from "../src/policy/trust.ts";
 import type { Operation, TargetConfig } from "../src/policy/types.ts";
 import { PolicyError, validatePolicy } from "../src/policy/validate.ts";
 import { SecretBuffer } from "../src/secret/secret-buffer.ts";
-import { cpanelSink, cpanelTokenAccount } from "../src/sinks/cpanel.ts";
+import { run } from "../src/run.ts";
+import { cpanelSink, cpanelTokenAccount, cpanelTokenOrigin } from "../src/sinks/cpanel.ts";
 import { SinkError, type SinkContext } from "../src/sinks/types.ts";
-import { CANARY, TEST_TOOLS, fakeAws, fakeExec, fakeFetch, fakeKeychain, type FetchCall } from "./helpers.ts";
+import { CANARY, TEST_TOOLS, fakeAws, fakeExec, fakeFetch, fakeKeychain, harness, parse, type FetchCall } from "./helpers.ts";
 
 const ORIGIN = "https://host.example.com:2083";
 const TARGET = { provider: "cpanel", origin: ORIGIN, user: "cpuser", path: "/home/cpuser/app/.env" } as const;
@@ -143,4 +144,42 @@ test("S1 S3: cpanel destination, effect, trust key and help", () => {
   assert.equal(trustKeyOf(op()), `cpanel:cpuser@${ORIGIN}:/home/cpuser/app/.env`);
   assert.equal(describeTrustKey(`cpanel:cpuser@${ORIGIN}:/home/cpuser/app/.env`), `cPanel file /home/cpuser/app/.env at ${ORIGIN} as cpuser`);
   assert.ok(HELP_TEXT.includes("cpanel {origin, user, path}"));
+});
+
+test("S2: a token account maps back to the origin it was built from", () => {
+  for (const [account, origin] of [[ACCOUNT, ORIGIN], ["cpanel_cpuser_host.example.com", "https://host.example.com"]] as const) {
+    assert.equal(cpanelTokenOrigin(account), origin);
+    assert.equal(cpanelTokenAccount(origin, "cpuser"), account);
+    validatePolicy({ version: 1, project: "p", targets: { cp: { ...TARGET, origin } }, variables: {} });
+  }
+});
+
+test("S2: zks auth set and delete take a cPanel token account", async () => {
+  const set = harness({ prompt: "tok" });
+  const stored = await run(["auth", "set", ACCOUNT], set.deps);
+  assert.equal(stored.exitCode, 0, stored.stdout);
+  assert.deepEqual(parse(stored.stdout), { ok: true, stored: ACCOUNT });
+  assert.equal(set.keychain.store.has(`zks/${ACCOUNT}`), true);
+  assert.deepEqual(set.human.prompts, [`Paste the ${ACCOUNT} token. It goes straight to the macOS Keychain.`]);
+
+  const del = harness({ keychain: { [`zks/${ACCOUNT}`]: "tok" } });
+  const removed = await run(["auth", "delete", ACCOUNT], del.deps);
+  assert.equal(removed.exitCode, 0, removed.stdout);
+  assert.deepEqual(parse(removed.stdout), { ok: true, removed: true });
+  assert.equal(del.keychain.store.has(`zks/${ACCOUNT}`), false);
+  assert.deepEqual(del.human.approvals, [[`Delete the ${ACCOUNT} token from the Keychain?`]]);
+});
+
+test("S2: zks auth set and delete still refuse an unknown provider", async () => {
+  const message = "provider must be one of vercel, railway, supabase, netlify, sheets-hmac, or a cPanel token account cpanel_<user>_<host>[_<port>]";
+  for (const sub of ["set", "delete"]) {
+    for (const account of ["bogus", "cpanel_CPUSER_host.example.com"]) {
+      const h = harness({ prompt: "tok", keychain: { [`zks/${account}`]: "tok" } });
+      const out = await run(["auth", sub, account], h.deps);
+      assert.equal(out.exitCode, 2, out.stdout);
+      assert.deepEqual(parse(out.stdout), { ok: false, error: { code: "usage", message } });
+      assert.equal(h.human.prompts.length + h.human.approvals.length, 0);
+      assert.deepEqual([...h.keychain.store.keys()], [`zks/${account}`]);
+    }
+  }
 });

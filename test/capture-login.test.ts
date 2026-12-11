@@ -307,6 +307,12 @@ test("S1: required flags, validation and refusals never echo a value", async () 
   await refused([...LOGIN, "extra"], "unexpected argument");
 });
 
+test("S2 (cPanel): capture login still refuses the service zks for a cPanel token account", async () => {
+  const origin = "https://host.example.com:2083";
+  const argv = replace(replace(replace(LOGIN, "--origin", origin), "--url", `${origin}/`), "--from", "zks/cpanel_cpuser_host.example.com_2083");
+  await refused(argv, "capture login cannot use the Keychain service zks");
+});
+
 test("S2: a dialog line over 300 characters is dialog_too_long; nothing is read", async () => {
   const h = withItem();
   const out = await run(replace(LOGIN, "--url", `${URL_}?${"a".repeat(400)}`), h.deps);

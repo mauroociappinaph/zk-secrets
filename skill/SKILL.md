@@ -43,18 +43,28 @@ When a task needs a website login (a hosting panel such as HostGator or cPanel, 
 - `loggedIn: true`: continue. `loggedIn: false` with `pending: "2fa"` or `"captcha"`: stop and tell the human to finish the 2FA or captcha in the browser, then continue. With `--isolated` the page stays open in the capture profile and the output names it (`space`, `page`): tell the human to finish the challenge there; do not claim or drive that space yourself. `pending: "unknown"`: the login did not go through (wrong password or selectors); snapshot the page (zks blanks the password field before reporting, so no password is shown), tell the human, do not loop. `login_redirected`: the page left the origin; report `finalOrigin` and do not retry blindly.
 - Prefer `--isolated` when a capture profile is configured; log out when the task is done.
 
-### Flow A — missing provider token (`missing_token` for Vercel, Railway or Supabase; `vercel_forbidden`)
+### Flow A — missing provider token (`missing_token` for Vercel, Railway, Supabase or cPanel; `vercel_forbidden`)
 
 | Provider | Token page | Store | `--origin` (pinned, mandatory) |
 |---|---|---|---|
 | Vercel | `https://vercel.com/account/settings/tokens` | `zks/vercel` | `https://vercel.com` |
 | Railway | `https://railway.com/account/tokens` | `zks/railway` | `https://railway.com` |
 | Supabase | `https://supabase.com/dashboard/account/tokens` | `zks/supabase` | `https://supabase.com` |
+| cPanel | Security » Manage API Tokens, after `zks capture login --recipe cpanel --origin <origin>` | `zks/cpanel_<user>_<host>[_<port>]`, exactly as the `missing_token` message names it | the target's `origin`, `https://<host>[:<port>]`, as the message names it |
 
 1. Open the token page in your TaskSpace. Take a snapshot **before** creating anything (no secret is shown yet).
 2. Fill the form yourself: name `zks-<hostname>` (`hostname -s`), the shortest sensible expiry the provider offers (for example 30 or 90 days), scope limited to the team that owns the project.
 3. Do not click the final create button. Run `zks capture read --space ID --page p1 --click "<create button>" --selector "<element that will show the token>" --store zks/<provider> --origin <pinned origin>`. The element usually lives in the dialog that opens, for example `[role=dialog] input[readonly]` or `[role=dialog] code`.
 4. Check with `zks auth status`, then retry the apply.
+
+cPanel (one token per cPanel account; the token screen was not verified on a live server, so find every selector by snapshot, none is fixed):
+
+1. Log in: `zks capture login --recipe cpanel --origin <origin> --user <cPanel user> --from <svc>/<account> (--isolated | --space ID --page p1)` (see Logging in above).
+2. Open Security » Manage API Tokens and click Create. Take a snapshot **before** creating the token (no secret is shown yet) and pick the selectors from it.
+3. Fill the form yourself: name `zks-<hostname>` (`hostname -s`; letters, digits, `-`, `_`, at most 50), and an expiry date (the shortest sensible one, for example 30 or 90 days).
+4. Do not click the final create button. Run `zks capture read --space ID --page p1 --click "<Create button>" --selector "<token element>" --store zks/<account> --origin <origin>`, with `<account>` and `<origin>` exactly as the `missing_token` message gives them. cPanel shows the token only once.
+5. Confirm "Yes, I Saved My Token": zks has already moved the page to `about:blank`, so open Manage API Tokens again, click "Yes, I Saved My Token" if cPanel still asks, and check that `zks-<hostname>` is listed (snapshot is safe here: the token is shown only once). `zks auth status` does not list cPanel tokens: retry the apply.
+6. If Manage API Tokens is missing, the hosting provider disabled API tokens (or the login is a team user): tell the human; do not look for another way in.
 
 ### Flow B — third-party API key (a public data API, a SaaS)
 
@@ -130,7 +140,7 @@ Capture straight into the Keychain item the app expects. Example: a tool that re
    | 3 | not approved: denied, timed out or no GUI; nothing was written |
 
 7. **Credentials.**
-   - `missing_token` for Vercel, Railway or Supabase: Flow A. Never ask the human for the token.
+   - `missing_token` for Vercel, Railway, Supabase or cPanel: Flow A. Never ask the human for the token.
    - `vercel_forbidden` (Vercel answered 401/403): the `zks/vercel` token cannot access that project, usually because its scope is another team or the personal account, or it expired. Do not report it as "no permission" and stop: run Flow A, choosing as scope the team the message names (or the personal account), replace `zks/vercel` (replacing an existing token opens an approval dialog for the human: say so and wait, never click it), then retry the apply (or the `zks rotate --check`, where it shows as `unknown` with this message as its reason). Only if the logged-in Vercel account is not a member of that team, tell the human which team to join.
    - AWS uses the existing AWS SSO or profile. If credentials are expired, run `aws sso login` (add `--profile <name>` when the target sets `profile`) yourself; the human only completes the browser sign-in or 2FA step if one appears.
    - GitHub: zks reads the `gh auth login` token with `gh auth token` and calls `api.github.com` itself. If `missing_token`, run `gh auth login --web` yourself and finish the device flow in ego-browser; `github_unavailable` means `gh` was not found at install time (install it with `brew install gh`, then reinstall zks as in step 1); `github_failed` carries the HTTP status (for example 403: the login lacks write access to the repo).

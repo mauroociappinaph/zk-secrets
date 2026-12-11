@@ -39,6 +39,7 @@ import { WHERE_MAX_FILES, isDotenvTemplate, scanProject, type Reference } from "
 import type { Operation, Policy, Provider, SourceSpec, TargetConfig } from "./policy/types.ts";
 import { Redactor } from "./secret/redactor.ts";
 import { SecretBuffer } from "./secret/secret-buffer.ts";
+import { cpanelTokenOrigin } from "./sinks/cpanel.ts";
 import { SinkError, type AwsClientFactory, type Sink } from "./sinks/types.ts";
 import { TokenBucketRateLimiter, checkRateLimit } from "./rate-limit/rate-limiter.ts";
 import { detectPolicy } from "./init/detect.ts";
@@ -66,6 +67,8 @@ const ALWAYS_ALLOW_NOTE =
 
 export const TOKEN_ACCOUNTS = ["vercel", "railway", "supabase", "netlify", "sheets-hmac"] as const;
 export type TokenAccount = (typeof TOKEN_ACCOUNTS)[number];
+/** The zks token accounts `auth set|delete` and `capture read` take, as their refusals name them. */
+const TOKEN_ACCOUNTS_TEXT = `${TOKEN_ACCOUNTS.join(", ")}, or a cPanel token account cpanel_<user>_<host>[_<port>]`;
 
 export interface ZksConfig {
   sheets?: { webhookUrl?: string };
@@ -1432,11 +1435,11 @@ async function init(deps: Deps, path: string | undefined, project: string | unde
   return json(EXIT_OK, { ok: true, created: file, detected: detect ? detected : undefined });
 }
 
-function parseAccount(value: string | undefined): TokenAccount {
-  if (!value || !(TOKEN_ACCOUNTS as readonly string[]).includes(value)) {
-    throw new UsageError(`provider must be one of ${TOKEN_ACCOUNTS.join(", ")}`);
+function parseAccount(value: string | undefined): string {
+  if (!value || (!(TOKEN_ACCOUNTS as readonly string[]).includes(value) && cpanelTokenOrigin(value) === null)) {
+    throw new UsageError(`provider must be one of ${TOKEN_ACCOUNTS_TEXT}`);
   }
-  return value as TokenAccount;
+  return value;
 }
 
 async function auth(deps: Deps, sub: string | undefined, arg: string | undefined): Promise<RunOutput> {
@@ -2041,10 +2044,11 @@ function parseCapture(sub: string | undefined, flags: Map<string, string>): Capt
     const { service, account } = keychainRef(flags.get("--store") as string, "--store");
     if (service.toLowerCase() === ZKS_KEYCHAIN_SERVICE) {
       // Any other spelling of the service would store a token zks never reads.
-      if (service !== ZKS_KEYCHAIN_SERVICE || !(TOKEN_ACCOUNTS as readonly string[]).includes(account)) {
-        throw new UsageError(`the Keychain service zks only takes captured provider tokens: ${TOKEN_ACCOUNTS.join(", ")}`);
+      // A cPanel token account is pinned to the origin its name encodes.
+      const pinned = (TOKEN_ACCOUNTS as readonly string[]).includes(account) ? PINNED_CAPTURE_ORIGINS[account as TokenAccount] : cpanelTokenOrigin(account);
+      if (service !== ZKS_KEYCHAIN_SERVICE || pinned === null) {
+        throw new UsageError(`the Keychain service zks only takes captured provider tokens: ${TOKEN_ACCOUNTS_TEXT}`);
       }
-      const pinned = PINNED_CAPTURE_ORIGINS[account as TokenAccount];
       if (origin !== pinned) throw new UsageError(`zks/${account} can only be captured with --origin ${pinned}`);
     }
     return { mode: "read", sourceKind: "capture-read", service, account, generateBytes: null, ...common };

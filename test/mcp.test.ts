@@ -34,7 +34,7 @@ test("MCP zks_version returns the zks version", async () => {
   const deps = await buildMcpDeps({ home: h.dir, user: "tester", agentId: "test" });
   const result = await callTool(deps, "zks_version", {});
   assert.equal(result.ok, true);
-  assert.equal((result.data as { version: string }).version, "2.0.1");
+  assert.equal((result.data as { version: string }).version, "2.1.0");
 });
 
 test("MCP zks_validate with missing policy file returns usage error", async () => {
@@ -94,7 +94,7 @@ test("MCP zks_doctor returns a report", async () => {
   const result = await callTool(deps, "zks_doctor", {});
   assert.equal(result.ok, true);
   const data = result.data as { version?: string; platform?: string };
-  assert.equal(data.version, "2.0.1");
+  assert.equal(data.version, "2.1.0");
   assert.equal(data.platform, process.platform);
 });
 
@@ -147,7 +147,7 @@ test("MCP protocol: initialize returns protocol version and server info", async 
   assert.equal(result.protocolVersion, "2024-11-05");
   assert.ok(result.capabilities.tools);
   assert.equal(result.serverInfo.name, "zks");
-  assert.equal(result.serverInfo.version, "2.0.1");
+  assert.equal(result.serverInfo.version, "2.1.0");
 });
 
 test("MCP protocol: tools/list before initialize is refused", async () => {

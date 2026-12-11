@@ -804,6 +804,11 @@ test("S11: other commands still refuse the capture options with exit 2 and touch
 
 // Reserved service zks
 
+const ZKS_ONLY =
+  "the Keychain service zks only takes captured provider tokens: vercel, railway, supabase, netlify, sheets-hmac, or a cPanel token account cpanel_<user>_<host>[_<port>]";
+const CPANEL_ACCOUNT = "cpanel_cpuser_host.example.com_2083";
+const CPANEL_ORIGIN = "https://host.example.com:2083";
+
 const PINNED: Record<string, string> = {
   vercel: "https://vercel.com",
   railway: "https://railway.com",
@@ -826,7 +831,7 @@ test("S11: zks provider tokens are captured only from their pinned origin", asyn
 });
 
 test("S11: other zks accounts and every zks fill are refused", async () => {
-  const message = "the Keychain service zks only takes captured provider tokens: vercel, railway, supabase, netlify, sheets-hmac";
+  const message = ZKS_ONLY;
   for (const account of ["trust-hmac", "audit-head", "Vercel", "github"]) {
     await refused([...replace(READ, "--store", `zks/${account}`), "--origin", "https://vercel.com"], message);
     await refused([...replace(READ, "--store", `Zks/${account}`), "--origin", "https://vercel.com"], message);
@@ -837,6 +842,44 @@ test("S11: other zks accounts and every zks fill are refused", async () => {
   await refused(replace(GENERATE, "--store", "zks/vercel"), fillMessage);
   await refused(replace(FROM, "--from", "zks/vercel"), fillMessage);
   await refused(replace(FROM, "--from", "ZKS/trust-hmac"), fillMessage);
+});
+
+test("S2: a cPanel token account is captured with the origin its name encodes", async () => {
+  for (const [account, origin] of [[CPANEL_ACCOUNT, CPANEL_ORIGIN], ["cpanel_cpuser_host.example.com", "https://host.example.com"]] as const) {
+    const h = harness({ exec: OK(30) });
+    const out = await run([...replace(READ, "--store", `zks/${account}`), "--origin", origin], h.deps);
+    assert.equal(out.exitCode, 0, out.stdout);
+    assert.ok(egoCalls(h)[0]!.input.includes(`"origin":"${origin}"`));
+    assert.ok(egoCalls(h)[0]!.input.includes(`"account":"${account}"`));
+  }
+});
+
+test("S2: a cPanel token account with another or no origin is refused", async () => {
+  const pinned = `zks/${CPANEL_ACCOUNT} can only be captured with --origin ${CPANEL_ORIGIN}`;
+  await refused(replace(READ, "--store", `zks/${CPANEL_ACCOUNT}`), pinned);
+  for (const origin of ["https://host.example.com", "https://evil.example:2083", "https://vercel.com"]) {
+    await refused([...replace(READ, "--store", `zks/${CPANEL_ACCOUNT}`), "--origin", origin], pinned);
+  }
+});
+
+test("S2: a malformed zks/cpanel_ account is refused", async () => {
+  for (const account of [
+    "cpanel_CPUSER_host.example.com",
+    "cpanel_1user_host.example.com",
+    "cpanel_cpuser_",
+    "cpanel_cpuser_host.example.com_2083_1",
+    "cpanel_cpuser_host.example.com_443",
+    "cpanel_cpuser_Host.example.com",
+    "cpanel_cpuser_-host.example.com",
+  ]) {
+    await refused([...replace(READ, "--store", `zks/${account}`), "--origin", "https://host.example.com"], ZKS_ONLY);
+  }
+});
+
+test("S2: capture fill still refuses the service zks for a cPanel token account", async () => {
+  const fillMessage = "capture fill cannot use the Keychain service zks";
+  await refused(replace(replace(GENERATE, "--store", `zks/${CPANEL_ACCOUNT}`), "--origin", CPANEL_ORIGIN), fillMessage);
+  await refused(replace(replace(FROM, "--from", `zks/${CPANEL_ACCOUNT}`), "--origin", CPANEL_ORIGIN), fillMessage);
 });
 
 // Help

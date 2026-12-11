@@ -210,7 +210,7 @@ function validateTarget(path: string, target: unknown, issues: string[]): void {
       }
       break;
     case "cpanel":
-      if (typeof target.origin !== "string" || !CPANEL_ORIGIN.test(target.origin) || !isCanonicalOrigin(target.origin)) {
+      if (typeof target.origin !== "string" || !isCpanelOrigin(target.origin)) {
         issues.push(`${path}.origin: must be an https:// origin with a lower-case host and an optional port, no path, at most 96 characters`);
       }
       requireString(`${path}.user`, target.user, CPANEL_USER, issues);
@@ -225,6 +225,16 @@ function validateTarget(path: string, target: unknown, issues: string[]): void {
       }
       break;
   }
+}
+
+/** A cPanel target origin as the policy accepts it (also the origin a cPanel token account encodes). */
+export function isCpanelOrigin(origin: string): boolean {
+  return CPANEL_ORIGIN.test(origin) && isCanonicalOrigin(origin);
+}
+
+/** A cPanel account name as the policy accepts it. */
+export function isCpanelUser(user: string): boolean {
+  return CPANEL_USER.test(user);
 }
 
 /** The URL parser keeps it unchanged: a valid port and no default port written out (`:443`). */
