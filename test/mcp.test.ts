@@ -7,7 +7,7 @@ import { fileURLToPath } from "node:url";
 import { buildMcpDeps } from "../src/mcp/deps.ts";
 import { handleRequest, type JsonRpcResponse } from "../src/mcp/server.ts";
 import { callTool, MCP_TOOLS } from "../src/mcp/tools.ts";
-import { harness } from "./helpers.ts";
+import { fakeKeychain, harness } from "./helpers.ts";
 
 test("MCP tools/list returns all expected tools", () => {
   const names: string[] = MCP_TOOLS.map((t) => t.name);
@@ -90,7 +90,7 @@ test("MCP zks_capture_recipes returns all recipes", async () => {
 
 test("MCP zks_doctor returns a report", async () => {
   const h = harness({});
-  const deps = await buildMcpDeps({ home: h.dir, user: "tester", agentId: "test" });
+  const deps = await buildMcpDeps({ home: h.dir, user: "tester", agentId: "test" }, fakeKeychain().keychain);
   const result = await callTool(deps, "zks_doctor", {});
   assert.equal(result.ok, true);
   const data = result.data as { version?: string; platform?: string };
@@ -130,7 +130,7 @@ test("MCP zks_where with unknown variable returns ok", async () => {
 
 test("MCP zks_auth_status returns token status", async () => {
   const h = harness({});
-  const deps = await buildMcpDeps({ home: h.dir, user: "tester", agentId: "test" });
+  const deps = await buildMcpDeps({ home: h.dir, user: "tester", agentId: "test" }, fakeKeychain().keychain);
   const result = await callTool(deps, "zks_auth_status", {});
   assert.equal(result.ok, true);
   const data = result.data as { ok?: boolean; tokens?: Record<string, boolean> };
