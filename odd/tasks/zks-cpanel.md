@@ -37,8 +37,8 @@ Design (agent-owned):
 
 ## Tasks
 
-- [ ] T1 — S1, S3 (sink part): `cpanel` provider, sink, policy validation, describe, trust, help, README, architecture, tests. Route: worker. Commit:
-- [ ] T2 — S2, S3 (token part): token account, capture pin, `auth set|delete`, skill, help, README, CHANGELOG, version 2.1.0, tests. Route: worker. Risk: item 2 (changes the guard on what `capture read` may store under `zks/`). Own commit:
+- [x] T1 — S1, S3 (sink part): `cpanel` provider, sink, policy validation, describe, trust, help, README, architecture, tests. Route: worker. Commit: d0304b1
+- [x] T2 — S2, S3 (token part): token account, capture pin, `auth set|delete`, skill, help, README, CHANGELOG, version 2.1.0, tests. Route: worker. Risk: item 2 (changes the guard on what `capture read` may store under `zks/`). Own commit: 576e222
 - [ ] T3 — Independent verification of S1–S3 (gentle-ai-verify) and native review of the T2 commit if due. Route: parent.
 
 ## Log
@@ -56,3 +56,5 @@ L3: Decision: POST body only. A value in a URL would land in the server's reques
 L4: Decision: the sink never creates the file. The documentation does not say how a missing file differs from another read failure, so any failed read stops the write.
 
 L5: T1 result. Token account format: `cpanel_<user>_<host>` or `cpanel_<user>_<host>_<port>` (`cpanelTokenAccount` in `src/sinks/cpanel.ts`). The preferred `cpanel:<user>@<host:port>` was not usable: `keychainRef` in `src/run.ts` only accepts `[A-Za-z0-9_.-]{1,128}`. It is injective because a valid user (`^[a-z][a-z0-9]{0,31}$`) and a host never contain `_`. `zks apply` writes sequentially (`await sink.apply` inside both loops of `src/run.ts`), so two variables for the same file never overlap; the `dotenv` sink relies on the same. A redirect surfaces as `cpanel_unreachable`. Evidence: `npm run check` 492 tests, 0 failed.
+
+L6: T2 result (commit 576e222). `cpanelTokenOrigin(account)` is the inverse of `cpanelTokenAccount`; `capture read` pins a cPanel account to the origin its name encodes. The agent chooses the account name, so the pin does not restrict which server it captures from; it ties the token to the server the sink sends it to. Differential against d0304b1: only the two intentionally extended refusal texts differ. Evidence: `npm run check` 500 tests, 0 failed. Slice boundary: T1 and T2 are separate commits (377 and about 400 authored lines).
