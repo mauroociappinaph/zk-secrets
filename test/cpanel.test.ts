@@ -115,6 +115,37 @@ test("S1: the answer is read with or without the documented result wrapper", asy
   assert.equal(form(c.fetch.calls[1]!).content, `A=1\nAPI_KEY="${CANARY}"\n`);
 });
 
+test("S1: the result wrapper wins over the top level, and an empty or malformed wrapper writes nothing", async () => {
+  const message = `cannot read /home/cpuser/app/.env at ${ORIGIN}; create the file (empty) in cPanel File Manager and check the token, then apply again`;
+  for (const body of [
+    { result: {}, status: 1, data: { content: "TOP\n" } },
+    { result: [], status: 1, data: { content: "TOP\n" } },
+    { result: [{ status: 1, data: { content: "ARR\n" } }] },
+    { result: { status: 1, data: { content: 7 } }, status: 1, data: { content: "TOP\n" } },
+    { result: { status: 0, data: { content: "W\n" } }, status: 1, data: { content: "TOP\n" } },
+    { result: null, status: 1, data: { content: "TOP\n" } },
+    { result: "x", status: 1, data: { content: "TOP\n" } },
+  ]) {
+    const c = ctx(() => ({ body }));
+    await rejects(cpanelSink.apply(op(), SecretBuffer.fromString(CANARY), c.context), "cpanel_read_failed", message, 200);
+    assert.equal(c.fetch.calls.length, 1);
+  }
+  const c = ctx((call) =>
+    call.init.method === "GET" ? { body: { result: { status: 1, data: { content: "WRAP\n" } }, status: 0, data: { content: "TOP\n" } } } : { body: { result: { status: 1 } } },
+  );
+  await cpanelSink.apply(op(), SecretBuffer.fromString(CANARY), c.context);
+  assert.equal(c.fetch.calls.length, 2);
+  assert.equal(form(c.fetch.calls[1]!).content, `WRAP\nAPI_KEY="${CANARY}"\n`);
+});
+
+test("S1: a wrapped write status other than 1 is cpanel_failed", async () => {
+  for (const body of [{ result: { status: 0, errors: [CANARY] } }, { result: {} }, { result: { status: 0 }, status: 1 }, { result: null, status: 1 }]) {
+    const c = ctx((call) => (call.init.method === "GET" ? { body: { status: 1, data: { content: "" } } } : { body }));
+    await rejects(cpanelSink.apply(op(), SecretBuffer.fromString(CANARY), c.context), "cpanel_failed", "cPanel HTTP 200", 200);
+    assert.equal(c.fetch.calls.length, 2);
+  }
+});
+
 test("S1: HTTP 200 with status 0 on the write is cpanel_failed", async () => {
   const c = ctx((call) => (call.init.method === "GET" ? { body: { status: 1, data: { content: "" } } } : { body: { status: 0, errors: [CANARY] } }));
   await rejects(cpanelSink.apply(op(), SecretBuffer.fromString(CANARY), c.context), "cpanel_failed", "cPanel HTTP 200", 200);

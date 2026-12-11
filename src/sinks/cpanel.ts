@@ -61,12 +61,14 @@ type UapiResult = { status?: unknown; data?: { content?: unknown } | null };
 
 /**
  * The UAPI result of an answer. The API reference documents it inside `result`; HTTP clients of
- * `/execute` report it at the top level. Both are read; anything else is no result.
+ * `/execute` report it at the top level. An answer with a `result` key is read only there (a
+ * `result` that is not an object is no result); one without it is read at the top level.
  */
 function result(body: unknown): UapiResult | null {
   if (typeof body !== "object" || body === null) return null;
-  const wrapped = (body as { result?: unknown }).result;
-  return (typeof wrapped === "object" && wrapped !== null ? wrapped : body) as UapiResult;
+  if (!Object.hasOwn(body, "result")) return body as UapiResult;
+  const wrapped = (body as { result: unknown }).result;
+  return typeof wrapped === "object" && wrapped !== null ? (wrapped as UapiResult) : null;
 }
 
 /**
