@@ -1,5 +1,7 @@
 import assert from "node:assert/strict";
 import { spawn } from "node:child_process";
+import { writeFileSync } from "node:fs";
+import { join } from "node:path";
 import { test } from "node:test";
 import { fileURLToPath } from "node:url";
 import { buildMcpDeps } from "../src/mcp/deps.ts";
@@ -32,7 +34,7 @@ test("MCP zks_version returns the zks version", async () => {
   const deps = await buildMcpDeps({ home: h.dir, user: "tester", agentId: "test" });
   const result = await callTool(deps, "zks_version", {});
   assert.equal(result.ok, true);
-  assert.equal((result.data as { version: string }).version, "1.0.0");
+  assert.equal((result.data as { version: string }).version, "2.0.1");
 });
 
 test("MCP zks_validate with missing policy file returns usage error", async () => {
@@ -92,7 +94,7 @@ test("MCP zks_doctor returns a report", async () => {
   const result = await callTool(deps, "zks_doctor", {});
   assert.equal(result.ok, true);
   const data = result.data as { version?: string; platform?: string };
-  assert.equal(data.version, "1.0.0");
+  assert.equal(data.version, "2.0.1");
   assert.equal(data.platform, process.platform);
 });
 
@@ -115,8 +117,11 @@ test("MCP zks_plan with missing policy returns usage error", async () => {
 });
 
 test("MCP zks_where with unknown variable returns ok", async () => {
+  // Its own policy and cwd: without them the test read whatever zks.policy.json the repository root had.
+  const policy = { version: 1, project: "acme", targets: { gh: { provider: "github", repo: "acme/web" } }, variables: { PLAIN: { sensitive: false, value: "x", targets: ["gh"] } } };
   const h = harness({});
-  const deps = await buildMcpDeps({ home: h.dir, user: "tester", agentId: "test" });
+  writeFileSync(join(h.dir, "zks.policy.json"), JSON.stringify(policy));
+  const deps = await buildMcpDeps({ home: h.dir, user: "tester", agentId: "test", cwd: h.dir });
   const result = await callTool(deps, "zks_where", { name: "DOES_NOT_EXIST" });
   assert.equal(result.ok, true);
   const data = result.data as { name?: string; managed?: unknown[]; unmanaged?: unknown[]; consumers?: unknown[] };
@@ -142,7 +147,7 @@ test("MCP protocol: initialize returns protocol version and server info", async 
   assert.equal(result.protocolVersion, "2024-11-05");
   assert.ok(result.capabilities.tools);
   assert.equal(result.serverInfo.name, "zks");
-  assert.equal(result.serverInfo.version, "2.0.0");
+  assert.equal(result.serverInfo.version, "2.0.1");
 });
 
 test("MCP protocol: tools/list before initialize is refused", async () => {

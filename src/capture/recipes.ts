@@ -17,11 +17,13 @@ export interface LoginRecipe {
 }
 
 export const LOGIN_RECIPES: Record<string, LoginRecipe> = {
+  // Form checked on the live page on 2026-12-11 (portal.hostgator.com/login redirects here, which
+  // the old recipe reported as login_redirected). Still verified:false: no real login was run.
   hostgator: {
-    origin: "https://portal.hostgator.com",
-    url: "https://portal.hostgator.com/login",
-    userSelector: "input[name=email]",
-    passwordSelector: "input[name=password]",
+    origin: "https://www.hostgator.com",
+    url: "https://www.hostgator.com/my-account/login",
+    userSelector: "#userLoginName",
+    passwordSelector: "#password",
     submitSelector: "button[type=submit]",
     successSelector: null,
     requiresOrigin: false,

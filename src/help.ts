@@ -74,9 +74,9 @@ Usage:
                                               directory) in a Keychain item exactly as read, then delete
                                               the file; always asks first (path, size, store); length only;
                                               the file is kept on any failure (fileDeleted false if unlink failed)
-  zks capture recipes                         List login recipes (hostgator, cpanel); --recipe NAME fills
-                                              the flags not given; verified:false = selectors not yet
-                                              confirmed on a real run
+  zks capture recipes                         List login recipes (hostgator, cpanel, github, vercel, railway,
+                                              supabase, netlify, cloudflare); --recipe NAME fills the flags
+                                              not given; verified:false = not yet confirmed on a real login
   zks audit list [--limit N] [--project P]    Show audit records (metadata only)
   zks audit verify                            Check the audit hash chain
   zks audit sync                              Push pending audit records to Google Sheets
