@@ -7,6 +7,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [2.2.0] - 2026-12-11
+
 ### Added
 
 - `zks capture fill --generate-password LENGTH [--symbols CHARS]`: generates the filled password with the policy `password` generator (12–128 characters, at least one uppercase, lowercase, digit and symbol) instead of base64url bytes, with symbols only from `--symbols` (1–32 distinct printable ASCII punctuation characters; the generator's default set without it). For sites with password rules, such as Hostinger's VPS root password (`--symbols "-().&@?'#,/;+"`). `--generate`, `--generate-password` and `--from` exclude each other.
@@ -15,6 +17,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ### Changed
 
 - The `capture fill` usage text and the refusal `capture fill takes --store with --generate or --generate-password, or --from alone` name the new option.
+- Package and MCP `serverInfo.version`: `2.2.0`.
 
 ## [2.1.0] - 2026-12-11
 
