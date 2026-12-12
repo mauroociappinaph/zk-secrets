@@ -44,14 +44,17 @@ Usage:
   zks capture read --space ID --page LABEL --selector CSS --store SERVICE/ACCOUNT [--click SELECTOR] [--origin ORIGIN]
                                               In an ego-browser page: click, read the token element
                                               into the Keychain, blank it (value never shown)
-  zks capture fill --space ID --page LABEL --selector CSS (--store SERVICE/ACCOUNT --generate BYTES
-                   | --from SERVICE/ACCOUNT) --origin ORIGIN
+  zks capture fill --space ID --page LABEL --selector CSS (--store SERVICE/ACCOUNT (--generate BYTES
+                   | --generate-password LENGTH [--symbols CHARS]) | --from SERVICE/ACCOUNT) --origin ORIGIN
                                               Fill a new random (16-128 bytes) or a stored password
                                               into one password input of an ego-browser page; --from
-                                              into another origin than the item came from asks first
+                                              into another origin than the item came from asks first;
+                                              --generate-password: 12-128 characters with an upper, a
+                                              lower, a digit and a symbol, symbols only from --symbols
+                                              (1-32 distinct ASCII punctuation; default !#$%&()*+,-./:;<=>?@[]^_{|}~)
   zks capture read --isolated --url URL --selector CSS --store SERVICE/ACCOUNT [--click SELECTOR] --origin ORIGIN
-  zks capture fill --isolated --url URL --selector CSS (--store SERVICE/ACCOUNT --generate BYTES
-                   | --from SERVICE/ACCOUNT) --origin ORIGIN
+  zks capture fill --isolated --url URL --selector CSS (--store SERVICE/ACCOUNT (--generate BYTES
+                   | --generate-password LENGTH [--symbols CHARS]) | --from SERVICE/ACCOUNT) --origin ORIGIN
                                               Same, in a space zks opens itself in the capture-profile
                                               (not the agent's session) at URL, closed afterwards
   zks capture login --origin ORIGIN --url URL --user USERNAME --user-selector CSS --password-selector CSS
@@ -75,8 +78,9 @@ Usage:
                                               the file; always asks first (path, size, store); length only;
                                               the file is kept on any failure (fileDeleted false if unlink failed)
   zks capture recipes                         List login recipes (hostgator, cpanel, github, vercel, railway,
-                                              supabase, netlify, cloudflare); --recipe NAME fills the flags
-                                              not given; verified:false = not yet confirmed on a real login
+                                              supabase, netlify, cloudflare, hostinger); --recipe NAME fills
+                                              the flags not given; verified:false = not yet confirmed on a
+                                              real login
   zks audit list [--limit N] [--project P]    Show audit records (metadata only)
   zks audit verify                            Check the audit hash chain
   zks audit sync                              Push pending audit records to Google Sheets

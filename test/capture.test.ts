@@ -758,7 +758,7 @@ test("S11: --origin is an https origin or a loopback http origin", async () => {
 
 test("S11: fill takes --store with --generate 16-128, or --from alone", async () => {
   const fillBase = ["capture", "fill", "--space", "4", "--page", "p1", "--selector", "#pw"];
-  const message = "capture fill takes --store with --generate, or --from alone";
+  const message = "capture fill takes --store with --generate or --generate-password, or --from alone";
   await refused([...fillBase, "--store", "app/pw"], message);
   await refused([...fillBase, "--generate", "24"], message);
   await refused([...fillBase, "--store", "app/pw", "--generate", "24", "--from", "app/x"], message);
@@ -775,7 +775,8 @@ test("S11: fill takes --store with --generate 16-128, or --from alone", async ()
 test("S11: required options and per-command flags", async () => {
   const usageText =
     "usage: zks capture read --space ID --page LABEL --selector CSS --store SERVICE/ACCOUNT [--click SELECTOR] [--origin ORIGIN] | " +
-    "zks capture fill --space ID --page LABEL --selector CSS (--store SERVICE/ACCOUNT --generate BYTES | --from SERVICE/ACCOUNT) --origin ORIGIN";
+    "zks capture fill --space ID --page LABEL --selector CSS (--store SERVICE/ACCOUNT (--generate BYTES | --generate-password LENGTH [--symbols CHARS]) " +
+    "| --from SERVICE/ACCOUNT) --origin ORIGIN";
   await refused(["capture"], usageText);
   await refused(["capture", "peek"], usageText);
   for (const flag of ["--space", "--page", "--selector", "--store"]) {

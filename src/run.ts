@@ -45,7 +45,7 @@ import { TokenBucketRateLimiter, checkRateLimit } from "./rate-limit/rate-limite
 import { detectPolicy } from "./init/detect.ts";
 import { bashCompletion, zshCompletion, fishCompletion } from "./completions/index.ts";
 import { mcpStdio } from "./mcp/server.ts";
-import { SourceError, clearClipboard, createResolver, pasteClipboard } from "./sources/resolve.ts";
+import { SourceError, clearClipboard, createResolver, generatePassword, pasteClipboard } from "./sources/resolve.ts";
 import { HELP_TEXT } from "./help.ts";
 import { constants as osConstants } from "node:os";
 import { isUtf8 } from "node:buffer";
@@ -159,6 +159,8 @@ const FLAGS_WITH_VALUE = [
   "--click",
   "--origin",
   "--generate",
+  "--generate-password",
+  "--symbols",
   "--from",
   "--url",
   "--user",
@@ -183,7 +185,19 @@ const COMMAND_FLAGS: Record<string, string[]> = {
   doctor: ["--fix"],
   "audit list": ["--limit", "--project"],
   "capture read": ["--space", "--page", "--selector", "--store", "--click", "--origin", "--isolated", "--url"],
-  "capture fill": ["--space", "--page", "--selector", "--store", "--generate", "--from", "--origin", "--isolated", "--url"],
+  "capture fill": [
+    "--space",
+    "--page",
+    "--selector",
+    "--store",
+    "--generate",
+    "--generate-password",
+    "--symbols",
+    "--from",
+    "--origin",
+    "--isolated",
+    "--url",
+  ],
   "capture login": [
     "--origin",
     "--url",
@@ -1585,7 +1599,8 @@ function configNotApproved(): RunOutput {
 
 const CAPTURE_USAGE =
   "usage: zks capture read --space ID --page LABEL --selector CSS --store SERVICE/ACCOUNT [--click SELECTOR] [--origin ORIGIN] | " +
-  "zks capture fill --space ID --page LABEL --selector CSS (--store SERVICE/ACCOUNT --generate BYTES | --from SERVICE/ACCOUNT) --origin ORIGIN";
+  "zks capture fill --space ID --page LABEL --selector CSS (--store SERVICE/ACCOUNT (--generate BYTES | --generate-password LENGTH [--symbols CHARS]) " +
+  "| --from SERVICE/ACCOUNT) --origin ORIGIN";
 const CAPTURE_SPACE = /^[1-9][0-9]{0,9}$/;
 const CAPTURE_PAGE = /^[A-Za-z0-9_-]{1,32}$/;
 const CAPTURE_SELECTOR = /^[\x20-\x7E]{1,300}$/;
@@ -1593,6 +1608,8 @@ const KEYCHAIN_ID = /^[A-Za-z0-9_.-]{1,128}$/;
 const CAPTURE_ORIGIN = /^(?:https:\/\/[a-z0-9.-]+|http:\/\/(?:127\.0\.0\.1|localhost))(?::\d{1,5})?$/;
 const MAX_CAPTURE_ORIGIN = 200;
 const CAPTURE_URL = /^[\x21-\x7E]{1,1000}$/;
+/** --symbols: printable ASCII punctuation only (no letters, digits or spaces); distinctness is checked apart. */
+const CAPTURE_SYMBOLS = /^[!-/:-@[-`{-~]{1,32}$/;
 /** An ego-browser profile id as `zks config set capture-profile` accepts it. */
 const CAPTURE_PROFILE = /^[A-Za-z0-9][A-Za-z0-9 _.-]{0,63}$/;
 /** Script refusals of an isolated capture: nothing was read or filled. */
@@ -1636,10 +1653,11 @@ interface CaptureRequest {
   selector: string;
   click: string | null;
   origin: string | null;
-  /** The item written (read, fill --generate) or filled (fill --from). */
+  /** The item written (read, fill --generate or --generate-password) or filled (fill --from). */
   service: string;
   account: string;
-  generateBytes: number | null;
+  /** What fill generates: random bytes (--generate) or a password (--generate-password); null otherwise. */
+  generate: { bytes: number } | { length: number; symbols: string | undefined } | null;
 }
 
 const CLIPBOARD_USAGE = "usage: zks capture clipboard --store SERVICE/ACCOUNT";
@@ -2051,26 +2069,40 @@ function parseCapture(sub: string | undefined, flags: Map<string, string>): Capt
       }
       if (origin !== pinned) throw new UsageError(`zks/${account} can only be captured with --origin ${pinned}`);
     }
-    return { mode: "read", sourceKind: "capture-read", service, account, generateBytes: null, ...common };
+    return { mode: "read", sourceKind: "capture-read", service, account, generate: null, ...common };
   }
 
   const store = flags.get("--store");
   const generate = flags.get("--generate");
+  const generatePasswordLength = flags.get("--generate-password");
+  const symbols = flags.get("--symbols");
   const from = flags.get("--from");
-  const generating = store !== undefined && generate !== undefined && from === undefined;
-  if (!generating && !(from !== undefined && store === undefined && generate === undefined)) {
-    throw new UsageError("capture fill takes --store with --generate, or --from alone");
+  const generating = store !== undefined && (generate === undefined) !== (generatePasswordLength === undefined) && from === undefined;
+  if (symbols !== undefined && generatePasswordLength === undefined) throw new UsageError("--symbols needs --generate-password");
+  if (!generating && !(from !== undefined && store === undefined && generate === undefined && generatePasswordLength === undefined)) {
+    throw new UsageError("capture fill takes --store with --generate or --generate-password, or --from alone");
   }
   // The origin pins where a value may go: page JavaScript on any other site could read the field.
   if (origin === null) throw new UsageError("capture fill needs --origin");
   const { service, account } = generating ? keychainRef(store as string, "--store") : keychainRef(from as string, "--from");
   if (service.toLowerCase() === ZKS_KEYCHAIN_SERVICE) throw new UsageError("capture fill cannot use the Keychain service zks");
-  if (!generating) return { mode: "fill", sourceKind: "capture-from", service, account, generateBytes: null, ...common };
+  if (!generating) return { mode: "fill", sourceKind: "capture-from", service, account, generate: null, ...common };
+  if (generatePasswordLength !== undefined) {
+    const length = Number(generatePasswordLength);
+    if (!/^[0-9]{1,3}$/.test(generatePasswordLength) || length < 12 || length > 128) {
+      throw new UsageError("--generate-password must be an integer between 12 and 128");
+    }
+    // Not secret, but a repeated symbol would weight the draw toward it.
+    if (symbols !== undefined && (!CAPTURE_SYMBOLS.test(symbols) || new Set(symbols).size !== symbols.length)) {
+      throw new UsageError("--symbols must be 1-32 distinct printable ASCII punctuation characters");
+    }
+    return { mode: "fill", sourceKind: "capture-generate", service, account, generate: { length, symbols }, ...common };
+  }
   const bytes = Number(generate);
   if (!/^[0-9]{1,3}$/.test(generate as string) || bytes < 16 || bytes > 128) {
     throw new UsageError("--generate must be an integer between 16 and 128");
   }
-  return { mode: "fill", sourceKind: "capture-generate", service, account, generateBytes: bytes, ...common };
+  return { mode: "fill", sourceKind: "capture-generate", service, account, generate: { bytes }, ...common };
 }
 
 /** An http(s) URL of printable ASCII; never echoed. */
@@ -2247,10 +2279,16 @@ async function capture(
 
       let outcome: CaptureOutcome;
       try {
-        if (req.generateBytes !== null) {
-          const random = (deps.randomBytes ?? nodeRandomBytes)(req.generateBytes);
-          const value = SecretBuffer.adopt(Buffer.from(random.toString("base64url"), "utf8"));
-          random.fill(0);
+        if (req.generate !== null) {
+          const randomSource = deps.randomBytes ?? nodeRandomBytes;
+          let value: SecretBuffer;
+          if ("length" in req.generate) {
+            value = generatePassword(req.generate.length, req.generate.symbols, randomSource);
+          } else {
+            const random = randomSource(req.generate.bytes);
+            value = SecretBuffer.adopt(Buffer.from(random.toString("base64url"), "utf8"));
+            random.fill(0);
+          }
           redactor.register(value);
           try {
             await deps.keychain.set(req.service, req.account, value);
@@ -2266,8 +2304,8 @@ async function capture(
         if (!(await restore())) return await fail("browser_failed");
         throw error;
       }
-      // A refused isolated fill --generate filled nothing: drop the item zks just created for it.
-      if (!outcome.ok && req.generateBytes !== null && !existed && ISOLATION_REFUSALS.includes(outcome.code)) {
+      // A refused isolated fill --generate(-password) filled nothing: drop the item zks just created for it.
+      if (!outcome.ok && req.generate !== null && !existed && ISOLATION_REFUSALS.includes(outcome.code)) {
         await deps.keychain.remove(req.service, req.account).catch(() => false);
       }
       // Awaited inside the try: the audit store must stay open until finish has synced the mirror.

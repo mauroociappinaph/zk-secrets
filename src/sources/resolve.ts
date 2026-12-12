@@ -213,13 +213,22 @@ class UniformIndex {
   }
 }
 
-function password(source: GenerateSource, random: (size: number) => Buffer): SecretBuffer {
+/**
+ * A password of `length` with at least one lowercase letter, uppercase letter, digit and character of
+ * `symbols` (distinct characters; the default set when omitted), and nothing else. Used by
+ * `zks capture fill --generate-password` for a site's own symbol rules.
+ */
+export function generatePassword(length: number, symbols: string | undefined, random: (size: number) => Buffer): SecretBuffer {
+  return password({ kind: "generate", format: "password", length }, random, symbols ?? SYMBOLS);
+}
+
+function password(source: GenerateSource, random: (size: number) => Buffer, symbols: string = SYMBOLS): SecretBuffer {
   const length = source.length ?? PASSWORD_DEFAULT_LENGTH;
   const classes = [
     source.lower !== false ? LOWER : "",
     source.upper !== false ? UPPER : "",
     source.digits !== false ? DIGITS : "",
-    source.symbols !== false ? SYMBOLS : "",
+    source.symbols !== false ? symbols : "",
   ].filter(Boolean);
   const all = classes.join("");
   const index = new UniformIndex(random);

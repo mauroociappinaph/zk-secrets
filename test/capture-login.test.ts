@@ -341,7 +341,8 @@ test("S1 (preserve): capture read/fill usage and the forbidden --password flag a
   const out = await run(["capture", "peek"], h.deps);
   assert.equal(parse(out.stdout).error.message,
     "usage: zks capture read --space ID --page LABEL --selector CSS --store SERVICE/ACCOUNT [--click SELECTOR] [--origin ORIGIN] | " +
-    "zks capture fill --space ID --page LABEL --selector CSS (--store SERVICE/ACCOUNT --generate BYTES | --from SERVICE/ACCOUNT) --origin ORIGIN");
+    "zks capture fill --space ID --page LABEL --selector CSS (--store SERVICE/ACCOUNT (--generate BYTES | --generate-password LENGTH [--symbols CHARS]) " +
+    "| --from SERVICE/ACCOUNT) --origin ORIGIN");
   const fill = await run(["capture", "fill", "--space", "4", "--page", "p1", "--selector", "#pw", "--from", ITEM, "--origin", ORIGIN, "--user", USER], h.deps);
   assert.equal(parse(fill.stdout).error.message, "option --user is not valid for capture fill");
 });
@@ -483,6 +484,17 @@ test("S4: capture recipes lists every recipe with its fields and verified flag",
         requiresOrigin: true,
         verified: false,
       },
+      {
+        name: "hostinger",
+        origin: "https://auth.hostinger.com",
+        url: "https://auth.hostinger.com/login",
+        userSelector: "input[type=email]",
+        passwordSelector: "input[type=password]",
+        submitSelector: "button[type=submit]",
+        successSelector: null,
+        requiresOrigin: false,
+        verified: false,
+      },
     ],
   });
   assert.deepEqual(Object.keys(LOGIN_RECIPES), [
@@ -494,6 +506,7 @@ test("S4: capture recipes lists every recipe with its fields and verified flag",
     "netlify",
     "cloudflare",
     "cpanel",
+    "hostinger",
   ]);
   await refused(["capture", "recipes", "--origin", ORIGIN], "option --origin is not valid for capture recipes");
 });
@@ -520,6 +533,28 @@ test("S4: --recipe fills the missing flags; explicit flags win", async () => {
   const cpOut = await run(["capture", "login", "--recipe", "cpanel", "--origin", "https://host.example:2083", "--space", "4", "--page", "p1", "--user", USER, "--from", ITEM], cp.deps);
   assert.equal(cpOut.exitCode, 0, cpOut.stdout);
   assert.ok(egoCalls(cp)[0]!.input.includes('"login":{"url":"https://host.example:2083/","user":"admin@example.com","userSelector":"#user","submitSelector":"#login_submit"'));
+});
+
+test("hostinger S2: --recipe hostinger logs in at auth.hostinger.com; landing on hpanel is login_redirected", async () => {
+  const argv = ["capture", "login", "--recipe", "hostinger", "--space", "4", "--page", "p1", "--user", USER, "--from", ITEM];
+  const h = withItem({ exec: ego('ZKS_RESULT {"ok":true,"loggedIn":true,"finalOrigin":"https://auth.hostinger.com"}') });
+  const out = await run(argv, h.deps);
+  assert.equal(out.exitCode, 0, out.stdout);
+  assert.equal(parse(out.stdout).origin, "https://auth.hostinger.com");
+  const script = egoCalls(h)[0]!.input;
+  assert.ok(script.includes('"selector":"input[type=password]"'));
+  assert.ok(script.includes('"origin":"https://auth.hostinger.com"'));
+  assert.ok(script.includes('"login":{"url":"https://auth.hostinger.com/login","user":"admin@example.com","userSelector":"input[type=email]","submitSelector":"button[type=submit]","successSelector":null}'));
+  assert.equal(h.human.approvals[0]![0], "Log in to https://auth.hostinger.com?");
+
+  // No allowed landing origin exists for recipes (odd/tasks/zks-hostinger.md L4).
+  const away = withItem({ exec: ego('ZKS_RESULT {"ok":false,"code":"login_redirected","finalOrigin":"https://hpanel.hostinger.com"}') });
+  const res = await run(argv, away.deps);
+  assert.equal(res.exitCode, 1, res.stdout);
+  const body = parse(res.stdout);
+  assert.equal(body.error.code, "login_redirected");
+  assert.equal(body.finalOrigin, "https://hpanel.hostinger.com");
+  assert.ok(!res.stdout.includes(CANARY));
 });
 
 // Help

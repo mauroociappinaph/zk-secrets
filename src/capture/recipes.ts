@@ -99,6 +99,20 @@ export const LOGIN_RECIPES: Record<string, LoginRecipe> = {
     requiresOrigin: true,
     verified: false,
   },
+  // hPanel. Selectors are a best effort: the form could not be inspected on 2026-12-11 (the page
+  // answers 403 to non-browser clients and the owner's browser was already signed in). A successful
+  // login lands on https://hpanel.hostinger.com, another origin, which capture login reports as
+  // login_redirected: recipes have no allowed landing origin yet (odd/tasks/zks-hostinger.md L4).
+  hostinger: {
+    origin: "https://auth.hostinger.com",
+    url: "https://auth.hostinger.com/login",
+    userSelector: "input[type=email]",
+    passwordSelector: "input[type=password]",
+    submitSelector: "button[type=submit]",
+    successSelector: null,
+    requiresOrigin: false,
+    verified: false,
+  },
 };
 
 /** The recipe of that exact name, or null; never a prototype key. */
