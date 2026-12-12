@@ -106,6 +106,27 @@ export function validatePolicy(input: unknown): Policy {
     validateTarget(`targets.${key}`, target, issues);
   }
 
+  if (input.environments !== undefined) {
+    if (!isObject(input.environments)) {
+      issues.push("environments: must be an object");
+    } else {
+      for (const [envName, env] of Object.entries(input.environments)) {
+        if (!/^[a-z][a-z0-9-]{0,31}$/.test(envName)) {
+          issues.push(`environments.${envName}: name must match ^[a-z][a-z0-9-]{0,31}$`);
+        }
+        if (!isObject(env) || !Array.isArray(env.targets)) {
+          issues.push(`environments.${envName}: must be an object with a targets array`);
+        } else {
+          for (const targetKey of env.targets) {
+            if (!Object.hasOwn(targets, targetKey)) {
+              issues.push(`environments.${envName}.targets: unknown target "${targetKey}"`);
+            }
+          }
+        }
+      }
+    }
+  }
+
   const variables = isObject(input.variables) ? input.variables : {};
   if (!isObject(input.variables)) issues.push("variables: must be an object");
   for (const [name, spec] of Object.entries(variables)) {
@@ -467,9 +488,11 @@ export function sourceKindOf(spec: VariableSpec): SourceKind {
 export interface Selection {
   only?: string[];
   targets?: string[];
+  /** Filter to targets in this environment (from policy.environments). */
+  environment?: string;
 }
 
-/** Expands variables × targets into operations, filtered by --only and --target. */
+/** Expands variables × targets into operations, filtered by --only, --target and --env. */
 export function planOperations(policy: Policy, selection: Selection = {}): Operation[] {
   const unknownNames = (selection.only ?? []).filter((n) => !Object.hasOwn(policy.variables, n));
   const unknownTargets = (selection.targets ?? []).filter((t) => !Object.hasOwn(policy.targets, t));
@@ -477,11 +500,20 @@ export function planOperations(policy: Policy, selection: Selection = {}): Opera
     ...unknownNames.map((n) => `--only: unknown variable "${n}"`),
     ...unknownTargets.map((t) => `--target: unknown target "${t}"`),
   ];
+  if (selection.environment !== undefined) {
+    const env = policy.environments?.[selection.environment];
+    if (!env) issues.push(`--env: unknown environment "${selection.environment}"`);
+  }
   if (issues.length > 0) throw new PolicyError(issues);
+
+  // If environment is specified, restrict targets to those in that environment.
+  const envTargets = selection.environment
+    ? new Set(policy.environments?.[selection.environment]?.targets ?? [])
+    : null;
 
   const selected = (name: string, variable: VariableSpec) =>
     (!selection.only || selection.only.includes(name)) &&
-    variable.targets.some((t) => !selection.targets || selection.targets.includes(t));
+    variable.targets.some((t) => (envTargets ? envTargets.has(t) : !selection.targets || selection.targets.includes(t)));
   const written = new Set(Object.entries(policy.variables).filter(([n, v]) => selected(n, v)).map(([n]) => n));
   for (const name of written) {
     for (const dep of generatedDependencies(policy, name)) {
@@ -497,6 +529,7 @@ export function planOperations(policy: Policy, selection: Selection = {}): Opera
     if (selection.only && !selection.only.includes(name)) continue;
     for (const targetKey of variable.targets) {
       if (selection.targets && !selection.targets.includes(targetKey)) continue;
+      if (envTargets && !envTargets.has(targetKey)) continue;
       const target = policy.targets[targetKey] as TargetConfig;
       ops.push({ name, targetKey, target, variable, sourceKind: sourceKindOf(variable) });
     }

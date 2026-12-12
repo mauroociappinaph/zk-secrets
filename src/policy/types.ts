@@ -164,6 +164,8 @@ export interface Policy {
   project: string;
   targets: Record<string, TargetConfig>;
   variables: Record<string, VariableSpec>;
+  /** Optional grouping of targets by environment name (e.g., dev, staging, prod). */
+  environments?: Record<string, { targets: string[] }>;
 }
 
 /** One variable written to one target. */

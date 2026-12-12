@@ -11,15 +11,15 @@ Usage:
                                               vercel.json, railway.toml, netlify.toml, docker-compose.yml
                                               and drafts targets and variables automatically
   zks validate [--policy FILE]                Check the policy
-  zks plan [--policy FILE] [--only A,B] [--target t1,t2]
+  zks plan [--policy FILE] [--only A,B] [--target t1,t2] [--env ENV]
                                               List the writes apply would make (no network)
-  zks apply [--policy FILE] [--only A,B] [--target t1,t2] [--agent LABEL]
+  zks apply [--policy FILE] [--only A,B] [--target t1,t2] [--env ENV] [--agent LABEL]
                                               Ask for approval, then write values to providers
-  zks rotate NAME [--target t1,t2] [--policy FILE]
+  zks rotate NAME [--target t1,t2] [--env ENV] [--policy FILE]
                                               Write a NEW value of a generated variable to its targets
                                               and its derived variables; always asks (no revocation)
                                               --target must cover every derived variable's targets
-  zks rotate NAME --check [--target t1,t2] [--policy FILE]
+  zks rotate NAME --check [--target t1,t2] [--env ENV] [--policy FILE]
                                               Ask each destination of NAME and its derived variables
                                               when it last changed (metadata, never a value) vs the
                                               last audited write: current, stale, missing or unknown;
@@ -28,7 +28,10 @@ Usage:
                                               Run one command with the variables as its env vars only;
                                               always asks (shows command, args, dir, names); exits
                                               with the command's code and prints nothing of its own
-  zks inventory [--project P] [--policy FILE] [--older-than <N>d]
+  zks dev [--policy FILE] -- <command> [args...]
+                                              Find the dotenv target (prefers "dev" or "local") and run
+                                              the command with all variables targeting it; always asks
+  zks inventory [--project P] [--policy FILE] [--older-than <N>d] [--env ENV]
                                               Which variable is in which destination, how old,
                                               and how to renew each (renew: rotate, source or edit;
                                               audit log metadata, no network); --older-than keeps

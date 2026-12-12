@@ -149,6 +149,7 @@ const FLAGS_WITH_VALUE = [
   "--policy",
   "--only",
   "--target",
+  "--env",
   "--agent",
   "--limit",
   "--project",
@@ -176,11 +177,12 @@ const FLAGS_WITH_VALUE = [
 const COMMAND_FLAGS: Record<string, string[]> = {
   init: ["--policy", "--project", "--detect"],
   validate: ["--policy"],
-  plan: ["--policy", "--only", "--target"],
-  apply: ["--policy", "--only", "--target", "--agent"],
-  rotate: ["--policy", "--target", "--check"],
+  plan: ["--policy", "--only", "--target", "--env"],
+  apply: ["--policy", "--only", "--target", "--env", "--agent"],
+  rotate: ["--policy", "--target", "--check", "--env"],
   run: ["--policy", "--only", "--agent"],
-  inventory: ["--policy", "--project", "--older-than"],
+  dev: ["--policy"],
+  inventory: ["--policy", "--project", "--older-than", "--env"],
   where: ["--policy"],
   doctor: ["--fix"],
   "audit list": ["--limit", "--project"],
@@ -226,7 +228,7 @@ const SUBCOMMANDS: Record<string, string[]> = {
   trust: ["list", "remove"],
   capture: ["read", "fill", "login", "recipes", "clipboard", "file"],
 };
-const COMMANDS = ["init", "validate", "plan", "apply", "rotate", "run", "inventory", "where", "doctor", "completions", "mcp", ...Object.keys(SUBCOMMANDS)];
+const COMMANDS = ["init", "validate", "plan", "apply", "rotate", "run", "dev", "inventory", "where", "doctor", "completions", "mcp", ...Object.keys(SUBCOMMANDS)];
 
 interface ParsedArgs {
   positionals: string[];
@@ -276,6 +278,7 @@ function positionalLimit(command: string, sub: string | undefined): number | und
     case "inventory":
     case "doctor":
     case "run":
+    case "dev":
       return 1;
     case "rotate":
     case "where":
@@ -408,8 +411,8 @@ async function dispatch(argv: string[], deps: Deps, redactor: Redactor): Promise
   // Every other command still parses the whole argv, where -- is an unknown option.
   const separator = argv.indexOf("--");
   let { positionals, flags } = parseArgs(separator < 0 ? argv : argv.slice(0, separator));
-  const runArgv = positionals[0] === "run" && separator >= 0 ? argv.slice(separator + 1) : null;
-  if (positionals[0] !== "run") ({ positionals, flags } = parseArgs(argv));
+  const runArgv = (positionals[0] === "run" || positionals[0] === "dev") && separator >= 0 ? argv.slice(separator + 1) : null;
+  if (positionals[0] !== "run" && positionals[0] !== "dev") ({ positionals, flags } = parseArgs(argv));
   const [command, sub, arg] = positionals;
   if (flags.has("--version")) return { exitCode: EXIT_OK, stdout: `${deps.version}\n` };
   if (flags.has("--help") || command === undefined || command === "help") return { exitCode: EXIT_OK, stdout: HELP_TEXT };
@@ -447,6 +450,8 @@ async function dispatch(argv: string[], deps: Deps, redactor: Redactor): Promise
       return rotate(deps, sub, flags, redactor);
     case "run":
       return runCommand(deps, runArgv, flags, redactor);
+    case "dev":
+      return devCommand(deps, runArgv, flags, redactor);
     case "inventory":
       return inventory(deps, flags);
     case "where":
@@ -517,7 +522,7 @@ function notFixable(fix: PermissionFix, report: Record<string, unknown>): NotFix
 }
 
 function selection(flags: Map<string, string>) {
-  return { only: list(flags.get("--only")), targets: list(flags.get("--target")) };
+  return { only: list(flags.get("--only")), targets: list(flags.get("--target")), environment: flags.get("--env") };
 }
 
 async function apply(deps: Deps, flags: Map<string, string>, redactor: Redactor): Promise<RunOutput> {
@@ -916,6 +921,58 @@ async function runCommand(
   if (exit.code !== null) return { exitCode: exit.code, stdout: "" };
   const number = exit.signal === null ? undefined : osConstants.signals[exit.signal];
   return { exitCode: number === undefined ? EXIT_FAILED : 128 + number, stdout: "" };
+}
+
+/**
+ * zks dev -- <command>: finds the dotenv target in the policy and runs the command with
+ * all variables that target it. Usage: zks dev -- pnpm dev
+ */
+async function devCommand(
+  deps: Deps,
+  commandArgv: string[] | null,
+  flags: Map<string, string>,
+  redactor: Redactor,
+): Promise<RunOutput> {
+  if (commandArgv === null || commandArgv.length === 0) {
+    return json(EXIT_USAGE, { ok: false, error: { code: "usage", message: "usage: zks dev [--policy FILE] -- <command> [args...]" } });
+  }
+
+  const policy = await loadPolicy(deps, flags.get("--policy"));
+
+  // Find dotenv targets
+  const dotenvTargets = Object.entries(policy.targets)
+    .filter(([, target]) => target.provider === "dotenv")
+    .map(([key]) => key);
+
+  if (dotenvTargets.length === 0) {
+    return json(EXIT_FAILED, { ok: false, error: { code: "no_dotenv_target", message: 'no dotenv target in policy; add a target with provider "dotenv"' } });
+  }
+
+  // Prefer target named "dev" or "local", otherwise use the only one
+  let dotenvTarget: string;
+  if (dotenvTargets.includes("dev")) dotenvTarget = "dev";
+  else if (dotenvTargets.includes("local")) dotenvTarget = "local";
+  else if (dotenvTargets.length === 1) dotenvTarget = dotenvTargets[0]!;
+  else {
+    return json(EXIT_FAILED, {
+      ok: false,
+      error: { code: "ambiguous_dotenv_target", message: 'multiple dotenv targets (' + dotenvTargets.join(", ") + '); name one "dev" or "local", or use `zks run` directly' },
+    });
+  }
+
+  // Find all variables that target this dotenv
+  const names = Object.keys(policy.variables).filter((n) => policy.variables[n]!.targets.includes(dotenvTarget));
+  if (names.length === 0) {
+    return json(EXIT_FAILED, { ok: false, error: { code: "no_variables_for_target", message: 'no variables target dotenv "' + dotenvTarget + '"' } });
+  }
+
+  // Delegate to runCommand logic but with --only set to these names
+  const runFlags = new Map(flags);
+  runFlags.set("--only", names.join(","));
+
+  // Reconstruct argv for runCommand: we need the command part after --
+  // runCommand expects commandArgv (the part after --), so we pass it directly
+  return runCommand(deps, commandArgv, runFlags, redactor);
 }
 
 /** Audit anchor and mirror after a run: a failure is one redacted stderr line, never the exit code or stdout. */
