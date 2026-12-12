@@ -76,7 +76,7 @@ test("MCP zks_capture_recipes returns all recipes", async () => {
   const data = result.data as { recipes: Array<{ name: string }> };
   const recipes = data.recipes;
   assert.ok(Array.isArray(recipes));
-  assert.ok(recipes.length >= 8);
+  assert.ok(recipes.length >= 9);
   const names = recipes.map((r) => r.name);
   assert.ok(names.includes("hostgator"));
   assert.ok(names.includes("cpanel"));
@@ -86,6 +86,7 @@ test("MCP zks_capture_recipes returns all recipes", async () => {
   assert.ok(names.includes("supabase"));
   assert.ok(names.includes("netlify"));
   assert.ok(names.includes("cloudflare"));
+  assert.ok(names.includes("hostinger"));
 });
 
 test("MCP zks_doctor returns a report", async () => {
