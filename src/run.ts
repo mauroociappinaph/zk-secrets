@@ -17,6 +17,7 @@ import { runCapture, runLogin } from "./capture/run.ts";
 import { CAPTURE_WAIT_MS, ISOLATED_PAGE, type CaptureErrorCode, type CaptureOutcome, type LoginPending } from "./capture/script.ts";
 import { MAX_LINES, type HumanChannel } from "./gate/dialog.ts";
 import { SAFE_PATH, resolveExecutable, type Exec, type SpawnInherited, type SpawnedChild } from "./platform/exec.ts";
+import { zksPaths } from "./platform/paths.ts";
 import type { FileInfo, FileIo } from "./platform/files.ts";
 import { ZKS_KEYCHAIN_SERVICE, type Keychain } from "./platform/keychain.ts";
 import type { PermissionFix } from "./platform/permissions.ts";
@@ -196,6 +197,8 @@ const COMMAND_FLAGS: Record<string, string[]> = {
   "audit list": ["--limit", "--project"],
   "audit export": ["--output", "--project", "--format"],
   "audit import": ["--input", "--project"],
+  "audit backup": ["--output"],
+  "audit restore": ["--input"],
   "capture read": ["--space", "--page", "--selector", "--store", "--click", "--origin", "--isolated", "--url"],
   "capture fill": [
     "--space",
@@ -233,7 +236,7 @@ const COMMAND_FLAGS: Record<string, string[]> = {
 };
 const SUBCOMMANDS: Record<string, string[]> = {
   auth: ["status", "set", "delete"],
-  audit: ["list", "verify", "sync", "export", "import"],
+  audit: ["list", "verify", "sync", "export", "import", "backup", "restore"],
   config: ["show", "set", "unset"],
   trust: ["list", "remove"],
   capture: ["read", "fill", "login", "recipes", "clipboard", "file"],
@@ -295,7 +298,7 @@ function positionalLimit(command: string, sub: string | undefined): number | und
     case "where":
       return 2;
     case "audit":
-      return sub === "export" || sub === "import" ? 3 : 2;
+      return sub === "export" || sub === "import" || sub === "backup" || sub === "restore" ? 3 : 2;
     case "auth":
       return sub === "status" ? 2 : sub === "set" || sub === "delete" ? 3 : undefined;
     case "config":
@@ -1770,8 +1773,54 @@ async function audit(deps: Deps, sub: string | undefined, flags: Map<string, str
         await writeAuditAnchor(deps.keychain, newAnchor);
         return json(EXIT_OK, { ok: true, imported, newCount: newAnchor.count, newHash: newAnchor.hash });
       }
+      case "backup": {
+        const output = flags.get("--output");
+        if (!output) throw new UsageError("zks audit backup --output FILE");
+        const filePath = resolvePath(deps.cwd, output);
+        const paths = zksPaths(deps.home);
+        const storePath = paths.auditDb;
+        const trustPath = paths.trustFile;
+        const keychainAnchor = await readAuditAnchor(deps.keychain);
+        const anchorPath = "/tmp/zks-audit-anchor.json";
+        await deps.createFile(anchorPath, JSON.stringify(keychainAnchor ?? {}));
+        // Create a tarball with audit.db, trust.json, and anchor
+        const tar = await deps.exec("tar", ["-czf", filePath, "-C", dirname(storePath), basename(storePath), "-C", dirname(trustPath), basename(trustPath), "-C", dirname(anchorPath), basename(anchorPath)]);
+        if (tar.code !== 0) throw new UsageError("backup failed: " + tar.stderr);
+        return json(EXIT_OK, { ok: true, backup: filePath });
+      }
+      case "restore": {
+        const input = flags.get("--input");
+        if (!input) throw new UsageError("zks audit restore --input FILE");
+        const filePath = resolvePath(deps.cwd, input);
+        // Extract to temp dir
+        const tempDir = await deps.exec("mktemp", ["-d"]);
+        if (tempDir.code !== 0) throw new UsageError("failed to create temp dir");
+        const extractDir = tempDir.stdout.toString("utf8").trim();
+        const tar = await deps.exec("tar", ["-xzf", filePath, "-C", extractDir]);
+        if (tar.code !== 0) throw new UsageError("restore failed: " + tar.stderr);
+        // Verify the extracted files
+        const auditDbPath = join(extractDir, "audit.db");
+        const trustPath = join(extractDir, "trust.json");
+        const anchorPath = join(extractDir, "zks-audit-anchor.json");
+        // Verify audit.db integrity
+        const verify = await deps.exec("sqlite3", [auditDbPath, "PRAGMA integrity_check;"]);
+        if (verify.code !== 0 || !verify.stdout.includes("ok")) throw new UsageError("audit.db integrity check failed");
+        // Copy files into place
+        const paths = zksPaths(deps.home);
+        await deps.exec("cp", [auditDbPath, paths.auditDb]);
+        await deps.exec("cp", [trustPath, paths.trustFile]);
+        // Restore keychain anchor
+        const anchorText = await deps.readFile(anchorPath);
+        if (anchorText) {
+          const anchor = JSON.parse(anchorText.toString("utf8"));
+          if (anchor.hash && anchor.count !== undefined) {
+            await writeAuditAnchor(deps.keychain, anchor);
+          }
+        }
+        return json(EXIT_OK, { ok: true, restored: true });
+      }
       default:
-        throw new UsageError("usage: zks audit list [--limit N] [--project P] | zks audit verify | zks audit sync | zks audit export [--output FILE] [--format json|jsonl] [--project P] | zks audit import --input FILE [--project P]");
+        throw new UsageError("usage: zks audit list [--limit N] [--project P] | zks audit verify | zks audit sync | zks audit export [--output FILE] [--format json|jsonl] [--project P] | zks audit import --input FILE [--project P] | zks audit backup --output FILE | zks audit restore --input FILE");
     }
   } finally {
     store.close();
