@@ -567,7 +567,7 @@ test("S2 PRESERVE: rotate without --check still refuses a non-generated variable
 });
 
 test("S2: help documents rotate --check", () => {
-  assert.match(HELP_TEXT, /zks rotate NAME --check \[--target t1,t2\] \[--env ENV\] \[--policy FILE\]/);
+  assert.match(HELP_TEXT, /zks rotate NAME --check \[--target t1,t2\] \[--env ENV\] \[--group G\] \[--policy FILE\]/);
 });
 
 test("S2: a destination the newest write did not reach is stale, even when its provider time matches its own last write", async () => {

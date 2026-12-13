@@ -157,6 +157,8 @@ export interface VariableSpec {
   /** Literal value, allowed only for non-sensitive env vars. */
   value?: string;
   targets: string[];
+  /** Optional group tag for filtering (e.g., "database", "payments"). */
+  group?: string;
 }
 
 export interface Policy {

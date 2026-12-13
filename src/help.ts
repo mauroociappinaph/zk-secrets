@@ -6,20 +6,21 @@ to the provider after you approve a native dialog (Deny / Approve once / Always 
 a destination you chose "Always allow" for skip the dialog. Output is JSON with metadata only.
 
 Usage:
-  zks init [--policy FILE] [--project NAME] [--detect]
+  zks init [--policy FILE] [--project NAME] [--detect] [--template NAME]
                                               Create a zks.policy.json template; --detect reads .env.example,
                                               vercel.json, railway.toml, netlify.toml, docker-compose.yml
-                                              and drafts targets and variables automatically
+                                              and drafts targets and variables automatically;
+                                              --template: nextjs, rails, django, node, generic
   zks validate [--policy FILE]                Check the policy
-  zks plan [--policy FILE] [--only A,B] [--target t1,t2] [--env ENV]
+  zks plan [--policy FILE] [--only A,B] [--target t1,t2] [--env ENV] [--group G]
                                               List the writes apply would make (no network)
-  zks apply [--policy FILE] [--only A,B] [--target t1,t2] [--env ENV] [--agent LABEL]
+  zks apply [--policy FILE] [--only A,B] [--target t1,t2] [--env ENV] [--group G] [--agent LABEL]
                                               Ask for approval, then write values to providers
-  zks rotate NAME [--target t1,t2] [--env ENV] [--policy FILE]
+  zks rotate NAME [--target t1,t2] [--env ENV] [--group G] [--policy FILE]
                                               Write a NEW value of a generated variable to its targets
                                               and its derived variables; always asks (no revocation)
                                               --target must cover every derived variable's targets
-  zks rotate NAME --check [--target t1,t2] [--env ENV] [--policy FILE]
+  zks rotate NAME --check [--target t1,t2] [--env ENV] [--group G] [--policy FILE]
                                               Ask each destination of NAME and its derived variables
                                               when it last changed (metadata, never a value) vs the
                                               last audited write: current, stale, missing or unknown;
@@ -31,7 +32,10 @@ Usage:
   zks dev [--policy FILE] -- <command> [args...]
                                               Find the dotenv target (prefers "dev" or "local") and run
                                               the command with all variables targeting it; always asks
-  zks inventory [--project P] [--policy FILE] [--older-than <N>d] [--env ENV]
+  zks check [--policy FILE] [--project P]
+                                              Check that all variables exist in all their target
+                                              destinations (audit log); exit 0 if all present, 1 if any missing
+  zks inventory [--project P] [--policy FILE] [--older-than <N>d] [--env ENV] [--group G]
                                               Which variable is in which destination, how old,
                                               and how to renew each (renew: rotate, source or edit;
                                               audit log metadata, no network); --older-than keeps

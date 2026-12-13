@@ -151,6 +151,7 @@ const FLAGS_WITH_VALUE = [
   "--only",
   "--target",
   "--env",
+  "--group",
   "--agent",
   "--limit",
   "--project",
@@ -175,18 +176,21 @@ const FLAGS_WITH_VALUE = [
   "--output",
   "--format",
   "--input",
+  "--template",
+  "--input",
 ];
 
 /** Options each command uses; any other option is refused. --help and --version are global. */
 const COMMAND_FLAGS: Record<string, string[]> = {
-  init: ["--policy", "--project", "--detect"],
+  init: ["--policy", "--project", "--detect", "--template"],
   validate: ["--policy"],
-  plan: ["--policy", "--only", "--target", "--env"],
-  apply: ["--policy", "--only", "--target", "--env", "--agent"],
-  rotate: ["--policy", "--target", "--check", "--env"],
+  plan: ["--policy", "--only", "--target", "--env", "--group"],
+  apply: ["--policy", "--only", "--target", "--env", "--group", "--agent"],
+  rotate: ["--policy", "--target", "--check", "--env", "--group"],
   run: ["--policy", "--only", "--agent"],
   dev: ["--policy"],
-  inventory: ["--policy", "--project", "--older-than", "--env"],
+  check: ["--policy", "--project"],
+  inventory: ["--policy", "--project", "--older-than", "--env", "--group"],
   where: ["--policy"],
   doctor: ["--fix"],
   "audit list": ["--limit", "--project"],
@@ -234,7 +238,7 @@ const SUBCOMMANDS: Record<string, string[]> = {
   trust: ["list", "remove"],
   capture: ["read", "fill", "login", "recipes", "clipboard", "file"],
 };
-const COMMANDS = ["init", "validate", "plan", "apply", "rotate", "run", "dev", "inventory", "where", "doctor", "completions", "mcp", ...Object.keys(SUBCOMMANDS)];
+const COMMANDS = ["init", "validate", "plan", "apply", "rotate", "run", "dev", "check", "inventory", "where", "doctor", "completions", "mcp", ...Object.keys(SUBCOMMANDS)];
 
 interface ParsedArgs {
   positionals: string[];
@@ -285,6 +289,7 @@ function positionalLimit(command: string, sub: string | undefined): number | und
     case "doctor":
     case "run":
     case "dev":
+    case "check":
       return 1;
     case "rotate":
     case "where":
@@ -430,7 +435,7 @@ async function dispatch(argv: string[], deps: Deps, redactor: Redactor): Promise
 
   switch (command) {
     case "init":
-      return init(deps, flags.get("--policy"), flags.get("--project"), flags.has("--detect"));
+      return init(deps, flags.get("--policy"), flags.get("--project"), flags.has("--detect"), flags.get("--template"));
     case "validate": {
       const policy = await loadPolicy(deps, flags.get("--policy"));
       return json(EXIT_OK, {
@@ -458,6 +463,8 @@ async function dispatch(argv: string[], deps: Deps, redactor: Redactor): Promise
       return runCommand(deps, runArgv, flags, redactor);
     case "dev":
       return devCommand(deps, runArgv, flags, redactor);
+    case "check":
+      return checkCommand(deps, flags, redactor);
     case "inventory":
       return inventory(deps, flags);
     case "where":
@@ -528,7 +535,7 @@ function notFixable(fix: PermissionFix, report: Record<string, unknown>): NotFix
 }
 
 function selection(flags: Map<string, string>) {
-  return { only: list(flags.get("--only")), targets: list(flags.get("--target")), environment: flags.get("--env") };
+  return { only: list(flags.get("--only")), targets: list(flags.get("--target")), environment: flags.get("--env"), group: flags.get("--group") };
 }
 
 async function apply(deps: Deps, flags: Map<string, string>, redactor: Redactor): Promise<RunOutput> {
@@ -979,6 +986,71 @@ async function devCommand(
   // Reconstruct argv for runCommand: we need the command part after --
   // runCommand expects commandArgv (the part after --), so we pass it directly
   return runCommand(deps, commandArgv, runFlags, redactor);
+}
+
+/**
+ * `zks check [--policy FILE] [--project P]`: validates that all variables in the policy
+ * exist in all their target destinations (by checking the audit log).
+ * Exits 0 if all variables are present in all targets, 1 otherwise.
+ */
+async function checkCommand(
+  deps: Deps,
+  flags: Map<string, string>,
+  redactor: Redactor,
+): Promise<RunOutput> {
+  const project = flags.get("--project");
+  if (project !== undefined && !PROJECT_NAME.test(project)) throw new UsageError(`--project must match ${PROJECT_NAME}`);
+  const policyFlag = flags.get("--policy");
+  const policyFile = resolvePath(deps.cwd, policyFlag ?? "zks.policy.json");
+  const readPolicy =
+    policyFlag !== undefined || project === undefined || (await deps.readFile(policyFile).then(() => true, () => false));
+  const loaded = readPolicy ? await loadPolicy(deps, policyFlag) : null;
+  const name = project ?? (loaded as Policy).project;
+  const policy = loaded !== null && loaded.project === name ? loaded : null;
+
+  if (!policy) {
+    return json(EXIT_FAILED, { ok: false, error: { code: "no_policy", message: "no policy found; run `zks init` first" } });
+  }
+
+  const store = deps.openAudit();
+  let rows: WrittenDestination[];
+  try {
+    rows = store.writtenDestinations(name);
+  } finally {
+    store.close();
+  }
+
+  const key = (variable: string, target: string, provider: string) => `${variable}\u0000${target}\u0000${provider}`;
+  const written = new Map(rows.map((row) => [key(row.variableName, row.target, row.provider), row]));
+  const planned = new Map((policy ? planOperations(policy) : []).map((op) => [key(op.name, op.targetKey, op.target.provider), op]));
+
+  const missing: Array<{ variable: string; target: string; provider: string; destination: string }> = [];
+  for (const op of planned.values()) {
+    const k = key(op.name, op.targetKey, op.target.provider);
+    if (!written.has(k)) {
+      missing.push({
+        variable: op.name,
+        target: op.targetKey,
+        provider: op.target.provider,
+        destination: describeDestination(op),
+      });
+    }
+  }
+
+  if (missing.length === 0) {
+    return json(EXIT_OK, { ok: true, project: name, message: "all variables present in all targets" });
+  }
+
+  return json(EXIT_FAILED, {
+    ok: false,
+    project: name,
+    missing: missing.map((m) => ({
+      variable: m.variable,
+      target: m.target,
+      provider: m.provider,
+      destination: m.destination,
+    })),
+  });
 }
 
 /** Audit anchor and mirror after a run: a failure is one redacted stderr line, never the exit code or stdout. */
@@ -1485,7 +1557,7 @@ function toResult(
   };
 }
 
-async function init(deps: Deps, path: string | undefined, project: string | undefined, detect: boolean | undefined): Promise<RunOutput> {
+async function init(deps: Deps, path: string | undefined, project: string | undefined, detect: boolean | undefined, templateName: string | undefined): Promise<RunOutput> {
   const file = resolvePath(deps.cwd, path ?? "zks.policy.json");
   let template: Record<string, unknown>;
   let detected: string[] = [];
@@ -1493,6 +1565,10 @@ async function init(deps: Deps, path: string | undefined, project: string | unde
     const result = await detectPolicy(deps.cwd, project ?? "my-project");
     template = { version: 1, project: result.project, targets: result.targets, variables: result.variables };
     detected = result.detected;
+  } else if (templateName) {
+    const tpl = getTemplate(templateName);
+    if (!tpl) throw new UsageError(`unknown template "${templateName}"; available: nextjs, rails, django, node, generic`);
+    template = { version: 1, project: project ?? "my-project", ...tpl };
   } else {
     template = {
       version: 1,
@@ -1510,6 +1586,77 @@ async function init(deps: Deps, path: string | undefined, project: string | unde
   const created = await deps.createFile(file, `${JSON.stringify(template, null, 2)}\n`);
   if (!created) throw new UsageError(`${file} already exists`);
   return json(EXIT_OK, { ok: true, created: file, detected: detect ? detected : undefined });
+}
+
+function getTemplate(name: string): Record<string, unknown> | null {
+  switch (name) {
+    case "nextjs":
+      return {
+        targets: {
+          "vercel-prod": { provider: "vercel", projectId: "prj_REPLACE_ME", teamId: "team_REPLACE_ME", environments: ["production", "preview"] },
+          dev: { provider: "dotenv", path: ".env.local" },
+        },
+        variables: {
+          NEXT_PUBLIC_SITE_URL: { sensitive: false, value: "https://example.com", targets: ["vercel-prod"] },
+          DATABASE_URL: { sensitive: true, source: { kind: "keychain", service: "db", account: "url" }, targets: ["dev"] },
+          NEXTAUTH_SECRET: { sensitive: true, source: { kind: "generate", format: "jwt-secret" }, targets: ["vercel-prod", "dev"] },
+        },
+        environments: { dev: { targets: ["dev"] }, prod: { targets: ["vercel-prod"] } },
+      };
+    case "rails":
+      return {
+        targets: {
+          "vercel-prod": { provider: "vercel", projectId: "prj_REPLACE_ME", teamId: "team_REPLACE_ME", environments: ["production", "preview"] },
+          dev: { provider: "dotenv", path: ".env.local" },
+        },
+        variables: {
+          DATABASE_URL: { sensitive: true, source: { kind: "keychain", service: "db", account: "url" }, targets: ["dev"] },
+          RAILS_MASTER_KEY: { sensitive: true, source: { kind: "generate", format: "jwt-secret" }, targets: ["vercel-prod", "dev"] },
+          SECRET_KEY_BASE: { sensitive: true, source: { kind: "generate", format: "jwt-secret" }, targets: ["vercel-prod"] },
+        },
+        environments: { dev: { targets: ["dev"] }, prod: { targets: ["vercel-prod"] } },
+      };
+    case "django":
+      return {
+        targets: {
+          "vercel-prod": { provider: "vercel", projectId: "prj_REPLACE_ME", teamId: "team_REPLACE_ME", environments: ["production", "preview"] },
+          dev: { provider: "dotenv", path: ".env.local" },
+        },
+        variables: {
+          DATABASE_URL: { sensitive: true, source: { kind: "keychain", service: "db", account: "url" }, targets: ["dev"] },
+          DJANGO_SECRET_KEY: { sensitive: true, source: { kind: "generate", format: "jwt-secret" }, targets: ["vercel-prod", "dev"] },
+          ALLOWED_HOSTS: { sensitive: false, value: "localhost,127.0.0.1", targets: ["dev"] },
+        },
+        environments: { dev: { targets: ["dev"] }, prod: { targets: ["vercel-prod"] } },
+      };
+    case "node":
+      return {
+        targets: {
+          "vercel-prod": { provider: "vercel", projectId: "prj_REPLACE_ME", teamId: "team_REPLACE_ME", environments: ["production", "preview"] },
+          dev: { provider: "dotenv", path: ".env.local" },
+        },
+        variables: {
+          DATABASE_URL: { sensitive: true, source: { kind: "keychain", service: "db", account: "url" }, targets: ["dev"] },
+          JWT_SECRET: { sensitive: true, source: { kind: "generate", format: "jwt-secret" }, targets: ["vercel-prod", "dev"] },
+          API_KEY: { sensitive: true, source: { kind: "keychain", service: "api", account: "key" }, targets: ["dev"] },
+        },
+        environments: { dev: { targets: ["dev"] }, prod: { targets: ["vercel-prod"] } },
+      };
+    case "generic":
+      return {
+        targets: {
+          "vercel-prod": { provider: "vercel", projectId: "prj_REPLACE_ME", teamId: "team_REPLACE_ME", environments: ["production", "preview"] },
+          dev: { provider: "dotenv", path: ".env.local" },
+        },
+        variables: {
+          API_KEY: { sensitive: true, source: { kind: "generate", format: "jwt-secret" }, targets: ["vercel-prod", "dev"] },
+          DATABASE_URL: { sensitive: true, source: { kind: "keychain", service: "db", account: "url" }, targets: ["dev"] },
+        },
+        environments: { dev: { targets: ["dev"] }, prod: { targets: ["vercel-prod"] } },
+      };
+    default:
+      return null;
+  }
 }
 
 function parseAccount(value: string | undefined): string {

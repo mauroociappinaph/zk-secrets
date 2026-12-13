@@ -39,6 +39,7 @@ const DOTENV_FILE_NAME = /(^|\/)\.env[A-Za-z0-9_.-]*$/;
 const CPANEL_ORIGIN = /^(?=.{1,96}$)https:\/\/[a-z0-9](?:[a-z0-9-]*[a-z0-9])?(?:\.[a-z0-9](?:[a-z0-9-]*[a-z0-9])?)*(?::[0-9]{1,5})?$/;
 /** cPanel account names: lower-case letters and digits, starting with a letter (never `_`, so the token account is injective). */
 const CPANEL_USER = /^[a-z][a-z0-9]{0,31}$/;
+const GROUP_NAME = /^[a-z][a-z0-9-]{0,31}$/;
 const AWS_PROFILE = /^[A-Za-z0-9_.-]{1,64}$/;
 const KMS_KEY_ID = /^(alias\/[A-Za-z0-9\/_-]{1,250}|[0-9a-f-]{36}|arn:aws[a-z-]*:kms:[a-z0-9-]+:\d{12}:(key|alias)\/[A-Za-z0-9\/_-]+)$/;
 const KEYCHAIN_ID = /^[A-Za-z0-9_.-]{1,128}$/;
@@ -479,6 +480,12 @@ function validateVariable(name: string, spec: unknown, targets: Json, variables:
       issues.push(`${path}: docker secret names must start and end with a letter or digit (target "${key}")`);
     }
   }
+
+  if (spec.group !== undefined) {
+    if (typeof spec.group !== "string" || !GROUP_NAME.test(spec.group)) {
+      issues.push(`${path}.group: must match ${GROUP_NAME}`);
+    }
+  }
 }
 
 export function sourceKindOf(spec: VariableSpec): SourceKind {
@@ -490,6 +497,8 @@ export interface Selection {
   targets?: string[];
   /** Filter to targets in this environment (from policy.environments). */
   environment?: string;
+  /** Filter to variables with this group tag. */
+  group?: string;
 }
 
 /** Expands variables × targets into operations, filtered by --only, --target and --env. */
@@ -513,6 +522,7 @@ export function planOperations(policy: Policy, selection: Selection = {}): Opera
 
   const selected = (name: string, variable: VariableSpec) =>
     (!selection.only || selection.only.includes(name)) &&
+    (!selection.group || variable.group === selection.group) &&
     variable.targets.some((t) => (envTargets ? envTargets.has(t) : !selection.targets || selection.targets.includes(t)));
   const written = new Set(Object.entries(policy.variables).filter(([n, v]) => selected(n, v)).map(([n]) => n));
   for (const name of written) {
