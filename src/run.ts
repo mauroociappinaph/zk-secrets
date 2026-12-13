@@ -1,6 +1,7 @@
 import { randomBytes as nodeRandomBytes } from "node:crypto";
 import { readAuditAnchor, writeAuditAnchor } from "./audit/anchor.ts";
 import { SHEETS_WEBHOOK_URL } from "./audit/mirror.ts";
+import { openAuditStore, GENESIS_HASH } from "./audit/store.ts";
 import type {
   ApprovalMode,
   AuditRecord,
@@ -171,6 +172,9 @@ const FLAGS_WITH_VALUE = [
   "--success-selector",
   "--recipe",
   "--older-than",
+  "--output",
+  "--format",
+  "--input",
 ];
 
 /** Options each command uses; any other option is refused. --help and --version are global. */
@@ -186,6 +190,8 @@ const COMMAND_FLAGS: Record<string, string[]> = {
   where: ["--policy"],
   doctor: ["--fix"],
   "audit list": ["--limit", "--project"],
+  "audit export": ["--output", "--project", "--format"],
+  "audit import": ["--input", "--project"],
   "capture read": ["--space", "--page", "--selector", "--store", "--click", "--origin", "--isolated", "--url"],
   "capture fill": [
     "--space",
@@ -223,7 +229,7 @@ const COMMAND_FLAGS: Record<string, string[]> = {
 };
 const SUBCOMMANDS: Record<string, string[]> = {
   auth: ["status", "set", "delete"],
-  audit: ["list", "verify", "sync"],
+  audit: ["list", "verify", "sync", "export", "import"],
   config: ["show", "set", "unset"],
   trust: ["list", "remove"],
   capture: ["read", "fill", "login", "recipes", "clipboard", "file"],
@@ -284,7 +290,7 @@ function positionalLimit(command: string, sub: string | undefined): number | und
     case "where":
       return 2;
     case "audit":
-      return 2;
+      return sub === "export" || sub === "import" ? 3 : 2;
     case "auth":
       return sub === "status" ? 2 : sub === "set" || sub === "delete" ? 3 : undefined;
     case "config":
@@ -597,7 +603,7 @@ async function rotate(deps: Deps, name: string | undefined, flags: Map<string, s
     return refuse(refused, { code: "not_rotatable", message: refusal });
   }
 
-  const ops = planOperations(policy, { only: [name, ...dependents], targets: subset });
+  const ops = planOperations(policy, { only: [name, ...dependents], targets: subset, environment: flags.get("--env") });
   if (subset) {
     // A derived value written elsewhere would keep the old value there: rotate all of it or none.
     const outside = dependents
@@ -1562,8 +1568,63 @@ async function audit(deps: Deps, sub: string | undefined, flags: Map<string, str
         const mirror = await deps.mirror.sync(store);
         return json(mirror.error ? EXIT_FAILED : EXIT_OK, { ok: !mirror.error, mirror });
       }
+      case "export": {
+        const output = flags.get("--output") ?? "-";
+        const project = flags.get("--project");
+        const format = flags.get("--format") ?? "json";
+        if (format !== "json" && format !== "jsonl") throw new UsageError("--format must be json or jsonl");
+        const records = store.list({ project });
+        let content: string;
+        if (format === "jsonl") {
+          content = records.map((r) => JSON.stringify(r)).join("\n") + "\n";
+        } else {
+          content = JSON.stringify(records, null, 2) + "\n";
+        }
+        if (output === "-") {
+          return { exitCode: EXIT_OK, stdout: content };
+        }
+        await deps.createFile(resolvePath(deps.cwd, output), content);
+        return json(EXIT_OK, { ok: true, exported: records.length, file: output });
+      }
+      case "import": {
+        const input = flags.get("--input");
+        if (!input) throw new UsageError("zks audit import --input FILE");
+        if (input === "-") throw new UsageError("stdin import not supported; use --input FILE");
+        const project = flags.get("--project");
+        const filePath = resolvePath(deps.cwd, input);
+        const text = await deps.readFile(filePath).catch(() => null);
+        if (!text) throw new UsageError("import: cannot read " + filePath);
+        let records: unknown[];
+        try {
+          records = JSON.parse(text.toString("utf8"));
+        } catch {
+          throw new UsageError("import: file must be valid JSON array of audit records");
+        }
+        if (!Array.isArray(records)) throw new UsageError("import: file must be a JSON array");
+        const anchor = await readAuditAnchor(deps.keychain);
+        const currentHash = anchor ? anchor.hash : GENESIS_HASH;
+        let imported = 0;
+        let prevHash = currentHash;
+        for (const record of records) {
+          const r = record as Record<string, unknown>;
+          if (!r.auditId || !r.ts || !r.prevHash || !r.hash || !r.project) continue;
+          if (project && r.project !== project) continue;
+          if (r.prevHash === prevHash) {
+            try {
+              store.append(r as any);
+              prevHash = r.hash as string;
+              imported++;
+            } catch {
+              break;
+            }
+          }
+        }
+        const newAnchor = store.head();
+        await writeAuditAnchor(deps.keychain, newAnchor);
+        return json(EXIT_OK, { ok: true, imported, newCount: newAnchor.count, newHash: newAnchor.hash });
+      }
       default:
-        throw new UsageError("usage: zks audit list [--limit N] [--project P] | zks audit verify | zks audit sync");
+        throw new UsageError("usage: zks audit list [--limit N] [--project P] | zks audit verify | zks audit sync | zks audit export [--output FILE] [--format json|jsonl] [--project P] | zks audit import --input FILE [--project P]");
     }
   } finally {
     store.close();

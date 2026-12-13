@@ -87,6 +87,9 @@ Usage:
   zks audit list [--limit N] [--project P]    Show audit records (metadata only)
   zks audit verify                            Check the audit hash chain
   zks audit sync                              Push pending audit records to Google Sheets
+  zks audit export [--output FILE] [--format json|jsonl] [--project P]
+                                              Export audit records to file or stdout (json or jsonl format)
+  zks audit import --input FILE [--project P]   Import audit records from file (continues hash chain)
   zks trust list                              Show trusted destinations (writes there need no dialog)
   zks trust remove <key>                      Stop trusting a destination (no dialog needed)
   zks config show
