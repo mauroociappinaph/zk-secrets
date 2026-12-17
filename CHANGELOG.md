@@ -7,6 +7,24 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [2.3.0] - 2026-12-17
+
+### Added
+- `src/services/capture-service.ts`: new service module extracting capture read/fill/login/clipboard/file operations from `src/run.ts` (~400 lines moved)
+- `src/mcp/types.ts`: shared types for MCP module to break circular dependency between `run.ts` and `mcp/deps.ts`
+- `.husky/pre-commit`: pre-commit hook running typecheck, tests, and large-file detection (>400 lines)
+- `.husky/post-commit`: post-commit hook confirming successful commit
+- `RELEASE_POLICY.md`: release policy documentation with branch strategy and release checklist
+
+### Changed
+- `src/run.ts`: refactored to import capture operations from `src/services/capture-service.ts` instead of defining them inline
+- `docs/architecture.md`: added file size decisions section documenting large files (run.ts 2867, validate.ts 628, script.ts 583) and refactoring plan
+- `.github/workflows/ci.yml`: improved CI with validate/full-check/release jobs and SBOM generation
+
+### Performance
+- Policy validation: added `earlyExit` parameter to `validatePolicy()` for faster failure on invalid version/project
+- Policy validation: cached regex patterns for better performance with large policies
+
 ## [2.2.0] - 2026-12-11
 
 ### Added
