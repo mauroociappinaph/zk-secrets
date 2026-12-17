@@ -92,6 +92,8 @@ async function resolveSource(name: string, source: SourceSpec, deps: SourceDeps)
       if (value === null) throw new SourceError("source_missing", `key ${source.key ?? name} not found in ${source.path}`);
       return SecretBuffer.fromString(value);
     }
+    case "db-credential":
+      throw new SourceError("source_unavailable", `${name}: db-credential source is not implemented yet`);
   }
 }
 

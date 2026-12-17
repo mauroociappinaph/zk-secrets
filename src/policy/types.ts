@@ -143,6 +143,8 @@ export type SourceSpec =
   | { kind: "clipboard" }
   | GenerateSource
   | { kind: "dotenv"; path: string; key?: string }
+  /** Generated database credential (on-demand). Connects to `database` at `host`:`port` as `username` with TTL. */
+  | { kind: "db-credential"; database: string; host: string; port?: number; username?: string; ttl?: string }
   /** SPKI PEM public key of another variable's generated private key. */
   | { kind: "public-key"; of: string }
   /** `${NAME}` raw, `${NAME:url}` percent-encoded, `$${` a literal `${`. */

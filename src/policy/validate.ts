@@ -32,6 +32,9 @@ const DOCKER_SECRET_NAME = /^[A-Za-z0-9](?:[A-Za-z0-9_.-]{0,62}[A-Za-z0-9])?$/;
 /** A file system path zks shows in the dialog: printable ASCII, at most 200 characters. */
 const FILE_PATH = /^[\x20-\x7E]{1,200}$/;
 const DOTENV_FILE_NAME = /(^|\/)\.env[A-Za-z0-9_.-]*$/;
+const DATABASE_NAME = /^[A-Za-z0-9_][A-Za-z0-9_]{0,63}$/;
+const HOST_PATTERN = /^[A-Za-z0-9][A-Za-z0-9.-]{1,253}$/;
+const PORT_PATTERN = /^[0-9]{1,5}$/;
 /**
  * `https://host[:port]` with a lower-case DNS name or IPv4 host, no path; at most 96 characters so
  * the token account (cpanelTokenAccount) stays within the Keychain id limit of 128.
@@ -76,7 +79,7 @@ const FORMAT_OPTIONS: Record<string, string[]> = {
 };
 const GENERATE_OPTIONS = ["bytes", "encoding", "length", ...PASSWORD_CLASSES, "bits"];
 const PRIVATE_KEY_FORMATS = ["rsa-private-key", "ed25519-private-key"];
-const SOURCE_KINDS = ["op", "keychain", "prompt", "clipboard", "generate", "dotenv", "public-key", "template"];
+const SOURCE_KINDS = ["op", "keychain", "prompt", "clipboard", "generate", "dotenv", "public-key", "template", "db-credential"];
 
 export class PolicyError extends Error {
   readonly issues: string[];
@@ -425,6 +428,17 @@ function validateSource(path: string, name: string, source: unknown, variables: 
       }
       optionalString(`${path}.key`, source.key, VARIABLE_NAME, issues);
       break;
+    case "db-credential":
+      if (typeof source.database !== "string" || !DATABASE_NAME.test(source.database)) {
+        issues.push(`${path}.database: must be a database name`);
+      }
+      if (typeof source.host !== "string" || !HOST_PATTERN.test(source.host)) {
+        issues.push(`${path}.host: must be a hostname`);
+      }
+      optionalString(`${path}.port`, source.port, PORT_PATTERN, issues);
+      optionalString(`${path}.username`, source.username, VARIABLE_NAME, issues);
+      optionalString(`${path}.ttl`, source.ttl, /^[0-9]+[smhd]$/, issues);
+      break;
     default:
       issues.push(`${path}.kind: must be one of ${SOURCE_KINDS.join(", ")}`);
   }
@@ -620,6 +634,8 @@ export function describeSource(source: SourceSpec | undefined, cwd: string): str
       }
     case "dotenv":
       return `dotenv ${resolvePath(cwd, source.path)}${source.key ? `#${source.key}` : ""}`;
+    case "db-credential":
+      return `db-credential ${source.database}@${source.host}${source.port ? ":" + source.port : ""} user=${source.username ?? "current"} ttl=${source.ttl ?? "default"}`;
     case "public-key":
       return `public-key of ${source.of}`;
     case "template":

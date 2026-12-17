@@ -7,6 +7,16 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [2.4.0] - 2026-12-17
+
+### Added
+- `src/policy/validate.ts`: new `db-credential` source kind for on-demand database credential generation
+- `src/policy/types.ts`: `SourceSpec` now includes `db-credential` with `database`, `host`, `port`, `username`, `ttl` fields
+- `src/sources/resolve.ts`: `resolveSource` handles `db-credential` source kind (throws `source_unavailable` until backend is implemented)
+- `validate.ts`: `validateSource` validates `db-credential` fields: `database`, `host`, `port`, `username`, `ttl`
+- `validate.ts`: `describeSource` renders `db-credential` source as `db-credential <db>@<host>:<port> user=<user> ttl=<ttl>`
+- `CONSTANTS`: `DATABASE_NAME`, `HOST_PATTERN`, `PORT_PATTERN` regex patterns for db-credential validation
+
 ## [2.3.0] - 2026-12-17
 
 ### Added
