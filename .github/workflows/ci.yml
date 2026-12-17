@@ -87,9 +87,9 @@ jobs:
       matrix:
         include:
           # Ejecutar checks adicionales solo en main, no en PRs de feature branches
-          typecheck: [true]
-          test: [true]
-          sbom: [true]
+          - typecheck: true
+            test: true
+            sbom: true
 
     steps:
       - uses: actions/checkout@v4
