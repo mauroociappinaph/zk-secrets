@@ -10,6 +10,7 @@ import type { Exec } from "../platform/exec.ts";
 import type { Keychain } from "../platform/keychain.ts";
 import type { ToolPaths } from "../platform/tools.ts";
 import { SecretBuffer } from "../secret/secret-buffer.ts";
+import { resolveDBCredential } from "./db-credential.ts";
 
 export interface SourceDeps {
   exec: Exec;
@@ -92,8 +93,9 @@ async function resolveSource(name: string, source: SourceSpec, deps: SourceDeps)
       if (value === null) throw new SourceError("source_missing", `key ${source.key ?? name} not found in ${source.path}`);
       return SecretBuffer.fromString(value);
     }
-    case "db-credential":
-      throw new SourceError("source_unavailable", `${name}: db-credential source is not implemented yet`);
+    case "db-credential": {
+      return SecretBuffer.fromString((await resolveDBCredential(source)).password);
+    }
   }
 }
 

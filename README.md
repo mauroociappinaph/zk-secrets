@@ -74,6 +74,19 @@ A policy using every provider lives in [`zks.policy.example.json`](./zks.policy.
 | Shell completions (1.0.0) | `zks completions <bash|zsh|fish>` prints a completion script to source in your shell | [Commands](#commands) |
 | `zks mcp` (2.0.0) | A stdio MCP server exposing zks as tools (`zks_version`, `zks_init`, `zks_validate`, `zks_plan`, `zks_inventory`, `zks_where`, `zks_auth_status`, `zks_audit_list`, `zks_audit_verify`, `zks_doctor`, `zks_capture_recipes`); `zks_apply`, `zks_rotate` and `zks capture` return `not_approved` because the server has no GUI dialog | [MCP](#mcp) |
 
+| What 2.1.0 to 2.3.0 add |
+| --- |
+| **Version** | **Feature** | **Where to read** |
+| `cpanel` target (2.1.0) | Upsert `NAME="value"` in `.env*` files of cPanel hosting via UAPI Fileman; value travels in POST body, never in URL; token in Keychain `zks/cpanel_<user>_<host>[_<port>]` | [Targets / Providers](#providers) |
+| hostinger login recipe (2.2.0) | hPanel login at `https://auth.hostinger.com/login`; reports `login_redirected` on success | [Capture recipes](#capture-recipes) |
+| `capture fill --generate-password` (2.2.0) | Password with upper/lower/digit/symbol; symbols only from `--symbols` | [Capture fill](#capture-fill) |
+| Short-circuit policy validation (2.3.0) | `validatePolicy(input, earlyExit)` stops after `version`/`project` checks | [Policy validation](#policy-validation) |
+| Husky hooks (2.3.0) | `pre-commit` runs typecheck, tests, >400-line file check; `post-commit` confirms commit | [Continuous integration](#continuous-integration) |
+| Release policy (2.3.0) | `RELEASE_POLICY.md` with branch strategy and release checklist | [Release policy](#release-policy) |
+| CI workflow (2.3.0) | `validate`, `full-check`, `release` jobs; SBOM generation | [CI workflow](#continuous-integration) |
+| Refactor: `capture-service.ts` (2.3.0) | Capture read/fill/login/clipboard/file extracted from `src/run.ts` (~400 lines moved) | [Architecture](#architecture) |
+| `mcp/types.ts` (2.3.0) | Shared types breaking circular dependency between `run.ts` and `mcp/deps.ts` | [Architecture](#architecture) |
+
 Planned next (not built yet): more sinks (Cloudflare Workers, Fly.io, Render, Heroku, GCP Secret Manager), more sources (Bitwarden, AWS Secrets Manager), verifying the 8 capture recipes on real runs, a Playwright/Chrome capture backend, `zks audit export`, backup/restore and policy lint. Tracked in [`odd/tasks/zks-v2.md`](./odd/tasks/zks-v2.md).
 
 ## Commands

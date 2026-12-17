@@ -7,6 +7,27 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [3.0.0] - 2026-12-17
+
+### Added
+- `src/sources/db-credential.ts`: new module for on-demand database credential generation
+  - `resolveDBCredential()`: creates a temporary PostgreSQL role with `VALID UNTIL <ttl>`
+  - `parseTTL()`: parses TTL strings like `1h`, `30m`, `1d`, `90s` into milliseconds
+  - `generateDbUser()`: generates a prefixed random database username
+  - `generateDbPassword()`: generates a random password
+- `src/policy/validate.ts`: `db-credential` source kind validation (database, host, port, username, ttl)
+- `src/policy/types.ts`: `SourceSpec` includes `db-credential` type
+- `src/sources/resolve.ts`: `resolveSource` handles `db-credential` via `resolveDBCredential`
+- `src/mcp/server.ts`: `SERVER_VERSION` updated to `3.0.0`
+- Constants: `DATABASE_NAME`, `HOST_PATTERN`, `PORT_PATTERN`
+
+### Changed
+- `package.json`: version bumped to `3.0.0`
+- `src/mcp/server.ts`: `SERVER_VERSION` set to `3.0.0`
+
+### Breaking
+- Major version bump due to new credential generation architecture (dynamic credential lifecycle)
+
 ## [2.4.0] - 2026-12-17
 
 ### Added
