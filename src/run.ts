@@ -48,6 +48,39 @@ import { detectPolicy } from "./init/detect.ts";
 import { bashCompletion, zshCompletion, fishCompletion } from "./completions/index.ts";
 import { mcpStdio } from "./mcp/server.ts";
 import { SourceError, clearClipboard, createResolver, generatePassword, pasteClipboard } from "./sources/resolve.ts";
+import {
+  type CaptureRequest,
+  type CaptureFailure,
+  type ClipboardFailure,
+  type FileFailure,
+  CAPTURE_ERRORS,
+  CLIPBOARD_ERRORS,
+  FILE_ERRORS,
+  CAPTURE_SPACE,
+  CAPTURE_PAGE,
+  CAPTURE_SELECTOR,
+  CAPTURE_ORIGIN,
+  MAX_CAPTURE_ORIGIN,
+  CAPTURE_URL,
+  CAPTURE_SYMBOLS,
+  CAPTURE_PROFILE,
+  ISOLATION_REFUSALS,
+  PINNED_CAPTURE_ORIGINS,
+  MAX_CAPTURE_FILE,
+  CAPTURE_FILE_PATH,
+  CLIPBOARD_USAGE,
+  FILE_USAGE,
+  LOGIN_USAGE,
+  LOGIN_USER,
+  keychainRef,
+  captureProfile,
+  fileCaptureRoots,
+  throughHiddenDir,
+  inside,
+  checkedCaptureUrl,
+} from "./services/capture-service.ts";
+
+export { PINNED_CAPTURE_ORIGINS } from "./services/capture-service.ts";
 import { HELP_TEXT } from "./help.ts";
 import { constants as osConstants } from "node:os";
 import { isUtf8 } from "node:buffer";
@@ -1915,74 +1948,8 @@ const CAPTURE_USAGE =
   "usage: zks capture read --space ID --page LABEL --selector CSS --store SERVICE/ACCOUNT [--click SELECTOR] [--origin ORIGIN] | " +
   "zks capture fill --space ID --page LABEL --selector CSS (--store SERVICE/ACCOUNT (--generate BYTES | --generate-password LENGTH [--symbols CHARS]) " +
   "| --from SERVICE/ACCOUNT) --origin ORIGIN";
-const CAPTURE_SPACE = /^[1-9][0-9]{0,9}$/;
-const CAPTURE_PAGE = /^[A-Za-z0-9_-]{1,32}$/;
-const CAPTURE_SELECTOR = /^[\x20-\x7E]{1,300}$/;
 const KEYCHAIN_ID = /^[A-Za-z0-9_.-]{1,128}$/;
-const CAPTURE_ORIGIN = /^(?:https:\/\/[a-z0-9.-]+|http:\/\/(?:127\.0\.0\.1|localhost))(?::\d{1,5})?$/;
-const MAX_CAPTURE_ORIGIN = 200;
-const CAPTURE_URL = /^[\x21-\x7E]{1,1000}$/;
-/** --symbols: printable ASCII punctuation only (no letters, digits or spaces); distinctness is checked apart. */
-const CAPTURE_SYMBOLS = /^[!-/:-@[-`{-~]{1,32}$/;
-/** An ego-browser profile id as `zks config set capture-profile` accepts it. */
-const CAPTURE_PROFILE = /^[A-Za-z0-9][A-Za-z0-9 _.-]{0,63}$/;
-/** Script refusals of an isolated capture: nothing was read or filled. */
-const ISOLATION_REFUSALS: readonly CaptureErrorCode[] = ["isolated_profile_missing", "isolated_profile_not_isolated", "login_required"];
 
-/** The only zks tokens a capture may write, each only from its provider's own site. */
-export const PINNED_CAPTURE_ORIGINS: Record<TokenAccount, string> = {
-  vercel: "https://vercel.com",
-  railway: "https://railway.com",
-  supabase: "https://supabase.com",
-  netlify: "https://app.netlify.com",
-  "sheets-hmac": "https://script.google.com",
-};
-
-type CaptureFailure = CaptureErrorCode | "not_approved" | "isolated_profile_unset" | "restore_failed";
-
-const CAPTURE_ERRORS: Record<CaptureFailure, string> = {
-  origin_mismatch: "the page is not on --origin; nothing was read or filled",
-  not_found: "the element or the Keychain item was not found",
-  not_password_field: "the selector does not match exactly one password input in the page's main frame; nothing was filled",
-  keychain_failed: "the macOS Keychain did not accept or return the item",
-  browser_failed: "ego-browser failed or returned no result",
-  not_approved: "replacing the Keychain item was not approved",
-  isolated_profile_unset:
-    "no capture-profile is configured; run `zks config set capture-profile <profileId>` with a separate ego-browser profile",
-  isolated_profile_missing: "the configured capture-profile is not an ego-browser profile; nothing was read or filled",
-  isolated_profile_not_isolated: "the configured capture-profile is the default ego-browser profile; pick a separate profile",
-  login_required: "the isolated page did not stay on --origin; log in to the site once in the capture profile; nothing was read or filled",
-  login_redirected: "the page left --origin during the login",
-  restore_failed: "the previous value of the Keychain item could not be written back",
-};
-
-interface CaptureRequest {
-  mode: "read" | "fill";
-  sourceKind: CaptureSourceKind;
-  /** null for --isolated. */
-  space: number | null;
-  page: string | null;
-  /** --isolated: the page zks opens in its own space; its origin equals origin. */
-  isolated: { url: string } | null;
-  selector: string;
-  click: string | null;
-  origin: string | null;
-  /** The item written (read, fill --generate or --generate-password) or filled (fill --from). */
-  service: string;
-  account: string;
-  /** What fill generates: random bytes (--generate) or a password (--generate-password); null otherwise. */
-  generate: { bytes: number } | { length: number; symbols: string | undefined } | null;
-}
-
-const CLIPBOARD_USAGE = "usage: zks capture clipboard --store SERVICE/ACCOUNT";
-type ClipboardFailure = "clipboard_empty" | "clipboard_unavailable" | "keychain_failed" | "not_approved" | "restore_failed";
-const CLIPBOARD_ERRORS: Record<ClipboardFailure, string> = {
-  clipboard_empty: "the clipboard is empty; nothing was stored",
-  clipboard_unavailable: "the clipboard could not be read (pbpaste); nothing was stored",
-  keychain_failed: "the macOS Keychain did not accept the item",
-  not_approved: "replacing the Keychain item was not approved; the clipboard was not read",
-  restore_failed: "the Keychain write failed and the previous value could not be written back",
-};
 
 /**
  * `zks capture clipboard --store SERVICE/ACCOUNT`: the macOS clipboard into a Keychain item, then
@@ -1993,7 +1960,12 @@ const CLIPBOARD_ERRORS: Record<ClipboardFailure, string> = {
 async function captureClipboard(deps: Deps, flags: Map<string, string>, redactor: Redactor): Promise<RunOutput> {
   const ref = flags.get("--store");
   if (ref === undefined) throw new UsageError(CLIPBOARD_USAGE);
-  const { service, account } = keychainRef(ref, "--store");
+  let service: string, account: string;
+  try {
+    ({ service, account } = keychainRef(ref, "--store"));
+  } catch (error) {
+    throw new UsageError(error instanceof Error ? error.message : String(error));
+  }
   if (service.toLowerCase() === ZKS_KEYCHAIN_SERVICE) {
     throw new UsageError("capture clipboard cannot use the Keychain service zks; use `zks auth set` for provider tokens");
   }
@@ -2110,47 +2082,7 @@ async function captureClipboard(deps: Deps, flags: Map<string, string>, redactor
   }
 }
 
-const FILE_USAGE = "usage: zks capture file --store SERVICE/ACCOUNT PATH";
-/** The largest key file `zks capture file` stores. */
-export const MAX_CAPTURE_FILE = 65536;
-/** A path the dialog can show on one line: printable, no control characters. */
-const CAPTURE_FILE_PATH = /^[^\x00-\x1f\x7f]{1,1024}$/;
-type FileFailure = "file_invalid" | "file_not_found" | "keychain_failed" | "not_approved" | "restore_failed";
-const FILE_ERRORS: Record<FileFailure, string> = {
-  file_invalid: "the file cannot be stored; nothing was stored or deleted",
-  file_not_found: "the file does not exist; nothing was stored",
-  keychain_failed: "the macOS Keychain did not accept the item; the file was kept",
-  not_approved: "replacing the Keychain item was not approved; the file was not read",
-  restore_failed: "the Keychain write failed and the previous value could not be written back; the file was kept",
-};
-
 const errnoOf = (error: unknown): string | undefined => (error as { code?: unknown })?.code as string | undefined;
-
-/**
- * Realpaths of ~/Downloads and of cwd; a root that does not exist is skipped. cwd counts only when it
- * is strictly inside the home directory: from ~ or / it would reach ~/.ssh and every other dotfile.
- */
-async function fileCaptureRoots(deps: Deps): Promise<string[]> {
-  const real = (path: string) => deps.fileIo.realpath(path).catch(() => null);
-  const roots: string[] = [];
-  const downloads = await real(join(deps.home, "Downloads"));
-  if (downloads !== null) roots.push(downloads);
-  const cwd = await real(deps.cwd);
-  const home = (await real(deps.home)) ?? resolvePath(deps.home);
-  if (cwd !== null && cwd !== home && inside(home, cwd)) roots.push(cwd);
-  return roots;
-}
-
-/** A directory between the root and the file whose name starts with "." (.ssh, .aws, .git, ...). */
-const throughHiddenDir = (root: string, dir: string): boolean =>
-  relative(root, dir)
-    .split(sep)
-    .some((part) => part.startsWith("."));
-
-const inside = (root: string, dir: string): boolean => {
-  const rel = relative(root, dir);
-  return rel === "" || (!rel.startsWith("..") && !isAbsolute(rel));
-};
 
 /**
  * `zks capture file --store SERVICE/ACCOUNT PATH`: a downloaded key file into a Keychain item, then
@@ -2163,7 +2095,12 @@ async function captureFile(deps: Deps, flags: Map<string, string>, path: string 
   if (ref === undefined || path === undefined) throw new UsageError(FILE_USAGE);
   // Never echoed: a control character would forge a dialog line.
   if (!CAPTURE_FILE_PATH.test(path)) throw new UsageError("PATH must be 1-1024 characters without control characters");
-  const { service, account } = keychainRef(ref, "--store");
+  let service: string, account: string;
+  try {
+    ({ service, account } = keychainRef(ref, "--store"));
+  } catch (error) {
+    throw new UsageError(error instanceof Error ? error.message : String(error));
+  }
   if (service.toLowerCase() === ZKS_KEYCHAIN_SERVICE) {
     throw new UsageError("capture file cannot use the Keychain service zks; use `zks auth set` for provider tokens");
   }
@@ -2362,7 +2299,15 @@ function parseCapture(sub: string | undefined, flags: Map<string, string>): Capt
   if (origin !== null && (origin.length > MAX_CAPTURE_ORIGIN || !CAPTURE_ORIGIN.test(origin))) {
     throw new UsageError("--origin must be https://host[:port] or http://127.0.0.1|localhost[:port]");
   }
-  if (isolated && new URL(checkedCaptureUrl(url as string)).origin !== origin) throw new UsageError("--url must be on --origin");
+  if (isolated) {
+    let parsedUrl: URL;
+    try {
+      parsedUrl = new URL(checkedCaptureUrl(url as string));
+    } catch (error) {
+      throw new UsageError(error instanceof Error ? error.message : String(error));
+    }
+    if (parsedUrl.origin !== origin) throw new UsageError("--url must be on --origin");
+  }
   const common = {
     space: isolated ? null : Number(space),
     page: isolated ? null : (page as string),
@@ -2373,7 +2318,12 @@ function parseCapture(sub: string | undefined, flags: Map<string, string>): Capt
   };
 
   if (sub === "read") {
-    const { service, account } = keychainRef(flags.get("--store") as string, "--store");
+    let service: string, account: string;
+    try {
+      ({ service, account } = keychainRef(flags.get("--store") as string, "--store"));
+    } catch (error) {
+      throw new UsageError(error instanceof Error ? error.message : String(error));
+    }
     if (service.toLowerCase() === ZKS_KEYCHAIN_SERVICE) {
       // Any other spelling of the service would store a token zks never reads.
       // A cPanel token account is pinned to the origin its name encodes.
@@ -2398,7 +2348,12 @@ function parseCapture(sub: string | undefined, flags: Map<string, string>): Capt
   }
   // The origin pins where a value may go: page JavaScript on any other site could read the field.
   if (origin === null) throw new UsageError("capture fill needs --origin");
-  const { service, account } = generating ? keychainRef(store as string, "--store") : keychainRef(from as string, "--from");
+  let service: string, account: string;
+  try {
+    ({ service, account } = generating ? keychainRef(store as string, "--store") : keychainRef(from as string, "--from"));
+  } catch (error) {
+    throw new UsageError(error instanceof Error ? error.message : String(error));
+  }
   if (service.toLowerCase() === ZKS_KEYCHAIN_SERVICE) throw new UsageError("capture fill cannot use the Keychain service zks");
   if (!generating) return { mode: "fill", sourceKind: "capture-from", service, account, generate: null, ...common };
   if (generatePasswordLength !== undefined) {
@@ -2419,34 +2374,7 @@ function parseCapture(sub: string | undefined, flags: Map<string, string>): Capt
   return { mode: "fill", sourceKind: "capture-generate", service, account, generate: { bytes }, ...common };
 }
 
-/** An http(s) URL of printable ASCII; never echoed. */
-function checkedCaptureUrl(value: string): string {
-  const message = "--url must be an http(s) URL of at most 1000 printable ASCII characters";
-  if (!CAPTURE_URL.test(value)) throw new UsageError(message);
-  let parsed: URL;
-  try {
-    parsed = new URL(value);
-  } catch {
-    throw new UsageError(message);
-  }
-  if (parsed.protocol !== "https:" && parsed.protocol !== "http:") throw new UsageError(message);
-  return value;
-}
-
 /** The configured isolated-capture profile, or null when unset or not a valid id (config.json is not trusted). */
-function captureProfile(config: ZksConfig): string | null {
-  const id = config.capture?.profileId;
-  return typeof id === "string" && CAPTURE_PROFILE.test(id) ? id : null;
-}
-
-function keychainRef(value: string, flag: string): { service: string; account: string } {
-  const parts = value.split("/");
-  if (parts.length !== 2 || !parts.every((part) => KEYCHAIN_ID.test(part))) {
-    throw new UsageError(`${flag} must be SERVICE/ACCOUNT, each matching ^[A-Za-z0-9_.-]{1,128}$`);
-  }
-  return { service: parts[0] as string, account: parts[1] as string };
-}
-
 /**
  * Runs zks's own ego-browser script against the agent's TaskSpace page: the value goes from the
  * page to the Keychain (read) or from the Keychain to the page (fill) inside that script, and zks
@@ -2632,13 +2560,6 @@ async function capture(
   }
 }
 
-const LOGIN_USAGE =
-  "usage: zks capture login --origin ORIGIN --url URL --user USERNAME --user-selector CSS --password-selector CSS " +
-  "--submit-selector SELECTOR --from SERVICE/ACCOUNT [--success-selector CSS] [--recipe NAME] [--agent LABEL] " +
-  "(--isolated | --space ID --page LABEL)";
-/** A login name or e-mail: printable ASCII, no leading or trailing space. Not a secret, but never echoed. */
-const LOGIN_USER = /^[\x21-\x7E](?:[\x20-\x7E]{0,252}[\x21-\x7E])?$/;
-
 interface LoginRequest {
   /** null for --isolated. */
   space: number | null;
@@ -2687,7 +2608,13 @@ function parseLogin(flags: Map<string, string>): LoginRequest {
   if (origin.length > MAX_CAPTURE_ORIGIN || !CAPTURE_ORIGIN.test(origin)) {
     throw new UsageError("--origin must be https://host[:port] or http://127.0.0.1|localhost[:port]");
   }
-  if (new URL(checkedCaptureUrl(url)).origin !== origin) throw new UsageError("--url must be on --origin");
+  let parsedUrl: URL;
+  try {
+    parsedUrl = new URL(checkedCaptureUrl(url));
+  } catch (error) {
+    throw new UsageError(error instanceof Error ? error.message : String(error));
+  }
+  if (parsedUrl.origin !== origin) throw new UsageError("--url must be on --origin");
   if (!LOGIN_USER.test(user)) throw new UsageError("--user must be 1-254 printable ASCII characters");
   const selectors: Array<[string, string | null]> = [
     ["--user-selector", userSelector],
@@ -2698,7 +2625,12 @@ function parseLogin(flags: Map<string, string>): LoginRequest {
   for (const [flag, value] of selectors) {
     if (value !== null && !CAPTURE_SELECTOR.test(value)) throw new UsageError(`${flag} must be 1-300 printable ASCII characters`);
   }
-  const { service, account } = keychainRef(from, "--from");
+  let service: string, account: string;
+  try {
+    ({ service, account } = keychainRef(from, "--from"));
+  } catch (error) {
+    throw new UsageError(error instanceof Error ? error.message : String(error));
+  }
   if (service.toLowerCase() === ZKS_KEYCHAIN_SERVICE) throw new UsageError("capture login cannot use the Keychain service zks");
   return {
     space: isolated ? null : Number(space),

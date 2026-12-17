@@ -265,3 +265,49 @@ Variable
 | `approval` | `dialog` or `trusted` (`""` for records written before approval modes existed) |
 | `prevHash`, `hash` | SHA-256 chain: `hash = sha256(prevHash + "\n" + canonicalJson(record))`; an empty `approval` is left out, so older records keep their hashes |
 | `mirroredAt` | when the Sheet accepted it (the only updatable column) |
+
+## 📏 Tamaño de Archivos y Decisiones de Diseño
+
+Este proyecto acepta intencionalmente algunos archivos de mayor tamaño cuando el papel del módulo lo justifica. Estos no son "technical debt invisible": están documentados con su razón y su plan de refactorización.
+
+| Archivo | Líneas | Rol | Justificación | Plan |
+|---|---|---|---|---|
+| `src/run.ts` | 2867 | Orchestrator principal | Lógica completa de ejecución, integraciones con proveedores, casos edge | **Sprint 3**: Extraer lógica a `src/services/` |
+| `src/policy/validate.ts` | 628 | Validador central | Validación compleja de structure, targets, environments y variables | **Sprint 3**: Extraer `rules.ts` y `errors.ts` |
+| `src/capture/script.ts` | 583 | Lógica de captura | Construcción y parseo de scripts de ego-browser | **Sprint 2**: Evaluar división por tipos de captura |
+
+### ¿Cuándo es válido un archivo grande?
+
+- Es el **validador o executor central** del proyecto
+- Tiene responsabilidades **claras y unificadas** (no mezcla conceptos sin sentido)
+- Tiene **cobertura de tests** documentada y probada
+- Tiene **documentación** que explica por qué es grande
+
+### Cómo refactorizar cuando llegue el momento
+
+```bash
+# Paso 1: Identificar responsabilidades
+# Paso 2: Crear módulos separados en src/services/ o src/policy/
+# Paso 3: Mover código existente (no reescribir)
+# Paso 4: Actualizar imports gradualmente
+# Paso 5: Ejecutar tests después de cada cambio (npm test)
+# Paso 6: Verificar cobertura no baja
+# Paso 7: Commit con mensaje claro
+```
+
+### Checklist antes de refactorizar
+
+- [ ] `npm run typecheck` pasa sin errores
+- [ ] `npm test` pasa (o los fallos son pre-existing y documentados)
+- [ ] Entender qué hace cada sección del archivo
+- [ ] No hay dependencias circulares nuevas (`npx madge --circular src/`)
+- [ ] Commit con mensaje claro y scoped
+
+### Motivo para no refactorizar inmediatamente
+
+Dividir archivos grandes durante un commit bloqueado introduce riesgo innecesario. La estrategia correcta es:
+
+1. Documentar el tamaño actual (esta sección)
+2. Planificar en sprint planning
+3. Refactorizar en cambios pequeños y verificables
+4. Nunca romper commits solo por tamaño de archivo si la arquitectura lo justifica
