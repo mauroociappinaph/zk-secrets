@@ -24,6 +24,7 @@
     "@aws-sdk/credential-providers": "3.1161.0",
     "@types/pg": "8.23.1",
     "libsodium-wrappers": "0.8.4",
+    "mysql2": "3.27.0",
     "pg": "8.23.1"
   },
   "devDependencies": {

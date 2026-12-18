@@ -199,6 +199,7 @@ Rules: Vercel sensitive variables cannot target `development`; a Vercel 401 or 4
 | `dotenv` | a dotenv file read by zks (`path`, optional `key`) | migrating an existing `.env` file |
 | `public-key` | SPKI PEM public key of another variable's generated private key (`of`) | publishing the verifying half of a keypair |
 | `template` | built in memory from other variables (`template`) | `DATABASE_URL` from user, password and host |
+| `db-credential` | generated on-demand from a PostgreSQL or MySQL database | creating temporary database credentials with TTL; rotates on every `apply` |
 | *(none)* `value` | literal in the policy | only `sensitive: false` env vars |
 
 `generate` formats:
@@ -211,6 +212,24 @@ Rules: Vercel sensitive variables cannot target `development`; a Vercel 401 or 4
 | `password` | at least one character of each enabled class, characters chosen uniformly (rejection sampling) | `length` 12–128 (32); `lower`, `upper`, `digits`, `symbols` booleans (all `true`), at least one enabled; symbols are `!#$%&()*+,-./:;<=>?@[]^_{\|}~` |
 | `rsa-private-key` | PKCS#8 PEM | `bits` 2048\|3072\|4096 (3072) |
 | `ed25519-private-key` | PKCS#8 PEM | — |
+
+`db-credential` format:
+
+| Field | Required | Description |
+|---|---|---|
+| `engine` | no | `"postgres"` (default) or `"mysql"` |
+| `database` | yes | database name |
+| `host` | yes | database host |
+| `port` | no | port (default: 5432 for postgres, 3306 for mysql) |
+| `username` | no | admin username for DB connection (from `DB_ADMIN_USER` env var if omitted) |
+| `password` | no | admin password for DB connection (from `DB_ADMIN_PASSWORD` env var if omitted) |
+| `ttl` | no | TTL string like `1h`, `30m`, `1d` (default: `1h`) |
+
+The `db-credential` source connects to the database as an admin user (from env vars `DB_ADMIN_USER` / `DB_ADMIN_PASSWORD`), creates a temporary role/user with `VALID UNTIL <ttl>`, grants minimal privileges, and returns the generated password. The role/user expires automatically at the TTL boundary. The caller is responsible for rotating/revoking the role when the TTL expires (PostgreSQL handles this via `VALID UNTIL`; MySQL requires manual cleanup).
+
+```json
+"DB_PASSWORD": { "sensitive": true, "source": { "kind": "db-credential", "engine": "postgres", "database": "myapp", "host": "db.internal", "port": 5432, "username": "admin", "ttl": "1h" }, "targets": ["vercel-prod", "aws-ssm-prod"] }
+```
 
 An option another format does not use is an `invalid_policy` issue (`variables.X.source.length: is not valid for format "uuid"`).
 

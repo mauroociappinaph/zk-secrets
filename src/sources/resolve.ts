@@ -10,7 +10,7 @@ import type { Exec } from "../platform/exec.ts";
 import type { Keychain } from "../platform/keychain.ts";
 import type { ToolPaths } from "../platform/tools.ts";
 import { SecretBuffer } from "../secret/secret-buffer.ts";
-import { resolveDBCredential } from "./db-credential.ts";
+import { resolveDBCredential, type DbCredentialSource } from "./db-credential.ts";
 
 export interface SourceDeps {
   exec: Exec;
@@ -94,7 +94,9 @@ async function resolveSource(name: string, source: SourceSpec, deps: SourceDeps)
       return SecretBuffer.fromString(value);
     }
     case "db-credential": {
-      return SecretBuffer.fromString((await resolveDBCredential(source)).password);
+      return SecretBuffer.fromString(
+        (await resolveDBCredential(source as DbCredentialSource)).password,
+      );
     }
   }
 }
