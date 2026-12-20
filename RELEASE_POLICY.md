@@ -85,5 +85,8 @@ Audit fixes for 3.0.0 (odd/tasks/audit-fixes-3.1.md): db-credential hardening, a
 - CI fails on any import cycle (madge).
 - MySQL with an IP-literal host and TLS stays refused. mysql2 3.27.0 (the latest, pinned) checks an IP host against "localhost" and ignores custom identity checks; the upstream override is still an open PR (sidorares/node-mysql2 #2295, related issue #2177). Revisit when a mysql2 release verifies IP hosts.
 
-### 3.3.0 — next
-Plain-language approval dialogs in the Mac's language (English or Spanish), with the README explaining what each dialog says and what to choose (odd/tasks/release-3.2.1-dialogs.md T6).
+### 3.3.0 — released 2026-12-20
+Plain-language approval dialogs in the Mac's language (English or Spanish), with clearer buttons, compact lines and the full KMS key identity. The README explains what each dialog says and what to choose (odd/tasks/release-3.2.1-dialogs.md T6).
+
+### Next
+Nothing is queued. New findings go here with their version, why they were deferred, and their cost while open.
