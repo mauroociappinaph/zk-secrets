@@ -143,15 +143,18 @@ test("import: a chain that does not start at the local head is refused", async (
 test("import: denial exits 3, imports nothing and audits the denial", async () => {
   const { h } = setup({ approve: false });
   const head = await seedLocal(h, 1);
+  const before = snapshot(h);
   const out = await importFile(h, forge(head.hash, 2));
   assert.equal(out.exitCode, 3);
   assert.equal(out.body.error.code, "not_approved");
   assert.equal(h.human.approvals.length, 1);
   const after = snapshot(h);
   assert.equal(after.head.count, head.count + 1);
+  assert.equal(after.ids.length, before.ids.length + 1);
   const store = h.deps.openAudit();
   const [last] = store.list({ limit: 1 });
   assert.deepEqual([last!.action, last!.result, last!.errorCode], ["import", "denied", "not_approved"]);
+  assert.deepEqual(store.list({ limit: 100 }).filter((r) => r.action === "import").length, 1);
   assert.ok(!store.list({ limit: 100 }).some((r) => r.variableName.startsWith("I")));
   assert.deepEqual(store.verify(), { ok: true, count: 2 });
   store.close();
@@ -183,7 +186,7 @@ test("import: approval appends the records verbatim, audits the import and updat
 // ---- backup / restore ----
 
 /** Builds an archive in a scratch dir: audit.db with n records, a signed trust.json and the anchor. */
-function makeArchive(options: { records: number; breakChain?: boolean; trustSeed?: string; anchorCount?: number }): string {
+function makeArchive(options: { records: number; breakChain?: boolean; noopDeleteTrigger?: boolean; trustSeed?: string; anchorCount?: number }): string {
   const dir = tempDir();
   const content = join(dir, "content");
   mkdirSync(content);
@@ -196,6 +199,12 @@ function makeArchive(options: { records: number; breakChain?: boolean; trustSeed
     const db = new DatabaseSync(join(content, "audit.db"));
     db.exec("DROP TRIGGER audit_no_update");
     db.exec("UPDATE audit SET variable_name = 'EVIL' WHERE seq = 1");
+    db.close();
+  }
+  if (options.noopDeleteTrigger) {
+    const db = new DatabaseSync(join(content, "audit.db"));
+    db.exec("DROP TRIGGER audit_no_delete");
+    db.exec("CREATE TRIGGER audit_no_delete BEFORE DELETE ON audit BEGIN SELECT 1; END");
     db.close();
   }
   const destinations = [{ addedAt: "2026-11-01T00:00:00.000Z", addedBy: "tester", key: "github:acme" }];
@@ -280,7 +289,7 @@ test("restore: approval replaces audit.db, trust.json and the anchor from a veri
   const out = await restoreFrom(h, makeArchive({ records: 3 }));
   assert.equal(out.exitCode, 0);
   assert.equal(out.body.restored, true);
-  assert.match(h.human.approvals[0]!.join("\n"), /Backup: 3 audit record\(s\), 1 trusted destination/);
+  assert.match(h.human.approvals[0]!.join("\n"), /Backup: 3 audit record\(s\), 1 trusted destination\(s\):\n {2}github:acme/);
   const store = h.deps.openAudit();
   const names = store.list({ limit: 10 }).map((r) => r.variableName);
   assert.deepEqual(names.slice(1).reverse(), ["B0", "B1", "B2"]);
@@ -341,4 +350,68 @@ test("backup then restore round-trips after the local log moved on", async () =>
   assert.equal(store.head().count, head.count + 1);
   assert.equal(store.verify().ok, true);
   store.close();
+});
+
+test("import: a text that looks compressed is refused and the log stays readable", async () => {
+  const { h } = setup();
+  const head = await seedLocal(h, 1);
+  const before = snapshot(h);
+  const { exitCode, body } = await importFile(h, forge(head.hash, 1, "gz:AAAA"));
+  assert.equal(exitCode, 2);
+  assert.match(body.error.message, /cannot be stored safely/);
+  assert.deepEqual(snapshot(h), before);
+  const list = await run(["audit", "list"], h.deps);
+  assert.equal(list.exitCode, 0);
+  assert.equal((await run(["audit", "verify"], h.deps)).exitCode, 0);
+});
+
+test("import: a record appended by another connection during the dialog fails the import and keeps the anchor", async () => {
+  const { h } = setup();
+  const head = await seedLocal(h, 1);
+  const anchorBefore = h.keychain.store.get(ANCHOR_KEY);
+  const approve = h.deps.human.approve;
+  h.deps.human.approve = async (title, lines) => {
+    const other = h.deps.openAudit();
+    other.append(entry("RACE"));
+    other.close();
+    return approve(title, lines);
+  };
+  const { exitCode, body } = await importFile(h, forge(head.hash, 2));
+  assert.equal(exitCode, 2);
+  assert.match(body.error.message, /does not continue/);
+  assert.equal(h.keychain.store.get(ANCHOR_KEY), anchorBefore);
+  const store = h.deps.openAudit();
+  assert.ok(!store.list({ limit: 100 }).some((r) => r.variableName.startsWith("I")));
+  assert.equal(store.head().count, head.count + 1);
+  store.close();
+});
+
+test("restore: an anchor write failure with no prior trust.json leaves trust.json absent", async () => {
+  const { h } = setup();
+  await seedLocal(h, 2);
+  assert.equal(h.trust, null);
+  const before = snapshot(h);
+  const realSet = h.deps.keychain.set;
+  h.deps.keychain = {
+    ...h.deps.keychain,
+    set: async (service, account, value) => {
+      if (account === "audit-head") throw new Error("keychain locked");
+      return realSet(service, account, value);
+    },
+  };
+  const out = await restoreFrom(h, makeArchive({ records: 3 }));
+  assert.equal(out.exitCode, 1);
+  assert.equal(h.trust, null);
+  assert.deepEqual(snapshot(h), before);
+  assert.equal(existsSync(restoreWorkDir(h)), false);
+});
+
+test("restore: a replaced append-only trigger in the archive is not carried over", async () => {
+  const { h, paths } = setup();
+  await seedLocal(h, 1);
+  const out = await restoreFrom(h, makeArchive({ records: 2, noopDeleteTrigger: true }));
+  assert.equal(out.exitCode, 0);
+  const db = new DatabaseSync(paths.auditDb);
+  assert.throws(() => db.exec("DELETE FROM audit"), /append-only/);
+  db.close();
 });

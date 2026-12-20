@@ -143,6 +143,18 @@ export function openAuditStore(dbPath: string): AuditStore {
         let prev = String((lastHash.get() as Row | undefined)?.hash ?? GENESIS_HASH);
         for (const original of records) {
           const record: AuditRecord = { ...original, mirroredAt: "" };
+          // A text that already looks compressed would be stored raw and then fail to read back forever.
+          for (const field of COMPRESSIBLE_FIELDS) {
+            const value = record[field as keyof AuditRecord];
+            if (typeof value !== "string") continue;
+            let roundTrips = false;
+            try {
+              roundTrips = decompressText(compressText(value)) === value;
+            } catch {
+              roundTrips = false;
+            }
+            if (!roundTrips) throw new Error(`audit record ${record.auditId} has a ${field} that cannot be stored safely`);
+          }
           if (record.prevHash !== prev || computeHash(prev, withoutChainFields(record)) !== record.hash) {
             throw new Error(`audit chain does not continue at ${record.auditId}`);
           }

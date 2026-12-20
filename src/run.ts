@@ -1,5 +1,5 @@
 import { randomBytes as nodeRandomBytes } from "node:crypto";
-import { readAuditAnchor, writeAuditAnchor } from "./audit/anchor.ts";
+import { AUDIT_ANCHOR_ACCOUNT, readAuditAnchor, writeAuditAnchor } from "./audit/anchor.ts";
 import { SHEETS_WEBHOOK_URL } from "./audit/mirror.ts";
 import { openAuditStore, computeHash } from "./audit/store.ts";
 import type {
@@ -2006,6 +2006,9 @@ async function audit(deps: Deps, sub: string | undefined, flags: Map<string, str
             }
           })();
           let backupHead: { count: number; hash: string };
+          // The archive's own schema is never trusted: its records are replayed into a database
+          // created here with the canonical schema and triggers, and that file is what gets installed.
+          const rebuiltPath = join(work, "rebuilt.db");
           try {
             const verification = extracted.verify(anchor);
             if (!verification.ok) {
@@ -2015,7 +2018,21 @@ async function audit(deps: Deps, sub: string | undefined, flags: Map<string, str
             if (backupHead.count !== anchor.count || backupHead.hash !== anchor.hash) {
               throw new UsageError("restore: the audit log holds records beyond the backup anchor");
             }
-            extracted.checkpoint();
+            const verified = extracted.list({ limit: backupHead.count }).reverse();
+            const rebuilt = openAuditStore(rebuiltPath);
+            try {
+              rebuilt.appendChain(verified);
+              const rebuiltHead = rebuilt.head();
+              if (rebuiltHead.count !== anchor.count || rebuiltHead.hash !== anchor.hash) {
+                throw new UsageError("restore: the rebuilt audit log does not match the backup anchor");
+              }
+              rebuilt.checkpoint();
+            } finally {
+              rebuilt.close();
+            }
+          } catch (error) {
+            if (error instanceof UsageError) throw error;
+            throw new UsageError("restore: the audit database could not be read: " + (error instanceof Error ? error.message : String(error)));
           } finally {
             extracted.close();
           }
@@ -2031,7 +2048,9 @@ async function audit(deps: Deps, sub: string | undefined, flags: Map<string, str
           const current = store.head();
           const lines = [
             "Replace the local audit log, trusted destinations and audit anchor with a backup?",
-            `Backup: ${backupHead.count} audit record(s), ${trustState.destinations.length} trusted destination(s).`,
+            `Backup: ${backupHead.count} audit record(s), ${trustState.destinations.length} trusted destination(s):`,
+            ...trustState.destinations.slice(0, 15).map((d) => `  ${d.key.length > 80 ? `${d.key.slice(0, 80)}...` : d.key}`),
+            ...(trustState.destinations.length > 15 ? [`  and ${trustState.destinations.length - 15} more`] : []),
             `Now: ${current.count} audit record(s).`,
             ...(backupHead.count < current.count ? ["WARNING: the backup is OLDER than the local log; records will be lost."] : []),
           ];
@@ -2050,7 +2069,7 @@ async function audit(deps: Deps, sub: string | undefined, flags: Map<string, str
           const saved = join(work, "previous-audit.db");
           const hadDb = lstatSync(paths.auditDb, { throwIfNoEntry: false }) !== undefined;
           const staleSidecars = [`${paths.auditDb}-wal`, `${paths.auditDb}-shm`];
-          copyFileSync(dbPath, staged);
+          copyFileSync(rebuiltPath, staged);
           chmodSync(staged, 0o600);
           if (hadDb) copyFileSync(paths.auditDb, saved);
           let swapped = false;
@@ -2059,8 +2078,9 @@ async function audit(deps: Deps, sub: string | undefined, flags: Map<string, str
             for (const sidecar of staleSidecars) rmSync(sidecar, { force: true });
             renameSync(staged, paths.auditDb);
             swapped = true;
-            await deps.writeTrust(trustFile);
+            // trust.json goes last: it cannot be removed through deps, so nothing may fail after it is written.
             await writeAuditAnchor(deps.keychain, anchor);
+            await deps.writeTrust(trustFile);
           } catch (error) {
             rmSync(staged, { force: true });
             if (swapped) {
@@ -2073,6 +2093,7 @@ async function audit(deps: Deps, sub: string | undefined, flags: Map<string, str
               }
               if (previousTrust) await deps.writeTrust(previousTrust).catch(() => undefined);
               if (previousAnchor) await writeAuditAnchor(deps.keychain, previousAnchor).catch(() => undefined);
+              else await deps.keychain.remove(ZKS_KEYCHAIN_SERVICE, AUDIT_ANCHOR_ACCOUNT).catch(() => false);
             }
             throw error;
           }
