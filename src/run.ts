@@ -48,6 +48,7 @@ import { detectPolicy } from "./init/detect.ts";
 import { bashCompletion, zshCompletion, fishCompletion } from "./completions/index.ts";
 import { mcpStdio } from "./mcp/server.ts";
 import { SourceError, clearClipboard, createResolver, generatePassword, pasteClipboard } from "./sources/resolve.ts";
+import { sweepDbCredentials, type DbConnect } from "./sources/db-credential.ts";
 import {
   type CaptureRequest,
   type CaptureFailure,
@@ -112,6 +113,8 @@ export interface ZksConfig {
 }
 
 export interface Deps {
+  /** Opens a database connection for db-credential; tests inject a fake. */
+  dbConnect?: DbConnect;
   version: string;
   cwd: string;
   user: string;
@@ -264,6 +267,7 @@ const COMMAND_FLAGS: Record<string, string[]> = {
   "capture recipes": [],
   "capture clipboard": ["--store"],
   "capture file": ["--store"],
+  "db-credential sweep": ["--policy", "--all"],
   mcp: [],
   completions: [],
 };
@@ -273,6 +277,7 @@ const SUBCOMMANDS: Record<string, string[]> = {
   config: ["show", "set", "unset"],
   trust: ["list", "remove"],
   capture: ["read", "fill", "login", "recipes", "clipboard", "file"],
+  "db-credential": ["sweep"],
 };
 const COMMANDS = ["init", "validate", "plan", "apply", "rotate", "run", "dev", "check", "inventory", "where", "doctor", "completions", "mcp", ...Object.keys(SUBCOMMANDS)];
 
@@ -297,7 +302,7 @@ function parseArgs(argv: string[]): ParsedArgs {
         "zks never accepts secret values on the command line; declare a source in zks.policy.json or use `zks auth set`",
       );
     }
-    if (flag === "--detect" || flag === "--isolated" || flag === "--fix" || flag === "--check") {
+    if (flag === "--detect" || flag === "--isolated" || flag === "--fix" || flag === "--check" || flag === "--all") {
       if (inline !== undefined) throw new UsageError(`option ${flag} takes no value`);
       flags.set(flag, "true");
       continue;
@@ -345,6 +350,8 @@ function positionalLimit(command: string, sub: string | undefined): number | und
       return 1;
     case "completions":
       return 2;
+    case "db-credential":
+      return sub === "sweep" ? 3 : undefined;
     default:
       return undefined;
   }
@@ -515,6 +522,8 @@ async function dispatch(argv: string[], deps: Deps, redactor: Redactor): Promise
       return trust(deps, sub, arg);
     case "capture":
       return capture(deps, sub, flags, redactor, arg);
+    case "db-credential":
+      return dbCredential(deps, sub, arg, flags);
     case "completions": {
       const shell = positionals[1] ?? "bash";
       if (shell === "bash") return { exitCode: 0, stdout: bashCompletion() };
@@ -913,6 +922,7 @@ async function runCommand(
         human: deps.human,
         cwd: deps.cwd,
         readFile: deps.readFile,
+        dbConnect: deps.dbConnect,
         randomBytes: deps.randomBytes,
       },
       (_name, variable, value) => {
@@ -1304,6 +1314,40 @@ function coveredBy(ref: Reference, targets: TargetConfig[], cwd: string): boolea
  * NAME writes, places zks does not know and code or scripts that read it. Read-only, metadata
  * only: paths, line numbers and kinds, never a line of text; no dialog, no audit, no network.
  */
+const DB_SWEEP_USAGE = "usage: zks db-credential sweep NAME [--all] [--policy FILE]";
+
+/**
+ * Drops the zks users a db-credential variable created: the expired ones, or with --all every one
+ * (revoke now, after a dialog). Reports user names only; the admin password stays in the Keychain.
+ */
+async function dbCredential(deps: Deps, sub: string | undefined, name: string | undefined, flags: Map<string, string>): Promise<RunOutput> {
+  if (sub !== "sweep" || name === undefined) throw new UsageError(DB_SWEEP_USAGE);
+  // Never echoed when invalid: it might be a pasted secret.
+  if (!VARIABLE_NAME.test(name)) throw new UsageError(`NAME must match ${VARIABLE_NAME}`);
+  const policy = await loadPolicy(deps, flags.get("--policy"));
+  const source = Object.hasOwn(policy.variables, name) ? policy.variables[name]?.source : undefined;
+  if (source?.kind !== "db-credential") throw new UsageError(`${name} is not a db-credential variable in the policy`);
+  const all = flags.has("--all");
+  const engine = source.engine ?? "postgres";
+  if (
+    all &&
+    !(await deps.human.approve("zks: revoke database credentials", [
+      `Drop every user zks created for ${name} (${engine} ${source.database} on ${source.host}), expired or not.`,
+      "Apps still using one of them lose access now.",
+    ]))
+  ) {
+    return json(EXIT_DENIED, { ok: false, error: { code: "not_approved", message: "denied or no answer in the approval dialog" } });
+  }
+  try {
+    const { dropped, failed } = await sweepDbCredentials(source, { keychain: deps.keychain, connect: deps.dbConnect }, all);
+    // A user left behind is not a success: with --all it can still log in.
+    return json(failed.length ? EXIT_FAILED : EXIT_OK, { ok: failed.length === 0, variable: name, engine, database: source.database, all, dropped, failed });
+  } catch (error) {
+    if (!(error instanceof SourceError)) throw error;
+    return json(EXIT_FAILED, { ok: false, error: { code: error.code, message: error.message } });
+  }
+}
+
 async function where(deps: Deps, name: string | undefined, flags: Map<string, string>): Promise<RunOutput> {
   if (name === undefined) throw new UsageError(WHERE_USAGE);
   // Never echoed when invalid: it might be a pasted secret.
@@ -1473,6 +1517,7 @@ async function writeOperations(
         human: deps.human,
         cwd: deps.cwd,
         readFile: deps.readFile,
+        dbConnect: deps.dbConnect,
         randomBytes: deps.randomBytes,
         keepClipboard: true,
       },
