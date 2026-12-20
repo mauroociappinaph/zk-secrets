@@ -15,7 +15,8 @@ import { fixPermissions } from "../platform/permissions.ts";
 import { NO_PINS, TOOLS_FILE, TOOL_NAMES, parseToolPins, pinnedExec, resolveTools, sha256File, type ToolPaths, type ToolPins } from "../platform/tools.ts";
 import { loadTrust, type TrustFile } from "../policy/trust.ts";
 import { TokenBucketRateLimiter } from "../rate-limit/rate-limiter.ts";
-import { TOKEN_ACCOUNTS, run, type Deps, type ZksConfig } from "../run.ts";
+import { TOKEN_ACCOUNTS, type Deps, type ZksConfig } from "../core/types.ts";
+import { run } from "../run.ts";
 import { createAwsClientFactory } from "../sinks/aws-clients.ts";
 import { createSinks } from "../sinks/index.ts";
 

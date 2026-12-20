@@ -564,17 +564,18 @@ test("restore: records keep their mirroredAt from the verified backup", async ()
   assert.equal(byName.get("B0"), "");
 });
 
-test("restore: a failure after the swap that only affects the restore record still reports success with a warning", async () => {
-  const { h } = setup();
+test("restore: a failure after the restore committed that only affects the restore record still reports success with a warning", async () => {
+  const { h, paths } = setup();
   await seedLocal(h, 1);
-  const realOpen = h.deps.openAudit;
-  let calls = 0;
   h.deps.openAudit = () => {
-    if (++calls > 1) throw new Error("db busy");
-    return realOpen();
+    const store = openAuditStore(paths.auditDb);
+    store.append = () => {
+      throw new Error("db busy");
+    };
+    return store;
   };
   const out = await restoreFrom(h, makeArchive({ records: 3 }));
-  h.deps.openAudit = realOpen;
+  h.deps.openAudit = () => openAuditStore(paths.auditDb);
   assert.equal(out.exitCode, 0);
   assert.equal(out.body.ok, true);
   assert.equal(out.body.restored, true);
@@ -584,25 +585,28 @@ test("restore: a failure after the swap that only affects the restore record sti
   assert.equal(h.keychain.store.get(ANCHOR_KEY), `3:${store.head().hash}`);
   store.close();
 });
-
-test("restore: a failure while staging leaves no audit.db.restore-* file behind", async () => {
+test("restore: a failure inside the replace transaction changes nothing and leaves no extra file", async () => {
   const { h, paths } = setup();
   await seedLocal(h, 1);
+  await seedLocalTrust(h);
   const before = snapshot(h);
-  const approve = h.deps.human.approve;
-  h.deps.human.approve = async (title, lines) => {
-    // The store is already open; an unreadable file makes the pre-swap copy fail.
-    chmodSync(paths.auditDb, 0o000);
-    return approve(title, lines);
+  const filesBefore = readdirSync(dirname(paths.auditDb)).sort();
+  h.deps.openAudit = () => {
+    const store = openAuditStore(paths.auditDb);
+    const original = store.replaceChain.bind(store);
+    store.replaceChain = (records, options) => original(records, { ...options, beforeCommit: () => { throw new Error("disk full"); } });
+    return store;
   };
   const out = await restoreFrom(h, makeArchive({ records: 2 }));
-  chmodSync(paths.auditDb, 0o600);
+  h.deps.openAudit = () => openAuditStore(paths.auditDb);
   assert.equal(out.exitCode, 1);
-  assert.match(out.body.error.message, /EACCES|permission denied/i);
-  assert.deepEqual(readdirSync(dirname(paths.auditDb)).filter((f) => f.includes(".restore-")), []);
+  assert.match(out.body.error.message, /disk full/);
   assert.deepEqual(snapshot(h), before);
+  assert.deepEqual(readdirSync(dirname(paths.auditDb)).sort(), filesBefore);
+  const db = new DatabaseSync(paths.auditDb);
+  assert.throws(() => db.exec("DELETE FROM audit"), /append-only/);
+  db.close();
 });
-
 test("restore: a rollback step that fails is reported and the original error is kept", async () => {
   const { h } = setup();
   await seedLocal(h, 1);
@@ -665,60 +669,33 @@ test("restore: when every rollback step succeeds the original error and its exit
   assert.equal(out.exitCode, 2);
   assert.equal(out.body.error.message, "keychain refused");
   assert.deepEqual(snapshot(h), before);
-  assert.deepEqual(readdirSync(dirname(zksPaths(h.deps.home).auditDb)).filter((f) => f.includes(".rollback-")), []);
 });
 
-test("restore: when the audit.db rollback fails the rollback copy is kept and named", async () => {
+test("restore: an anchor failure rolls the transaction back and keeps the previous rows and triggers", async () => {
   const { h, paths } = setup();
-  await seedLocal(h, 1);
+  await seedLocal(h, 2);
+  const before = snapshot(h);
   const realSet = h.deps.keychain.set;
+  let anchorFailed = false;
   h.deps.keychain = {
     ...h.deps.keychain,
     set: async (service, account, value) => {
-      if (account === "audit-head") {
-        // After the swap: put a non-empty directory where audit.db is, so renaming the old copy back fails.
-        rmSync(paths.auditDb, { force: true });
-        mkdirSync(paths.auditDb);
-        writeFileSync(join(paths.auditDb, "block"), "x");
+      // Only the restore's own anchor write fails; the rollback's write goes through.
+      if (account === "audit-head" && !anchorFailed) {
+        anchorFailed = true;
         throw new Error("keychain locked");
       }
       return realSet(service, account, value);
     },
   };
-  const out = await restoreFrom(h, makeArchive({ records: 2 }));
+  const out = await restoreFrom(h, makeArchive({ records: 3 }));
   assert.equal(out.exitCode, 1);
-  const message: string = out.body.error.message;
-  assert.match(message, /could not be rolled back: audit\.db/);
-  const kept = /kept at (\S+)\)/.exec(message)?.[1];
-  assert.ok(kept, message);
-  assert.equal(existsSync(kept!), true);
-  assert.equal(statSync(kept!).isFile(), true);
-  chmodSync(paths.auditDb, 0o700);
+  assert.equal(out.body.error.message, "keychain locked");
+  assert.deepEqual(snapshot(h), before);
+  const db = new DatabaseSync(paths.auditDb);
+  assert.throws(() => db.exec("DELETE FROM audit"), /append-only/);
+  db.close();
 });
-
-test("restore: a rollback copy that could not be completed is never advertised as the previous audit.db", async () => {
-  const { h, paths } = setup();
-  await seedLocal(h, 1);
-  const realSet = h.deps.keychain.set;
-  h.deps.keychain = {
-    ...h.deps.keychain,
-    set: async (service, account, value) => {
-      if (account === "audit-head") {
-        // After the swap: occupy the rollback copy's path so copying the old audit.db there fails.
-        mkdirSync(`${paths.auditDb}.rollback-${process.pid}`);
-        throw new Error("keychain locked");
-      }
-      return realSet(service, account, value);
-    },
-  };
-  const out = await restoreFrom(h, makeArchive({ records: 2 }));
-  assert.equal(out.exitCode, 1);
-  const message: string = out.body.error.message;
-  assert.match(message, /^keychain locked; could not be rolled back: audit\.db/);
-  assert.doesNotMatch(message, /kept at/);
-  rmSync(`${paths.auditDb}.rollback-${process.pid}`, { recursive: true, force: true });
-});
-
 test("import: a non-empty mirroredAt in the file is dropped so the records are still mirrored locally", async () => {
   const { h } = setup();
   const head = await seedLocal(h, 1);
@@ -749,21 +726,3 @@ test("backup: a local chain that does not verify is refused and nothing is writt
   assert.equal(h.exec.calls.some((c) => c.command === "tar"), false);
 });
 
-test("restore: a busy local checkpoint refuses the restore and changes nothing", async () => {
-  const { h, paths } = setup();
-  await seedLocal(h, 2);
-  const reader = new DatabaseSync(paths.auditDb);
-  reader.exec("BEGIN");
-  reader.prepare("SELECT COUNT(*) FROM audit").get();
-  const writer = h.deps.openAudit();
-  writer.append(entry("LATE"));
-  await writeAuditAnchor(h.deps.keychain, writer.head());
-  writer.close();
-  const before = snapshot(h);
-  const out = await restoreFrom(h, makeArchive({ records: 3 }));
-  reader.exec("COMMIT");
-  reader.close();
-  assert.equal(out.exitCode, 2);
-  assert.match(out.body.error.message, /local audit log is busy/);
-  assert.deepEqual(snapshot(h), before);
-});

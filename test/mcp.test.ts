@@ -7,7 +7,8 @@ import { fileURLToPath } from "node:url";
 import { buildMcpDeps } from "../src/mcp/deps.ts";
 import { handleRequest, type JsonRpcResponse } from "../src/mcp/server.ts";
 import { callTool, MCP_TOOLS } from "../src/mcp/tools.ts";
-import { fakeKeychain, harness } from "./helpers.ts";
+import { run } from "../src/run.ts";
+import { fakeKeychain, harness, parse } from "./helpers.ts";
 
 test("MCP tools/list returns all expected tools", () => {
   const names: string[] = MCP_TOOLS.map((t) => t.name);
@@ -34,7 +35,7 @@ test("MCP zks_version returns the zks version", async () => {
   const deps = await buildMcpDeps({ home: h.dir, user: "tester", agentId: "test" });
   const result = await callTool(deps, "zks_version", {});
   assert.equal(result.ok, true);
-  assert.equal((result.data as { version: string }).version, "3.1.1");
+  assert.equal((result.data as { version: string }).version, "3.2.0");
 });
 
 test("MCP zks_validate with missing policy file returns usage error", async () => {
@@ -95,7 +96,7 @@ test("MCP zks_doctor returns a report", async () => {
   const result = await callTool(deps, "zks_doctor", {});
   assert.equal(result.ok, true);
   const data = result.data as { version?: string; platform?: string };
-  assert.equal(data.version, "3.1.1");
+  assert.equal(data.version, "3.2.0");
   assert.equal(data.platform, process.platform);
 });
 
@@ -148,7 +149,7 @@ test("MCP protocol: initialize returns protocol version and server info", async 
   assert.equal(result.protocolVersion, "2024-11-05");
   assert.ok(result.capabilities.tools);
   assert.equal(result.serverInfo.name, "zks");
-  assert.equal(result.serverInfo.version, "3.1.1");
+  assert.equal(result.serverInfo.version, "3.2.0");
 });
 
 test("MCP protocol: tools/list before initialize is refused", async () => {
@@ -239,4 +240,29 @@ test("MCP stdio: the server answers initialize, tools/list and tools/call over s
   assert.ok(call);
   assert.ok(call.content);
   assert.match(call.content[0]!.text, /"version"/);
+});
+
+test("zks mcp starts the injected MCP server with the caller's identity and returns its exit code", async () => {
+  const h = harness();
+  const seen: Array<{ home: string; user: string; agentId: string }> = [];
+  const out = await run(["mcp"], {
+    ...h.deps,
+    mcpStdio: async (identity) => {
+      seen.push(identity);
+      return 7;
+    },
+  });
+  assert.deepEqual(seen, [{ home: h.deps.home, user: h.deps.user, agentId: h.deps.agentId }]);
+  assert.equal(out.exitCode, 7);
+  assert.equal(out.stdout, "");
+});
+
+test("zks mcp without an injected server fails with a clear error, not a crash", async () => {
+  const h = harness();
+  const out = await run(["mcp"], { ...h.deps, mcpStdio: undefined });
+  assert.equal(out.exitCode, 1);
+  assert.deepEqual(parse(out.stdout), {
+    ok: false,
+    error: { code: "internal", message: "the MCP server is not available in this build" },
+  });
 });
