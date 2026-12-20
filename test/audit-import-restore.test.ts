@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import { spawnSync } from "node:child_process";
 import { createHmac } from "node:crypto";
-import { existsSync, mkdirSync, statSync, writeFileSync } from "node:fs";
+import { chmodSync, existsSync, mkdirSync, readdirSync, statSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { DatabaseSync } from "node:sqlite";
@@ -96,9 +96,9 @@ function forge(prevHash: string, n: number, project = "web"): AuditRecord[] {
   return out;
 }
 
-async function importFile(h: TestHarness, records: unknown) {
+async function importFile(h: TestHarness, records: unknown, extra: string[] = []) {
   h.files.set(join(h.dir, "in.json"), JSON.stringify(records));
-  const out = await run(["audit", "import", "--input", "in.json"], h.deps);
+  const out = await run(["audit", "import", "--input", "in.json", ...extra], h.deps);
   return { exitCode: out.exitCode, body: parse(out.stdout) };
 }
 
@@ -186,13 +186,14 @@ test("import: approval appends the records verbatim, audits the import and updat
 // ---- backup / restore ----
 
 /** Builds an archive in a scratch dir: audit.db with n records, a signed trust.json and the anchor. */
-function makeArchive(options: { records: number; breakChain?: boolean; noopDeleteTrigger?: boolean; trustSeed?: string; anchorCount?: number }): string {
+function makeArchive(options: { records: number; mirrored?: boolean; anchorAt?: number; divergeFrom?: number; breakChain?: boolean; noopDeleteTrigger?: boolean; trustSeed?: string; anchorCount?: number }): string {
   const dir = tempDir();
   const content = join(dir, "content");
   mkdirSync(content);
   const store = openAuditStore(join(content, "audit.db"));
   for (let i = 0; i < options.records; i++) store.append(entry(`B${i}`));
-  const head = store.head();
+  if (options.mirrored) store.markMirrored(store.list({ limit: 2 }).map((r) => r.auditId), "2026-11-05T00:00:00.000Z");
+  const head = options.anchorAt === undefined ? store.head() : { count: options.anchorAt, hash: store.list({ limit: 100 }).reverse()[options.anchorAt - 1]!.hash };
   store.checkpoint();
   store.close();
   if (options.breakChain) {
@@ -414,4 +415,200 @@ test("restore: a replaced append-only trigger in the archive is not carried over
   const db = new DatabaseSync(paths.auditDb);
   assert.throws(() => db.exec("DELETE FROM audit"), /append-only/);
   db.close();
+});
+
+test("import: --project refuses a file with records of other projects and writes nothing", async () => {
+  const { h } = setup();
+  const head = await seedLocal(h, 1);
+  const before = snapshot(h);
+  const mixed = [...forge(head.hash, 1, "web")];
+  const out = await importFile(h, mixed, ["--project", "other"]);
+  assert.equal(out.exitCode, 2);
+  assert.match(out.body.error.message, /other projects/);
+  assert.deepEqual(snapshot(h), before);
+  assert.equal(h.human.approvals.length, 0);
+});
+
+test("import: an empty file is refused", async () => {
+  const { h } = setup();
+  await seedLocal(h, 1);
+  const before = snapshot(h);
+  const out = await importFile(h, []);
+  assert.equal(out.exitCode, 2);
+  assert.match(out.body.error.message, /no records/);
+  assert.deepEqual(snapshot(h), before);
+});
+
+test("restore: records beyond the anchor are refused with a clear message", async () => {
+  const { h } = setup();
+  await seedLocal(h, 1);
+  const before = snapshot(h);
+  const out = await restoreFrom(h, makeArchive({ records: 3, anchorAt: 2 }));
+  assert.equal(out.exitCode, 2);
+  assert.match(out.body.error.message, /holds records beyond the backup anchor/);
+  assert.deepEqual(snapshot(h), before);
+});
+
+test("backup: no Keychain anchor is refused and nothing is written", async () => {
+  const { h, paths } = setup();
+  const store = h.deps.openAudit();
+  store.append(entry("X"));
+  store.close();
+  writeLocalTrustFile(h, paths.trustFile);
+  const archive = join(tempDir(), "out.tgz");
+  const out = await run(["audit", "backup", "--output", archive], h.deps);
+  assert.equal(out.exitCode, 2);
+  assert.match(parse(out.stdout).error.message, /no audit anchor/);
+  assert.equal(existsSync(archive), false);
+  assert.equal(h.exec.calls.some((c) => c.command === "tar"), false);
+});
+
+test("backup: an anchor that lags the database is refused and no archive is written", async () => {
+  const { h, paths } = setup();
+  await seedLocal(h, 2);
+  const store = h.deps.openAudit();
+  store.append(entry("UNANCHORED"));
+  store.close();
+  writeLocalTrustFile(h, paths.trustFile);
+  const archive = join(tempDir(), "out.tgz");
+  const out = await run(["audit", "backup", "--output", archive], h.deps);
+  assert.equal(out.exitCode, 2);
+  assert.match(parse(out.stdout).error.message, /does not match the Keychain anchor/);
+  assert.equal(existsSync(archive), false);
+  assert.equal(h.exec.calls.some((c) => c.command === "tar"), false);
+});
+
+test("backup: a checkpoint blocked by a reader is refused", async () => {
+  const { h, paths } = setup();
+  await seedLocal(h, 2);
+  const reader = new DatabaseSync(paths.auditDb);
+  reader.exec("BEGIN");
+  reader.prepare("SELECT COUNT(*) FROM audit").get();
+  const writer = h.deps.openAudit();
+  writer.append(entry("LATE"));
+  await writeAuditAnchor(h.deps.keychain, writer.head());
+  writer.close();
+  writeLocalTrustFile(h, paths.trustFile);
+  const archive = join(tempDir(), "out.tgz");
+  const out = await run(["audit", "backup", "--output", archive], h.deps);
+  reader.exec("COMMIT");
+  reader.close();
+  assert.equal(out.exitCode, 2);
+  assert.match(parse(out.stdout).error.message, /could not be fully written/);
+  assert.equal(existsSync(archive), false);
+});
+
+test("restore: a divergent backup shows the warning and records the previous head; a matching one does not", async () => {
+  const { h } = setup();
+  await seedLocal(h, 2);
+  const previous = snapshot(h).head;
+  const out = await restoreFrom(h, makeArchive({ records: 3 }));
+  assert.equal(out.exitCode, 0);
+  const text = h.human.approvals[0]!.join("\n");
+  assert.match(text, /history differs from this log at record 1/);
+  const store = h.deps.openAudit();
+  const [last] = store.list({ limit: 1 });
+  assert.equal(last!.action, "restore");
+  assert.match(last!.providerVersion, new RegExp(`previous ${previous.count}:${previous.hash}`));
+  store.close();
+});
+
+test("restore: a backup that extends the local log shows no divergence warning", async () => {
+  const { h, paths } = setup();
+  await seedLocal(h, 2);
+  const archive = join(tempDir(), "out.tgz");
+  writeLocalTrustFile(h, paths.trustFile);
+  await seedLocalTrust(h);
+  writeLocalTrustFile(h, paths.trustFile);
+  assert.equal((await run(["audit", "backup", "--output", archive], h.deps)).exitCode, 0);
+  await seedLocal(h, 1);
+  // Restore the older backup over a log that extends it: the local chain has the backup as a prefix.
+  const out = await restoreFrom(h, archive);
+  assert.equal(out.exitCode, 0);
+  const text = h.human.approvals[0]!.join("\n");
+  assert.doesNotMatch(text, /differs/);
+  assert.match(text, /OLDER/);
+});
+
+test("import: the dialog shows actors, dates, actions and approvals with control characters stripped", async () => {
+  const { h } = setup();
+  const head = await seedLocal(h, 1);
+  const out = await importFile(h, forge(head.hash, 2, "web\nEVIL\u202e"));
+  assert.equal(out.exitCode, 0);
+  const lines = h.human.approvals[0]!;
+  for (const line of lines) assert.doesNotMatch(line, /[^\x20-\x7E]/);
+  const text = lines.join("\n");
+  assert.match(text, /web\?EVIL\?/);
+  assert.match(text, /Actors: someone\/pi:s1/);
+  assert.match(text, /From 2026-10-01T00:00:00.000Z to 2026-10-02T00:00:00.000Z/);
+  assert.match(text, /Actions: set/);
+  assert.match(text, /Approval claimed: none/);
+});
+
+test("restore: records keep their mirroredAt from the verified backup", async () => {
+  const { h } = setup();
+  await seedLocal(h, 1);
+  const out = await restoreFrom(h, makeArchive({ records: 3, mirrored: true }));
+  assert.equal(out.exitCode, 0);
+  const store = h.deps.openAudit();
+  const byName = new Map(store.list({ limit: 10 }).map((r) => [r.variableName, r.mirroredAt]));
+  store.close();
+  assert.equal(byName.get("B2"), "2026-11-05T00:00:00.000Z");
+  assert.equal(byName.get("B1"), "2026-11-05T00:00:00.000Z");
+  assert.equal(byName.get("B0"), "");
+});
+
+test("restore: a failure after the swap that only affects the restore record still reports success with a warning", async () => {
+  const { h } = setup();
+  await seedLocal(h, 1);
+  const realOpen = h.deps.openAudit;
+  let calls = 0;
+  h.deps.openAudit = () => {
+    if (++calls > 1) throw new Error("db busy");
+    return realOpen();
+  };
+  const out = await restoreFrom(h, makeArchive({ records: 3 }));
+  h.deps.openAudit = realOpen;
+  assert.equal(out.exitCode, 0);
+  assert.equal(out.body.ok, true);
+  assert.equal(out.body.restored, true);
+  assert.match(out.body.warning, /restore record/);
+  const store = h.deps.openAudit();
+  assert.equal(store.head().count, 3);
+  assert.equal(h.keychain.store.get(ANCHOR_KEY), `3:${store.head().hash}`);
+  store.close();
+});
+
+test("restore: a failure while staging leaves no audit.db.restore-* file behind", async () => {
+  const { h, paths } = setup();
+  await seedLocal(h, 1);
+  const before = snapshot(h);
+  const approve = h.deps.human.approve;
+  h.deps.human.approve = async (title, lines) => {
+    // The store is already open; an unreadable file makes the pre-swap copy fail.
+    chmodSync(paths.auditDb, 0o000);
+    return approve(title, lines);
+  };
+  const out = await restoreFrom(h, makeArchive({ records: 2 }));
+  chmodSync(paths.auditDb, 0o600);
+  assert.equal(out.exitCode, 1);
+  assert.deepEqual(readdirSync(dirname(paths.auditDb)).filter((f) => f.includes(".restore-")), []);
+  assert.deepEqual(snapshot(h), before);
+});
+
+test("restore: a rollback step that fails is reported and the original error is kept", async () => {
+  const { h } = setup();
+  await seedLocal(h, 1);
+  const before = snapshot(h);
+  h.deps.keychain = {
+    ...h.deps.keychain,
+    set: async () => {
+      throw new Error("keychain locked");
+    },
+  };
+  const out = await restoreFrom(h, makeArchive({ records: 2 }));
+  assert.equal(out.exitCode, 1);
+  assert.match(out.body.error.message, /keychain locked/);
+  assert.match(out.body.error.message, /could not be rolled back: Keychain anchor/);
+  assert.deepEqual(snapshot(h), before);
 });

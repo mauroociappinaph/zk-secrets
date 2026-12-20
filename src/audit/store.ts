@@ -142,7 +142,7 @@ export function openAuditStore(dbPath: string): AuditStore {
       try {
         let prev = String((lastHash.get() as Row | undefined)?.hash ?? GENESIS_HASH);
         for (const original of records) {
-          const record: AuditRecord = { ...original, mirroredAt: "" };
+          const record: AuditRecord = { ...original };
           // A text that already looks compressed would be stored raw and then fail to read back forever.
           for (const field of COMPRESSIBLE_FIELDS) {
             const value = record[field as keyof AuditRecord];
@@ -167,8 +167,9 @@ export function openAuditStore(dbPath: string): AuditStore {
         throw error;
       }
     },
-    checkpoint(): void {
-      db.exec("PRAGMA wal_checkpoint(TRUNCATE)");
+    checkpoint(): boolean {
+      const row = db.prepare("PRAGMA wal_checkpoint(TRUNCATE)").get() as Row;
+      return Number(row.busy) === 0;
     },
     append(entry: AuditEntryInput): AuditRecord {
       // Outside the try: ROLLBACK only runs after a BEGIN that succeeded.

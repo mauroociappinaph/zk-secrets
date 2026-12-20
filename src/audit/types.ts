@@ -71,12 +71,12 @@ export interface WrittenDestination {
 export interface AuditStore {
   append(entry: AuditEntryInput): AuditRecord;
   /**
-   * Inserts records exactly as given (auditId, ts, actors, prevHash, hash), in one transaction.
+   * Inserts records exactly as given (auditId, ts, actors, prevHash, hash, mirroredAt), in one transaction.
    * Throws, inserting nothing, unless they form a valid chain that starts at the current head.
    */
   appendChain(records: AuditRecord[]): void;
-  /** Folds the write-ahead log into audit.db, so a copy of the file alone holds every record. */
-  checkpoint(): void;
+  /** Folds the write-ahead log into audit.db, so a copy of the file alone holds every record. False when a reader blocked it. */
+  checkpoint(): boolean;
   list(options?: { limit?: number; project?: string }): AuditRecord[];
   head(): AuditAnchor;
   /** With an anchor, also fails with brokenAt "truncated" when records up to the anchor are missing. */
