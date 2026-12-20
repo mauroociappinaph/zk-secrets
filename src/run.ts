@@ -83,7 +83,7 @@ import {
 
 export { PINNED_CAPTURE_ORIGINS } from "./services/capture-service.ts";
 import { HELP_TEXT } from "./help.ts";
-import { chmodSync, copyFileSync, lstatSync, mkdirSync, mkdtempSync, readFileSync, renameSync, rmSync, writeFileSync } from "node:fs";
+import { chmodSync, copyFileSync, existsSync, lstatSync, mkdirSync, mkdtempSync, readFileSync, renameSync, rmSync, writeFileSync } from "node:fs";
 import { constants as osConstants, tmpdir } from "node:os";
 import { isUtf8 } from "node:buffer";
 import { basename, dirname, isAbsolute, join, relative, resolve as resolvePath, sep } from "node:path";
@@ -172,7 +172,7 @@ interface OperationResult {
   auditId: string;
 }
 
-class UsageError extends Error {}
+export class UsageError extends Error {}
 
 /** A provider write succeeded but its audit record could not be appended. */
 class AuditWriteError extends Error {
@@ -2084,12 +2084,13 @@ async function audit(deps: Deps, sub: string | undefined, flags: Map<string, str
           }
           const lines = [
             "Replace the local audit log, trusted destinations and audit anchor with a backup?",
+            // Warnings come first: the dialog cap must never be what drops them.
+            ...(divergence ? [divergence] : []),
+            ...(backupHead.count < current.count ? ["WARNING: the backup is OLDER than the local log; records will be lost."] : []),
             `Backup: ${backupHead.count} audit record(s), ${trustState.destinations.length} trusted destination(s):`,
             ...trustState.destinations.slice(0, 15).map((d) => `  ${shownText(d.key, 80)}`),
             ...(trustState.destinations.length > 15 ? [`  and ${trustState.destinations.length - 15} more`] : []),
             `Now: ${current.count} audit record(s).`,
-            ...(backupHead.count < current.count ? ["WARNING: the backup is OLDER than the local log; records will be lost."] : []),
-            ...(divergence ? [divergence] : []),
           ];
           if (!(await deps.human.approve("zks: restore audit backup", lines))) {
             return json(EXIT_DENIED, { ok: false, error: { code: "not_approved", message: "restore not approved" } });
@@ -2131,11 +2132,12 @@ async function audit(deps: Deps, sub: string | undefined, flags: Map<string, str
                 notRolledBack.push(name);
               }
             };
+            const rollbackCopy = `${paths.auditDb}.rollback-${process.pid}`;
             await step("audit.db", () => {
               for (const sidecar of staleSidecars) rmSync(sidecar, { force: true });
               if (hadDb) {
-                copyFileSync(saved, `${paths.auditDb}.rollback-${process.pid}`);
-                renameSync(`${paths.auditDb}.rollback-${process.pid}`, paths.auditDb);
+                copyFileSync(saved, rollbackCopy);
+                renameSync(rollbackCopy, paths.auditDb);
               } else {
                 rmSync(paths.auditDb, { force: true });
               }
@@ -2145,9 +2147,16 @@ async function audit(deps: Deps, sub: string | undefined, flags: Map<string, str
               "Keychain anchor",
               () => (previousAnchor ? writeAuditAnchor(deps.keychain, previousAnchor) : deps.keychain.remove(ZKS_KEYCHAIN_SERVICE, AUDIT_ANCHOR_ACCOUNT)),
             );
-            rmSync(`${paths.auditDb}.rollback-${process.pid}`, { force: true });
+            // Everything rolled back: the original error (and its exit code) stands.
+            if (notRolledBack.length === 0) {
+              rmSync(rollbackCopy, { force: true });
+              throw error;
+            }
+            // The copy is the only intact old audit.db when its rollback failed: keep it and say where it is.
+            const keptCopy = notRolledBack.includes("audit.db") && existsSync(rollbackCopy) ? ` (previous audit.db kept at ${rollbackCopy})` : "";
+            if (!notRolledBack.includes("audit.db")) rmSync(rollbackCopy, { force: true });
             const message = error instanceof Error ? error.message : String(error);
-            throw new Error(notRolledBack.length > 0 ? `${message}; could not be rolled back: ${notRolledBack.join(", ")}` : message, { cause: error });
+            throw new Error(`${message}; could not be rolled back: ${notRolledBack.join(", ")}${keptCopy}`, { cause: error });
           }
           // The swap is committed: from here on problems are warnings, never a failed restore.
           let count = backupHead.count;
