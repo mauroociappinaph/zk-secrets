@@ -22,13 +22,15 @@ export interface AuditEntryInput {
    * "run" for `zks run`, whose target is the absolute path of the executable (never its arguments).
    * "capture" for `zks capture login`, whose target is the origin and variableName the item "<service>/<account>"
    * (never the username).
+   * "database" for `zks db-credential sweep`, whose target is "<engine>:<database>@<host>", variableName the policy
+   * variable and environment "all" or "expired" (never a user name or password).
    */
-  provider: Provider | "keychain" | "run" | "capture" | "audit";
+  provider: Provider | "keychain" | "run" | "capture" | "audit" | "database";
   target: string;
   environment: string;
   variableName: string;
-  /** "rotate": a write made by `zks rotate`; "run": a value injected into a `zks run` command. */
-  action: "set" | "rotate" | "capture" | "run" | "import" | "restore";
+  /** "rotate": a write made by `zks rotate`; "run": a value injected into a `zks run` command; "revoke": a database user dropped by `zks db-credential sweep`. */
+  action: "set" | "rotate" | "capture" | "run" | "import" | "restore" | "revoke";
   sensitive: boolean;
   sourceKind: SourceKind | CaptureSourceKind;
   result: AuditResult;

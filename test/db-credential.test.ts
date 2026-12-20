@@ -20,7 +20,7 @@ import {
 } from "../src/sources/db-credential.ts";
 import { SourceError } from "../src/sources/resolve.ts";
 import { run } from "../src/run.ts";
-import { fakeKeychain, harness, parse } from "./helpers.ts";
+import { auditBytes, fakeKeychain, harness, parse } from "./helpers.ts";
 
 const ADMIN_PASSWORD = "admin-pw-CANARY-7731";
 const NOW = Date.parse("2026-12-20T12:00:00.000Z");
@@ -511,6 +511,82 @@ describe("CLI", () => {
     const out = await run(["db-credential", "sweep", "DATABASE_URL", "--all"], h.deps);
     assert.equal(out.exitCode, 1, out.stdout);
     assert.deepEqual(parse(out.stdout), { ok: false, variable: "DATABASE_URL", engine: "postgres", database: "app", all: true, dropped: [], failed: [{ user: VAR_OLD, code: "42501" }] });
+  });
+
+  describe("S5: audit records", () => {
+    const TARGET = "postgres:app@db.example.com";
+    const audited = (h: ReturnType<typeof harness>) => {
+      const store = h.deps.openAudit();
+      try {
+        return store.list({ limit: 50 });
+      } finally {
+        store.close();
+      }
+    };
+    const anchorOk = async (h: ReturnType<typeof harness>) => {
+      const verify = parse((await run(["audit", "verify"], h.deps)).stdout);
+      assert.equal(verify.ok, true, JSON.stringify(verify));
+      assert.equal(verify.anchored, true, "the anchor was updated");
+    };
+
+    test("one applied record per dropped user and one failed record per failed user, metadata only", async () => {
+      const h = harness({ policy: sweepPolicy, keychain: { "db-admin/app": ADMIN_PASSWORD } });
+      const other = `${VAR_APP}cccccccccccc`;
+      const db = fakeDb({ roles: [VAR_OLD, other], failOn: new RegExp(`^GRANT "${other}"`) });
+      h.deps.dbConnect = db.connect;
+      const out = await run(["db-credential", "sweep", "DATABASE_URL", "--all"], h.deps);
+      assert.equal(out.exitCode, 1, out.stdout);
+      const records = audited(h).filter((r) => r.action === "revoke");
+      assert.equal(records.length, 2);
+      for (const r of records) {
+        assert.equal(r.project, "demo");
+        assert.equal(r.provider, "database");
+        assert.equal(r.target, TARGET);
+        assert.equal(r.variableName, "DATABASE_URL");
+        assert.equal(r.environment, "all");
+        assert.equal(r.sourceKind, "db-credential");
+        assert.equal(r.actorHuman, "tester");
+        assert.equal(r.actorAgent, "pi:test-session");
+      }
+      assert.deepEqual(records.map((r) => [r.result, r.errorCode]).sort(), [["applied", ""], ["failed", "42501"]]);
+      await anchorOk(h);
+      assert.ok(h.keychain.store.has("zks/audit-head"));
+      const bytes = await auditBytes(h.auditDb);
+      for (const secret of [ADMIN_PASSWORD, VAR_OLD, other]) assert.ok(!bytes.includes(secret), "no secret or user name in the audit bytes");
+    });
+
+    test("an expired-only sweep records environment expired and needs no dialog", async () => {
+      const h = harness({ policy: sweepPolicy, keychain: { "db-admin/app": ADMIN_PASSWORD } });
+      h.deps.dbConnect = fakeDb({ roles: [VAR_OLD] }).connect;
+      const out = await run(["db-credential", "sweep", "DATABASE_URL"], h.deps);
+      assert.equal(out.exitCode, 0, out.stdout);
+      const records = audited(h);
+      assert.equal(records.length, 1);
+      assert.equal(records[0]!.environment, "expired");
+      assert.equal(records[0]!.result, "applied");
+      await anchorOk(h);
+    });
+
+    test("a denied --all dialog writes one denied record", async () => {
+      const h = harness({ policy: sweepPolicy, keychain: { "db-admin/app": ADMIN_PASSWORD }, approve: false });
+      const db = fakeDb();
+      h.deps.dbConnect = db.connect;
+      const out = await run(["db-credential", "sweep", "DATABASE_URL", "--all"], h.deps);
+      assert.equal(out.exitCode, 3, out.stdout);
+      assert.equal(parse(out.stdout).error.code, "not_approved");
+      assert.equal(db.connects.length, 0);
+      const records = audited(h);
+      assert.equal(records.length, 1);
+      assert.deepEqual([records[0]!.action, records[0]!.result, records[0]!.errorCode, records[0]!.environment, records[0]!.target], ["revoke", "denied", "not_approved", "all", TARGET]);
+      await anchorOk(h);
+    });
+
+    test("a sweep that finds nothing, and housekeeping inside resolve, write no record", async () => {
+      const h = harness({ policy: sweepPolicy, keychain: { "db-admin/app": ADMIN_PASSWORD } });
+      h.deps.dbConnect = fakeDb().connect;
+      assert.equal((await run(["db-credential", "sweep", "DATABASE_URL"], h.deps)).exitCode, 0);
+      assert.equal(audited(h).length, 0);
+    });
   });
 
   test("sweep refuses a variable that is not a db-credential and bad usage", async () => {
