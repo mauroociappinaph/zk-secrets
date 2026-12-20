@@ -284,7 +284,7 @@ describe("S2: MySQL", () => {
         "kill_loop: LOOP",
         "FETCH sessions INTO pid;",
         "IF done THEN LEAVE kill_loop; END IF;",
-        "KILL pid;",
+        "BEGIN DECLARE CONTINUE HANDLER FOR SQLEXCEPTION BEGIN END; KILL pid; END;",
         "END LOOP;",
         "CLOSE sessions;",
         "END",
@@ -363,6 +363,15 @@ describe("S4: orphan MySQL sessions", () => {
     const result = await sweepDbCredentials(mysqlSource(), { ...deps(db), scope: "DATABASE_URL" });
     assert.deepEqual(result, { dropped: [], failed: [] });
     assert.deepEqual(db.sql.filter((q) => q.startsWith("KILL")), ["KILL 51"]);
+  });
+
+  test("reads the process list before the account list, so a user created in between is never killed", async () => {
+    const db = fakeDb({ users: [live], events: [mysqlEventName(live)], processes });
+    await sweepDbCredentials(mysqlSource(), { ...deps(db), scope: "DATABASE_URL" });
+    const list = db.sql.findIndex((q) => q.includes("information_schema.PROCESSLIST") && q.includes("LEFT(USER"));
+    const accounts = db.sql.findIndex((q) => q.includes("FROM mysql.user"));
+    assert.ok(list >= 0 && accounts > list, `process list (${list}) before mysql.user (${accounts})`);
+    assert.ok(!db.sql.includes("KILL 52"), "a session whose user exists in the later read is not killed");
   });
 
   test("housekeeping inside resolve ends them too", async () => {
@@ -597,6 +606,34 @@ describe("CLI", () => {
       assert.equal(body.error.code, "audit_failed");
       assert.deepEqual(body.dropped, [VAR_OLD]);
       assert.ok(!out.stdout.includes("disk full"));
+    });
+
+    test("an audit failure on the denied --all path still returns not_approved and exit 3, with an audit_failed note", async () => {
+      const h = harness({ policy: sweepPolicy, keychain: { "db-admin/app": ADMIN_PASSWORD }, approve: false });
+      const db = fakeDb();
+      h.deps.dbConnect = db.connect;
+      h.deps.openAudit = () => {
+        throw new Error("disk full");
+      };
+      const out = await run(["db-credential", "sweep", "DATABASE_URL", "--all"], h.deps);
+      assert.equal(out.exitCode, 3, out.stdout);
+      const body = parse(out.stdout);
+      assert.equal(body.ok, false);
+      assert.equal(body.error.code, "not_approved");
+      assert.equal(body.auditError.code, "audit_failed");
+      assert.equal(db.connects.length, 0);
+      assert.ok(!out.stdout.includes("disk full"));
+    });
+
+    test("apply's housekeeping sweep drops an expired user without a revoke record", async () => {
+      const h = harness({ policy: sweepPolicy, keychain: { "db-admin/app": ADMIN_PASSWORD } });
+      const db = fakeDb({ roles: [VAR_OLD] });
+      h.deps.dbConnect = db.connect;
+      const out = await run(["apply", "--policy", "zks.policy.json"], h.deps);
+      assert.ok(db.sql.includes(`DROP ROLE IF EXISTS "${VAR_OLD}"`), `housekeeping dropped the user: ${out.stdout}`);
+      const records = audited(h);
+      assert.ok(records.length > 0, "apply wrote its own records");
+      assert.ok(!records.some((r) => r.action === "revoke"));
     });
 
     test("a sweep that finds nothing, and housekeeping inside resolve, write no record", async () => {

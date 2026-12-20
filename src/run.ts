@@ -1357,15 +1357,19 @@ async function dbCredential(deps: Deps, sub: string | undefined, name: string | 
       "Apps still using one of them lose access now.",
     ]))
   ) {
-    const store = deps.openAudit();
-    let anchorError: { anchorError?: string };
+    let anchorError: { anchorError?: string } = {};
+    let auditError: { code: string; message: string } | undefined;
+    let store: AuditStore | undefined;
     try {
+      store = deps.openAudit();
       store.append(entry("denied", "not_approved"));
       anchorError = await saveAnchor(deps, store);
+    } catch {
+      auditError = { code: "audit_failed", message: "the denial's audit record could not be written" };
     } finally {
-      store.close();
+      store?.close();
     }
-    return json(EXIT_DENIED, { ok: false, error: { code: "not_approved", message: "denied or no answer in the approval dialog" }, ...anchorError });
+    return json(EXIT_DENIED, { ok: false, error: { code: "not_approved", message: "denied or no answer in the approval dialog" }, ...(auditError ? { auditError } : {}), ...anchorError });
   }
   try {
     const { dropped, failed } = await sweepDbCredentials(source, { keychain: deps.keychain, connect: deps.dbConnect, scope: name }, all);

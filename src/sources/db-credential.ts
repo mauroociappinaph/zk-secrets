@@ -176,7 +176,9 @@ export function mysqlCreateSql(
         "kill_loop: LOOP",
         "FETCH sessions INTO pid;",
         "IF done THEN LEAVE kill_loop; END IF;",
-        "KILL pid;",
+        // Only the KILL error is ignored (thread already gone, or no CONNECTION_ADMIN): the loop goes on.
+        // DROP USER above is outside this block, so its failure still aborts the event.
+        "BEGIN DECLARE CONTINUE HANDLER FOR SQLEXCEPTION BEGIN END; KILL pid; END;",
         "END LOOP;",
         "CLOSE sessions;",
         "END",
@@ -310,10 +312,12 @@ async function killOrphanSessions(client: DbClient, source: DbCredentialSource, 
   if ((source.engine ?? "postgres") !== "mysql") return;
   try {
     const prefix = userPrefix(source.database, scope);
-    const existing = new Set(await mysqlZksUsers(client, source.database, scope));
+    // Process list first, accounts second: a user created in between by a concurrent apply is in the
+    // later read, so its valid session is never killed; a user absent from it is really gone.
     const sessions = await client.query(
       `SELECT ID AS id, USER AS user FROM information_schema.PROCESSLIST WHERE LEFT(USER, ${prefix.length}) = ${mysqlLiteral(prefix)}`,
     );
+    const existing = new Set(await mysqlZksUsers(client, source.database, scope));
     for (const s of sessions) {
       const user = String(s.user);
       if (isZksUserOf(source.database, user, scope) && !existing.has(user)) await client.query(`KILL ${Number(s.id)}`).catch(() => undefined);
