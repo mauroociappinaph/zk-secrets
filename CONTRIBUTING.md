@@ -26,6 +26,8 @@ npm run check         # typecheck + the full test suite
 
 `npm run hooks:install` enables the git hook in `.githooks/`: before each commit it runs the typecheck and the test suite (CI's `check` steps) and blocks the commit when either fails. `git commit --no-verify` skips it once. It checks the working tree, not only the staged files, so a passing hook is not proof that the committed tree is green; CI's `check` is. Existing clones that pointed `core.hooksPath` at `.husky` need `npm run hooks:install` once. The old Husky hook's 400-line file limit is retired: it blocked every commit because `src/run.ts` and others already exceed it. File size is a review concern ([docs/architecture.md](./docs/architecture.md)), not a commit gate.
 
+`npm run cycles` fails on any circular import between modules in `src/` (madge); CI runs it too.
+
 `npm run deps:check` and `npm run sbom` are the supply-chain checks that CI also runs. See [README.md → Development](./README.md#development).
 
 ## Rules

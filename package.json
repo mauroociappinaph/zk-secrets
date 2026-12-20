@@ -13,6 +13,7 @@
   "scripts": {
     "build": "rm -rf dist && tsc -p tsconfig.build.json",
     "typecheck": "tsc -p tsconfig.json --noEmit",
+    "cycles": "madge --circular --extensions ts src/",
     "test": "node --disable-warning=ExperimentalWarning --test 'test/**/*.test.ts'",
     "check": "npm run typecheck && npm test",
     "deps:check": "node --disable-warning=ExperimentalWarning scripts/deps-check.ts",
@@ -30,6 +31,7 @@
   "devDependencies": {
     "@types/node": "22.20.5",
     "@types/pg": "8.23.1",
+    "madge": "8.0.0",
     "typescript": "5.9.3"
   },
   "license": "Apache-2.0"
