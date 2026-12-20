@@ -7,43 +7,30 @@
 import { randomBytes as nodeRandomBytes } from "node:crypto";
 import { join, basename, dirname, relative, resolve as resolvePath, sep, isAbsolute } from "node:path";
 import { isUtf8 } from "node:buffer";
-import { openAuditStore, GENESIS_HASH } from "../audit/store.ts";
-import { readAuditAnchor, writeAuditAnchor } from "../audit/anchor.ts";
-import { createSheetsMirror } from "../audit/mirror.ts";
 import { LOGIN_RECIPES, loginRecipe } from "../capture/recipes.ts";
 import { runCapture, runLogin } from "../capture/run.ts";
 import { CAPTURE_WAIT_MS, ISOLATED_PAGE, type CaptureErrorCode, type CaptureOutcome, type LoginPending } from "../capture/script.ts";
-import { MAX_LINES, type HumanChannel } from "../gate/dialog.ts";
-import { SAFE_PATH, resolveExecutable, type Exec, type SpawnInherited, type SpawnedChild } from "../platform/exec.ts";
-import { zksPaths } from "../platform/paths.ts";
-import type { FileInfo, FileIo } from "../platform/files.ts";
-import { ZKS_KEYCHAIN_SERVICE, type Keychain } from "../platform/keychain.ts";
-import { TokenBucketRateLimiter } from "../rate-limit/rate-limiter.ts";
-import type { ApprovalMode, AuditRecord, AuditResult, AuditStore, CaptureSourceKind, Mirror, MirrorResult, WrittenDestination } from "../audit/types.ts";
+import type { FileInfo } from "../platform/files.ts";
+import { ZKS_KEYCHAIN_SERVICE } from "../platform/keychain.ts";
+import type { ApprovalMode, AuditResult, CaptureSourceKind } from "../audit/types.ts";
 import { Redactor } from "../secret/redactor.ts";
 import { SecretBuffer } from "../secret/secret-buffer.ts";
-import { SourceError, clearClipboard, createResolver, generatePassword, pasteClipboard } from "../sources/resolve.ts";
-import type { Provider, SourceSpec, TargetConfig } from "../policy/types.ts";
-import { VARIABLE_NAME } from "../policy/validate.ts";
+import { SourceError, clearClipboard, generatePassword, pasteClipboard } from "../sources/resolve.ts";
 import { cpanelTokenOrigin } from "../sinks/cpanel.ts";
-import type { Deps, RunOutput } from "../run.ts";
-import { EXIT_OK, EXIT_FAILED, EXIT_DENIED, EXIT_USAGE } from "../run.ts";
-import { MAX_OPERATIONS_PER_APPROVAL, MAX_DIALOG_LINE, MAX_DIALOG_TEXT } from "../run.ts";
-
-/** Local json helper (not exported from run.ts) */
-function json(exitCode: number, body: Record<string, unknown>): RunOutput {
-  return { exitCode, stdout: `${JSON.stringify(body, null, 2)}\n` };
-}
-
-/** Local saveAnchor helper (not exported from run.ts) */
-async function saveAnchor(deps: Deps, store: AuditStore): Promise<{ anchorError?: string }> {
-  try {
-    await writeAuditAnchor(deps.keychain, store.head());
-    return {};
-  } catch {
-    return { anchorError: "could not store the audit anchor in the Keychain" };
-  }
-}
+import { json, saveAnchor } from "../core/output.ts";
+import {
+  EXIT_OK,
+  EXIT_FAILED,
+  EXIT_DENIED,
+  EXIT_USAGE,
+  MAX_DIALOG_LINE,
+  TOKEN_ACCOUNTS,
+  TOKEN_ACCOUNTS_TEXT,
+  UsageError,
+  type Deps,
+  type RunOutput,
+  type TokenAccount,
+} from "../core/types.ts";
 
 /** Capture CLI usage text */
 export const CAPTURE_USAGE =
@@ -164,9 +151,6 @@ export interface LoginRequest {
 /** KEYCHAIN_ID validation */
 const KEYCHAIN_ID = /^[A-Za-z0-9_.-]{1,128}$/;
 
-/** The only zks tokens a capture may write (typed). */
-export type TokenAccount = "vercel" | "railway" | "supabase" | "netlify" | "sheets-hmac";
-
 /**
  * Parse a keychain reference string "SERVICE/ACCOUNT" into service and account parts.
  */
@@ -178,135 +162,6 @@ export function keychainRef(value: string, flag: string): { service: string; acc
   return { service: parts[0]!, account: parts[1]! };
 }
 
-/**
- * Parse capture command options into a CaptureRequest.
- * Messages never echo a value: a selector could be a pasted secret.
- */
-export function parseCapture(sub: string | undefined, flags: Map<string, string>): CaptureRequest {
-  if (sub !== "read" && sub !== "fill") {
-    throw new Error(CAPTURE_USAGE);
-  }
-  const space = flags.get("--space");
-  const page = flags.get("--page");
-  const selector = flags.get("--selector");
-  const isolated = flags.has("--isolated");
-  const url = flags.get("--url");
-  if (isolated) {
-    if (space !== undefined || page !== undefined) {
-      throw new Error("--isolated cannot be combined with --space or --page");
-    }
-    if (selector === undefined || (sub === "read" && !flags.has("--store"))) {
-      throw new Error(CAPTURE_USAGE);
-    }
-    if (url === undefined || !flags.has("--origin")) {
-      throw new Error("--isolated needs --url and --origin");
-    }
-  } else {
-    if (url !== undefined) {
-      throw new Error("--url needs --isolated");
-    }
-    if (space === undefined || page === undefined || selector === undefined) {
-      throw new Error(CAPTURE_USAGE);
-    }
-    if (sub === "read" && !flags.has("--store")) {
-      throw new Error(CAPTURE_USAGE);
-    }
-    if (!CAPTURE_SPACE.test(space as string)) {
-      throw new Error("--space must be a positive integer (the TaskSpace id)");
-    }
-    if (!CAPTURE_PAGE.test(page as string)) {
-      throw new Error("--page must be an ego page label (letters, digits, _ or -, at most 32)");
-    }
-  }
-  if (!CAPTURE_SELECTOR.test(selector as string)) {
-    throw new Error("--selector must be 1-300 printable ASCII characters");
-  }
-  const click = flags.get("--click") ?? null;
-  if (click !== null && !CAPTURE_SELECTOR.test(click)) {
-    throw new Error("--click must be 1-300 printable ASCII characters");
-  }
-  const origin = flags.get("--origin") ?? null;
-  if (origin !== null && (origin.length > MAX_CAPTURE_ORIGIN || !CAPTURE_ORIGIN.test(origin))) {
-    throw new Error("--origin must be https://host[:port] or http://127.0.0.1|localhost[:port]");
-  }
-  if (isolated && new URL(checkedCaptureUrl(url as string)).origin !== origin) {
-    throw new Error("--url must be on --origin");
-  }
-  const common = {
-    space: isolated ? null : Number(space),
-    page: isolated ? null : (page as string),
-    isolated: isolated ? { url: url as string } : null,
-    selector,
-    click,
-    origin,
-  };
-
-  if (sub === "read") {
-    const store = flags.get("--store");
-    if (store === undefined) {
-      throw new Error(CAPTURE_USAGE);
-    }
-    const { service, account } = keychainRef(store, "--store");
-    if (service.toLowerCase() === ZKS_KEYCHAIN_SERVICE) {
-      const pinned = (Object.keys(PINNED_CAPTURE_ORIGINS) as string[]).includes(account)
-        ? PINNED_CAPTURE_ORIGINS[account as keyof typeof PINNED_CAPTURE_ORIGINS]
-        : cpanelTokenOrigin(account);
-      if (service !== ZKS_KEYCHAIN_SERVICE || pinned === null) {
-        throw new Error(
-          `the Keychain service zks only takes captured provider tokens: ${Object.keys(PINNED_CAPTURE_ORIGINS).join(", ")}`,
-        );
-      }
-      if (origin !== pinned) {
-        throw new Error(`zks/${account} can only be captured with --origin ${pinned}`);
-      }
-    }
-    return { mode: "read", sourceKind: "capture-read", service, account, generate: null, ...common };
-  }
-
-  const storeFlag = flags.get("--store");
-  const generate = flags.get("--generate");
-  const generatePasswordLength = flags.get("--generate-password");
-  const symbols = flags.get("--symbols");
-  const from = flags.get("--from");
-  const generating =
-    storeFlag !== undefined && (generate === undefined) !== (generatePasswordLength === undefined) && from === undefined;
-  if (symbols !== undefined && generatePasswordLength === undefined) {
-    throw new Error("--symbols needs --generate-password");
-  }
-  if (
-    !generating &&
-    !(from !== undefined && storeFlag === undefined && generate === undefined && generatePasswordLength === undefined)
-  ) {
-    throw new Error("capture fill takes --store with --generate or --generate-password, or --from alone");
-  }
-  // The origin pins where a value may go: page JavaScript on any other site could read the field.
-  if (origin === null) {
-    throw new Error("capture fill needs --origin");
-  }
-  const { service, account } = generating ? keychainRef(storeFlag as string, "--store") : keychainRef(from as string, "--from");
-  if (service.toLowerCase() === ZKS_KEYCHAIN_SERVICE) {
-    throw new Error("capture fill cannot use the Keychain service zks");
-  }
-  if (!generating) {
-    return { mode: "fill", sourceKind: "capture-from", service, account, generate: null, ...common };
-  }
-  if (generatePasswordLength !== undefined) {
-    const length = Number(generatePasswordLength);
-    if (!/^[0-9]{1,3}$/.test(generatePasswordLength) || length < 12 || length > 128) {
-      throw new Error("--generate-password must be an integer between 12 and 128");
-    }
-    // Not secret, but a repeated symbol would weight the draw toward it.
-    if (symbols !== undefined && (!CAPTURE_SYMBOLS.test(symbols) || new Set(symbols).size !== symbols.length)) {
-      throw new Error("--symbols must be 1-32 distinct printable ASCII punctuation characters");
-    }
-    return { mode: "fill", sourceKind: "capture-generate", service, account, generate: { length, symbols }, ...common };
-  }
-  const bytes = Number(generate);
-  if (!/^[0-9]{1,3}$/.test(generate as string) || bytes < 16 || bytes > 128) {
-    throw new Error("--generate must be an integer between 16 and 128");
-  }
-  return { mode: "fill", sourceKind: "capture-generate", service, account, generate: { bytes }, ...common };
-}
 
 /** An http(s) URL of printable ASCII; never echoed. */
 export function checkedCaptureUrl(value: string): string {
@@ -332,40 +187,77 @@ export function captureProfile(config: { capture?: { profileId?: string } }): st
   return typeof id === "string" && CAPTURE_PROFILE.test(id) ? id : null;
 }
 
+
+export const CLIPBOARD_USAGE = "usage: zks capture clipboard --store SERVICE/ACCOUNT";
+
 /**
- * zks capture clipboard --store SERVICE/ACCOUNT: the macOS clipboard into a Keychain item, then
+ * Realpaths of Downloads and of cwd; a root that does not exist is skipped. cwd counts only when it
+ * is strictly inside the home directory: from home or / it would reach hidden directories and every other dotfile.
+ */
+export async function fileCaptureRoots(deps: Deps): Promise<string[]> {
+  const real = (path: string) => deps.fileIo.realpath(path).catch(() => null);
+  const roots: string[] = [];
+  const downloads = await real(join(deps.home, "Downloads"));
+  if (downloads !== null) roots.push(downloads);
+  const cwd = await real(deps.cwd);
+  const home = (await real(deps.home)) ?? resolvePath(deps.home);
+  if (cwd !== null && cwd !== home && inside(home, cwd)) roots.push(cwd);
+  return roots;
+}
+
+/** A directory between the root and the file whose name starts with "." (hidden directories). */
+export const throughHiddenDir = (root: string, dir: string): boolean =>
+  relative(root, dir)
+    .split(sep)
+    .some((part) => part.startsWith("."));
+
+export const inside = (root: string, dir: string): boolean => {
+  const rel = relative(root, dir);
+  return rel === "" || (!rel.startsWith("..") && !isAbsolute(rel));
+};
+
+
+export const FILE_USAGE = "usage: zks capture file --store SERVICE/ACCOUNT PATH";
+
+
+export const LOGIN_USAGE =
+  "usage: zks capture login --origin ORIGIN --url URL --user USERNAME --user-selector CSS --password-selector CSS " +
+  "--submit-selector SELECTOR --from SERVICE/ACCOUNT [--success-selector CSS] [--recipe NAME] [--agent LABEL] " +
+  "(--isolated | --space ID --page LABEL)";
+/** A login name or e-mail: printable ASCII, no leading or trailing space. Not a secret, but never echoed. */
+export const LOGIN_USER = /^[\x21-\x7E](?:[\x20-\x7E]{0,252}[\x21-\x7E])?$/;
+
+
+/**
+ * `zks capture clipboard --store SERVICE/ACCOUNT`: the macOS clipboard into a Keychain item, then
  * the clipboard is cleared if it still holds that value. It always asks first, before the clipboard
  * is read (the replace dialog for an existing item); a failed write puts the old value back. Only the length is reported. Not a page capture: it records no
- * origin, so a later fill --from of the item always asks.
+ * origin, so a later `fill --from` of the item always asks.
  */
-export async function captureClipboard(
-  deps: Deps,
-  flags: Map<string, string>,
-  redactor: Redactor,
-): Promise<RunOutput> {
+export async function captureClipboard(deps: Deps, flags: Map<string, string>, redactor: Redactor): Promise<RunOutput> {
   const ref = flags.get("--store");
-  if (ref === undefined) throw new Error(CLIPBOARD_USAGE);
-  const { service, account } = keychainRef(ref, "--store");
+  if (ref === undefined) throw new UsageError(CLIPBOARD_USAGE);
+  let service: string, account: string;
+  try {
+    ({ service, account } = keychainRef(ref, "--store"));
+  } catch (error) {
+    throw new UsageError(error instanceof Error ? error.message : String(error));
+  }
   if (service.toLowerCase() === ZKS_KEYCHAIN_SERVICE) {
-    throw new Error("capture clipboard cannot use the Keychain service zks; use zks auth set for provider tokens");
+    throw new UsageError("capture clipboard cannot use the Keychain service zks; use `zks auth set` for provider tokens");
   }
   const store = `${service}/${account}`;
-
   const base = { command: "capture", mode: "clipboard", store };
   const audit = deps.openAudit();
   try {
     let approval: ApprovalMode | undefined;
     const finish = async (
       result: AuditResult,
-      outcome:
-        | { code: ClipboardFailure; restored?: true; message?: string }
-        | { length: number; cleared: boolean },
+      outcome: { code: ClipboardFailure; restored?: true; message?: string } | { length: number; cleared: boolean },
     ) => {
       const errorCode = "code" in outcome ? outcome.code : "";
       const itemModified =
-        result === "applied"
-          ? ((await deps.keychain.modifiedAt(service, account).catch(() => null))?.toISOString() ?? "")
-          : "";
+        result === "applied" ? ((await deps.keychain.modifiedAt(service, account).catch(() => null))?.toISOString() ?? "") : "";
       const entry = audit.append({
         ts: deps.now().toISOString(),
         actorHuman: deps.user,
@@ -467,53 +359,27 @@ export async function captureClipboard(
   }
 }
 
-export const CLIPBOARD_USAGE = "usage: zks capture clipboard --store SERVICE/ACCOUNT";
+const errnoOf = (error: unknown): string | undefined => (error as { code?: unknown })?.code as string | undefined;
 
 /**
- * Realpaths of Downloads and of cwd; a root that does not exist is skipped. cwd counts only when it
- * is strictly inside the home directory: from home or / it would reach hidden directories and every other dotfile.
- */
-export async function fileCaptureRoots(deps: Deps): Promise<string[]> {
-  const real = (path: string) => deps.fileIo.realpath(path).catch(() => null);
-  const roots: string[] = [];
-  const downloads = await real(join(deps.home, "Downloads"));
-  if (downloads !== null) roots.push(downloads);
-  const cwd = await real(deps.cwd);
-  const home = (await real(deps.home)) ?? resolvePath(deps.home);
-  if (cwd !== null && cwd !== home && inside(home, cwd)) roots.push(cwd);
-  return roots;
-}
-
-/** A directory between the root and the file whose name starts with "." (hidden directories). */
-export const throughHiddenDir = (root: string, dir: string): boolean =>
-  relative(root, dir)
-    .split(sep)
-    .some((part) => part.startsWith("."));
-
-export const inside = (root: string, dir: string): boolean => {
-  const rel = relative(root, dir);
-  return rel === "" || (!rel.startsWith("..") && !isAbsolute(rel));
-};
-
-/**
- * zks capture file --store SERVICE/ACCOUNT PATH: a downloaded key file into a Keychain item, then
- * the file is deleted. Only a regular, non-symlink file of 1-64 KiB inside Downloads or cwd (after
+ * `zks capture file --store SERVICE/ACCOUNT PATH`: a downloaded key file into a Keychain item, then
+ * the file is deleted. Only a regular, non-symlink file of 1-64 KiB inside ~/Downloads or cwd (after
  * the parent's realpath) is accepted. It always asks first, before the file is read; a failed write
  * puts the old value back and keeps the file. Only the length is reported; the audit holds no path.
  */
-export async function captureFile(
-  deps: Deps,
-  flags: Map<string, string>,
-  path: string | undefined,
-  redactor: Redactor,
-): Promise<RunOutput> {
+export async function captureFile(deps: Deps, flags: Map<string, string>, path: string | undefined, redactor: Redactor): Promise<RunOutput> {
   const ref = flags.get("--store");
-  if (ref === undefined || path === undefined) throw new Error(FILE_USAGE);
+  if (ref === undefined || path === undefined) throw new UsageError(FILE_USAGE);
   // Never echoed: a control character would forge a dialog line.
-  if (!CAPTURE_FILE_PATH.test(path)) throw new Error("PATH must be 1-1024 characters without control characters");
-  const { service, account } = keychainRef(ref, "--store");
+  if (!CAPTURE_FILE_PATH.test(path)) throw new UsageError("PATH must be 1-1024 characters without control characters");
+  let service: string, account: string;
+  try {
+    ({ service, account } = keychainRef(ref, "--store"));
+  } catch (error) {
+    throw new UsageError(error instanceof Error ? error.message : String(error));
+  }
   if (service.toLowerCase() === ZKS_KEYCHAIN_SERVICE) {
-    throw new Error("capture file cannot use the Keychain service zks; use zks auth set for provider tokens");
+    throw new UsageError("capture file cannot use the Keychain service zks; use `zks auth set` for provider tokens");
   }
   const store = `${service}/${account}`;
   const base = { command: "capture", mode: "file", store };
@@ -522,15 +388,11 @@ export async function captureFile(
     let approval: ApprovalMode | undefined;
     const finish = async (
       result: AuditResult,
-      outcome:
-        | { code: FileFailure; restored?: true; message?: string }
-        | { length: number; deleted: boolean },
+      outcome: { code: FileFailure; restored?: true; message?: string } | { length: number; deleted: boolean },
     ) => {
       const errorCode = "code" in outcome ? outcome.code : "";
       const itemModified =
-        result === "applied"
-          ? ((await deps.keychain.modifiedAt(service, account).catch(() => null))?.toISOString() ?? "")
-          : "";
+        result === "applied" ? ((await deps.keychain.modifiedAt(service, account).catch(() => null))?.toISOString() ?? "") : "";
       const entry = audit.append({
         ts: deps.now().toISOString(),
         actorHuman: deps.user,
@@ -582,18 +444,16 @@ export async function captureFile(
     try {
       parent = await deps.fileIo.realpath(dirname(requested));
     } catch (error) {
-      if ((error as { code?: string }).code === "ENOENT") {
-        return await finish("failed", { code: "file_not_found", message: `${requested} does not exist; nothing was stored` });
-      }
+      if (errnoOf(error) === "ENOENT") return await finish("failed", { code: "file_not_found", message: `${requested} does not exist; nothing was stored` });
       return await invalid(requested, "has a parent directory that cannot be resolved");
     }
     const file = join(parent, name);
     const roots = await fileCaptureRoots(deps);
     const root = roots.find((candidate) => inside(candidate, parent));
     if (root === undefined) {
-      return await invalid(file, "is outside Downloads and the project directory (a directory inside your home)");
+      return await invalid(file, "is outside ~/Downloads and the project directory (a directory inside your home)");
     }
-    // Checked from home too: a project directory that is itself inside a hidden directory is still hidden.
+    // Checked from home too: a project directory that is itself inside ~/.ssh is still hidden.
     const realHome = await deps.fileIo.realpath(deps.home).catch(() => resolvePath(deps.home));
     if (throughHiddenDir(root, parent) || (inside(realHome, parent) && throughHiddenDir(realHome, parent))) {
       return await invalid(file, "is inside a hidden directory");
@@ -602,15 +462,13 @@ export async function captureFile(
     try {
       info = await deps.fileIo.lstat(file);
     } catch (error) {
-      if ((error as { code?: string }).code === "ENOENT") {
-        return await finish("failed", { code: "file_not_found", message: `${file} does not exist; nothing was stored` });
-      }
+      if (errnoOf(error) === "ENOENT") return await finish("failed", { code: "file_not_found", message: `${file} does not exist; nothing was stored` });
       return await invalid(file, "cannot be inspected");
     }
     if (info.symlink) return await invalid(file, "is a symbolic link");
     if (!info.regular) return await invalid(file, "is not a regular file");
     if (info.size === 0) return await invalid(file, "is empty");
-    // Another name for the same inode (a hard link into a hidden directory) would store that file's contents.
+    // Another name for the same inode (a hard link into ~/.ssh) would store that file's contents.
     if (info.links > 1) return await invalid(file, "has other hard links");
     if (info.size > MAX_CAPTURE_FILE) return await invalid(file, `is larger than ${MAX_CAPTURE_FILE} bytes`);
 
@@ -648,7 +506,7 @@ export async function captureFile(
       bytes = await deps.fileIo.readNoFollow(file, info);
     } catch (error) {
       previous?.dispose();
-      const code = (error as { code?: string }).code;
+      const code = errnoOf(error);
       if (code === "ENOENT") return await finish("failed", { code: "file_not_found", message: `${file} does not exist; nothing was stored` });
       return await invalid(file, code === "ELOOP" ? "is a symbolic link" : "changed or could not be read");
     }
@@ -692,7 +550,106 @@ export async function captureFile(
   }
 }
 
-export const FILE_USAGE = "usage: zks capture file --store SERVICE/ACCOUNT PATH";
+/** Validates every capture option. Messages never echo a value: a selector could be a pasted secret. */
+export function parseCapture(sub: string | undefined, flags: Map<string, string>): CaptureRequest {
+  if (sub !== "read" && sub !== "fill") throw new UsageError(CAPTURE_USAGE);
+  const space = flags.get("--space");
+  const page = flags.get("--page");
+  const selector = flags.get("--selector");
+  const isolated = flags.has("--isolated");
+  const url = flags.get("--url");
+  if (isolated) {
+    if (space !== undefined || page !== undefined) throw new UsageError("--isolated cannot be combined with --space or --page");
+    if (selector === undefined || (sub === "read" && !flags.has("--store"))) throw new UsageError(CAPTURE_USAGE);
+    if (url === undefined || !flags.has("--origin")) throw new UsageError("--isolated needs --url and --origin");
+  } else {
+    if (url !== undefined) throw new UsageError("--url needs --isolated");
+    if (space === undefined || page === undefined || selector === undefined) throw new UsageError(CAPTURE_USAGE);
+    if (sub === "read" && !flags.has("--store")) throw new UsageError(CAPTURE_USAGE);
+    if (!CAPTURE_SPACE.test(space)) throw new UsageError("--space must be a positive integer (the TaskSpace id)");
+    if (!CAPTURE_PAGE.test(page)) throw new UsageError("--page must be an ego page label (letters, digits, _ or -, at most 32)");
+  }
+  if (!CAPTURE_SELECTOR.test(selector)) throw new UsageError("--selector must be 1-300 printable ASCII characters");
+  const click = flags.get("--click") ?? null;
+  if (click !== null && !CAPTURE_SELECTOR.test(click)) throw new UsageError("--click must be 1-300 printable ASCII characters");
+  const origin = flags.get("--origin") ?? null;
+  if (origin !== null && (origin.length > MAX_CAPTURE_ORIGIN || !CAPTURE_ORIGIN.test(origin))) {
+    throw new UsageError("--origin must be https://host[:port] or http://127.0.0.1|localhost[:port]");
+  }
+  if (isolated) {
+    let parsedUrl: URL;
+    try {
+      parsedUrl = new URL(checkedCaptureUrl(url as string));
+    } catch (error) {
+      throw new UsageError(error instanceof Error ? error.message : String(error));
+    }
+    if (parsedUrl.origin !== origin) throw new UsageError("--url must be on --origin");
+  }
+  const common = {
+    space: isolated ? null : Number(space),
+    page: isolated ? null : (page as string),
+    isolated: isolated ? { url: url as string } : null,
+    selector,
+    click,
+    origin,
+  };
+
+  if (sub === "read") {
+    let service: string, account: string;
+    try {
+      ({ service, account } = keychainRef(flags.get("--store") as string, "--store"));
+    } catch (error) {
+      throw new UsageError(error instanceof Error ? error.message : String(error));
+    }
+    if (service.toLowerCase() === ZKS_KEYCHAIN_SERVICE) {
+      // Any other spelling of the service would store a token zks never reads.
+      // A cPanel token account is pinned to the origin its name encodes.
+      const pinned = (TOKEN_ACCOUNTS as readonly string[]).includes(account) ? PINNED_CAPTURE_ORIGINS[account as TokenAccount] : cpanelTokenOrigin(account);
+      if (service !== ZKS_KEYCHAIN_SERVICE || pinned === null) {
+        throw new UsageError(`the Keychain service zks only takes captured provider tokens: ${TOKEN_ACCOUNTS_TEXT}`);
+      }
+      if (origin !== pinned) throw new UsageError(`zks/${account} can only be captured with --origin ${pinned}`);
+    }
+    return { mode: "read", sourceKind: "capture-read", service, account, generate: null, ...common };
+  }
+
+  const store = flags.get("--store");
+  const generate = flags.get("--generate");
+  const generatePasswordLength = flags.get("--generate-password");
+  const symbols = flags.get("--symbols");
+  const from = flags.get("--from");
+  const generating = store !== undefined && (generate === undefined) !== (generatePasswordLength === undefined) && from === undefined;
+  if (symbols !== undefined && generatePasswordLength === undefined) throw new UsageError("--symbols needs --generate-password");
+  if (!generating && !(from !== undefined && store === undefined && generate === undefined && generatePasswordLength === undefined)) {
+    throw new UsageError("capture fill takes --store with --generate or --generate-password, or --from alone");
+  }
+  // The origin pins where a value may go: page JavaScript on any other site could read the field.
+  if (origin === null) throw new UsageError("capture fill needs --origin");
+  let service: string, account: string;
+  try {
+    ({ service, account } = generating ? keychainRef(store as string, "--store") : keychainRef(from as string, "--from"));
+  } catch (error) {
+    throw new UsageError(error instanceof Error ? error.message : String(error));
+  }
+  if (service.toLowerCase() === ZKS_KEYCHAIN_SERVICE) throw new UsageError("capture fill cannot use the Keychain service zks");
+  if (!generating) return { mode: "fill", sourceKind: "capture-from", service, account, generate: null, ...common };
+  if (generatePasswordLength !== undefined) {
+    const length = Number(generatePasswordLength);
+    if (!/^[0-9]{1,3}$/.test(generatePasswordLength) || length < 12 || length > 128) {
+      throw new UsageError("--generate-password must be an integer between 12 and 128");
+    }
+    // Not secret, but a repeated symbol would weight the draw toward it.
+    if (symbols !== undefined && (!CAPTURE_SYMBOLS.test(symbols) || new Set(symbols).size !== symbols.length)) {
+      throw new UsageError("--symbols must be 1-32 distinct printable ASCII punctuation characters");
+    }
+    return { mode: "fill", sourceKind: "capture-generate", service, account, generate: { length, symbols }, ...common };
+  }
+  const bytes = Number(generate);
+  if (!/^[0-9]{1,3}$/.test(generate as string) || bytes < 16 || bytes > 128) {
+    throw new UsageError("--generate must be an integer between 16 and 128");
+  }
+  return { mode: "fill", sourceKind: "capture-generate", service, account, generate: { bytes }, ...common };
+}
 
 /**
  * Runs zks's own ego-browser script against the agent's TaskSpace page: the value goes from the
@@ -721,9 +678,7 @@ export async function capture(
     let approval: ApprovalMode | undefined;
     const finish = async (
       result: AuditResult,
-      outcome:
-        | { code: CaptureFailure; message?: string; restored?: true }
-        | { length: number },
+      outcome: { code: CaptureFailure; message?: string; restored?: true } | { length: number },
     ) => {
       const errorCode = "code" in outcome ? outcome.code : "";
       // A successful read or generate records the stored item's modification time, which a later
@@ -881,44 +836,12 @@ export async function capture(
   }
 }
 
-/** Runs zks's capture script for req; the value never leaves it. */
-export function captureStep(deps: Deps, egoBrowser: string, req: CaptureRequest, profileId: string | null): Promise<CaptureOutcome> {
-  return runCapture(deps.exec, egoBrowser, {
-    mode: req.mode,
-    space: req.space,
-    page: req.page,
-    selector: req.selector,
-    click: req.click,
-    origin: req.origin,
-    service: req.service,
-    account: req.account,
-    waitMs: CAPTURE_WAIT_MS,
-    ...(req.isolated && profileId !== null
-      ? {
-          isolated: {
-            profileId,
-            url: req.isolated.url,
-            name: `zks-capture-${(deps.randomBytes ?? nodeRandomBytes)(8).toString("hex")}`,
-          },
-        }
-      : {}),
-  });
-}
-
-
-export const LOGIN_USAGE =
-  "usage: zks capture login --origin ORIGIN --url URL --user USERNAME --user-selector CSS --password-selector CSS " +
-  "--submit-selector SELECTOR --from SERVICE/ACCOUNT [--success-selector CSS] [--recipe NAME] [--agent LABEL] " +
-  "(--isolated | --space ID --page LABEL)";
-/** A login name or e-mail: printable ASCII, no leading or trailing space. Not a secret, but never echoed. */
-export const LOGIN_USER = /^[\x21-\x7E](?:[\x20-\x7E]{0,252}[\x21-\x7E])?$/;
-
-/** Validates zks capture login, with a --recipe filling only the flags that were not given. Never echoes a value. */
+/** Validates `capture login`, with a --recipe filling only the flags that were not given. Never echoes a value. */
 export function parseLogin(flags: Map<string, string>): LoginRequest {
   const recipeName = flags.get("--recipe");
   const recipe = recipeName === undefined ? null : loginRecipe(recipeName);
-  if (recipeName !== undefined && recipe === null) throw new Error("unknown recipe; zks capture recipes lists them");
-  if (recipe !== null && recipe.requiresOrigin && !flags.has("--origin")) throw new Error(`recipe ${recipeName} needs --origin`);
+  if (recipeName !== undefined && recipe === null) throw new UsageError("unknown recipe; `zks capture recipes` lists them");
+  if (recipe !== null && recipe.requiresOrigin && !flags.has("--origin")) throw new UsageError(`recipe ${recipeName} needs --origin`);
   const origin = flags.get("--origin") ?? recipe?.origin ?? undefined;
   const url = flags.get("--url") ?? recipe?.url ?? (recipe !== null && origin !== undefined ? `${origin}/` : undefined);
   const user = flags.get("--user");
@@ -930,22 +853,28 @@ export function parseLogin(flags: Map<string, string>): LoginRequest {
   const isolated = flags.has("--isolated");
   const space = flags.get("--space");
   const page = flags.get("--page");
-  if (isolated && (space !== undefined || page !== undefined)) throw new Error("--isolated cannot be combined with --space or --page");
+  if (isolated && (space !== undefined || page !== undefined)) throw new UsageError("--isolated cannot be combined with --space or --page");
   if (
     origin === undefined || url === undefined || user === undefined || userSelector === undefined || passwordSelector === undefined ||
     submitSelector === undefined || from === undefined || (!isolated && (space === undefined || page === undefined))
   ) {
-    throw new Error(LOGIN_USAGE);
+    throw new UsageError(LOGIN_USAGE);
   }
   if (!isolated) {
-    if (!CAPTURE_SPACE.test(space as string)) throw new Error("--space must be a positive integer (the TaskSpace id)");
-    if (!CAPTURE_PAGE.test(page as string)) throw new Error("--page must be an ego page label (letters, digits, _ or -, at most 32)");
+    if (!CAPTURE_SPACE.test(space as string)) throw new UsageError("--space must be a positive integer (the TaskSpace id)");
+    if (!CAPTURE_PAGE.test(page as string)) throw new UsageError("--page must be an ego page label (letters, digits, _ or -, at most 32)");
   }
   if (origin.length > MAX_CAPTURE_ORIGIN || !CAPTURE_ORIGIN.test(origin)) {
-    throw new Error("--origin must be https://host[:port] or http://127.0.0.1|localhost[:port]");
+    throw new UsageError("--origin must be https://host[:port] or http://127.0.0.1|localhost[:port]");
   }
-  if (new URL(checkedCaptureUrl(url)).origin !== origin) throw new Error("--url must be on --origin");
-  if (!LOGIN_USER.test(user)) throw new Error("--user must be 1-254 printable ASCII characters");
+  let parsedUrl: URL;
+  try {
+    parsedUrl = new URL(checkedCaptureUrl(url));
+  } catch (error) {
+    throw new UsageError(error instanceof Error ? error.message : String(error));
+  }
+  if (parsedUrl.origin !== origin) throw new UsageError("--url must be on --origin");
+  if (!LOGIN_USER.test(user)) throw new UsageError("--user must be 1-254 printable ASCII characters");
   const selectors: Array<[string, string | null]> = [
     ["--user-selector", userSelector],
     ["--password-selector", passwordSelector],
@@ -953,15 +882,20 @@ export function parseLogin(flags: Map<string, string>): LoginRequest {
     ["--success-selector", successSelector],
   ];
   for (const [flag, value] of selectors) {
-    if (value !== null && !CAPTURE_SELECTOR.test(value)) throw new Error(`${flag} must be 1-300 printable ASCII characters`);
+    if (value !== null && !CAPTURE_SELECTOR.test(value)) throw new UsageError(`${flag} must be 1-300 printable ASCII characters`);
   }
-  const { service, account } = keychainRef(from, "--from");
-  if (service.toLowerCase() === ZKS_KEYCHAIN_SERVICE) throw new Error("capture login cannot use the Keychain service zks");
+  let service: string, account: string;
+  try {
+    ({ service, account } = keychainRef(from, "--from"));
+  } catch (error) {
+    throw new UsageError(error instanceof Error ? error.message : String(error));
+  }
+  if (service.toLowerCase() === ZKS_KEYCHAIN_SERVICE) throw new UsageError("capture login cannot use the Keychain service zks");
   return {
     space: isolated ? null : Number(space),
     page: isolated ? null : (page as string),
     isolated,
-    origin: origin!,
+    origin,
     url,
     user,
     userSelector,
@@ -1099,3 +1033,26 @@ export async function captureLogin(deps: Deps, flags: Map<string, string>): Prom
   }
 }
 
+/** Runs zks's capture script for req; the value never leaves it. */
+export function captureStep(deps: Deps, egoBrowser: string, req: CaptureRequest, profileId: string | null): Promise<CaptureOutcome> {
+  return runCapture(deps.exec, egoBrowser, {
+    mode: req.mode,
+    space: req.space,
+    page: req.page,
+    selector: req.selector,
+    click: req.click,
+    origin: req.origin,
+    service: req.service,
+    account: req.account,
+    waitMs: CAPTURE_WAIT_MS,
+    ...(req.isolated && profileId !== null
+      ? {
+          isolated: {
+            profileId,
+            url: req.isolated.url,
+            name: `zks-capture-${(deps.randomBytes ?? nodeRandomBytes)(8).toString("hex")}`,
+          },
+        }
+      : {}),
+  });
+}

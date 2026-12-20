@@ -175,6 +175,7 @@ export async function main(identity: Identity): Promise<number> {
     randomBytes,
     home: identity.home,
     fileIo: createFileIo(),
+    mcpStdio: async (mcpIdentity) => (await import("./mcp/server.ts")).mcpStdio(mcpIdentity),
   };
 
   const out = await run(process.argv.slice(2), deps);
