@@ -223,11 +223,13 @@ describe("PostgreSQL", () => {
     assert.deepEqual(drops, [
       `SELECT pg_terminate_backend(pid) FROM pg_stat_activity WHERE usename = '${OLD}'`,
       `GRANT "${OLD}" TO CURRENT_USER`,
-      `REASSIGN OWNED BY "${OLD}" TO CURRENT_USER`,
       `DROP OWNED BY "${OLD}"`,
       `DROP ROLE IF EXISTS "${OLD}"`,
     ]);
-    assert.ok(db.sql.indexOf(drops[4]!) < db.sql.findIndex((q) => q.startsWith("CREATE ROLE")));
+    assert.ok(db.sql.indexOf(drops[3]!) < db.sql.findIndex((q) => q.startsWith("CREATE ROLE")));
+    // Objects of an expired role are dropped, never handed to the admin (a planted SECURITY DEFINER
+    // function would then run with the admin's privileges).
+    assert.ok(!db.sql.some((q) => q.includes("REASSIGN")));
   });
 
   test("S10: a failing housekeeping sweep does not block the new credential", async () => {

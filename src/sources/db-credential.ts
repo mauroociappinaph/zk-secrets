@@ -120,11 +120,13 @@ export function postgresCreateSql(database: string, user: string, password: stri
 
 /**
  * The SQL that removes a zks PostgreSQL role: a non-superuser admin (Supabase, RDS) first takes
- * membership, which REASSIGN/DROP OWNED need; its objects go to the admin, then the role.
+ * membership, which DROP OWNED needs. Objects the role created are dropped with it, never reassigned:
+ * handing them to the admin would let a short-lived role plant a SECURITY DEFINER function that
+ * later runs with the admin's privileges.
  */
 export function postgresDropSql(user: string): string[] {
   const role = pgIdent(user);
-  return [`GRANT ${role} TO CURRENT_USER`, `REASSIGN OWNED BY ${role} TO CURRENT_USER`, `DROP OWNED BY ${role}`, `DROP ROLE IF EXISTS ${role}`];
+  return [`GRANT ${role} TO CURRENT_USER`, `DROP OWNED BY ${role}`, `DROP ROLE IF EXISTS ${role}`];
 }
 
 export function mysqlEventName(user: string): string {
