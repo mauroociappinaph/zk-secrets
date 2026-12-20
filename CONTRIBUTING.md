@@ -24,6 +24,8 @@ npm run check         # typecheck + the full test suite
 ./install.sh          # builds, tests and installs ~/.local/bin/zks for a manual try
 ```
 
+`npm run hooks:install` enables the git hook in `.githooks/`: before each commit it runs the typecheck and the test suite (CI's `check` steps) and blocks the commit when either fails. `git commit --no-verify` skips it once.
+
 `npm run deps:check` and `npm run sbom` are the supply-chain checks that CI also runs. See [README.md → Development](./README.md#development).
 
 ## Rules
