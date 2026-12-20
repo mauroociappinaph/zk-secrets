@@ -4,6 +4,7 @@ import { SHEETS_WEBHOOK_URL } from "./audit/mirror.ts";
 import { openAuditStore, computeHash } from "./audit/store.ts";
 import type {
   ApprovalMode,
+  AuditEntryInput,
   AuditRecord,
   AuditResult,
   AuditStore,
@@ -1330,6 +1331,25 @@ async function dbCredential(deps: Deps, sub: string | undefined, name: string | 
   if (source?.kind !== "db-credential") throw new UsageError(`${name} is not a db-credential variable in the policy`);
   const all = flags.has("--all");
   const engine = source.engine ?? "postgres";
+  // Metadata only: never a password or URL; the zks user name goes in providerVersion as user=<name>. Housekeeping sweeps inside apply are not audited.
+  const entry = (result: AuditResult, errorCode: string, user = ""): AuditEntryInput => ({
+    ts: deps.now().toISOString(),
+    actorHuman: deps.user,
+    actorAgent: deps.agentId,
+    project: policy.project,
+    provider: "database",
+    target: `${engine}:${source.database}@${source.host}`,
+    environment: all ? "all" : "expired",
+    variableName: name,
+    action: "revoke",
+    sensitive: false,
+    sourceKind: "db-credential",
+    result,
+    // The generated zks user name (not a secret) the record is about; "" for a denied dialog.
+    providerVersion: user ? `user=${user}` : "",
+    errorCode,
+    ...(all ? { approval: "dialog" as const } : {}),
+  });
   if (
     all &&
     !(await deps.human.approve("zks: revoke database credentials", [
@@ -1337,12 +1357,50 @@ async function dbCredential(deps: Deps, sub: string | undefined, name: string | 
       "Apps still using one of them lose access now.",
     ]))
   ) {
-    return json(EXIT_DENIED, { ok: false, error: { code: "not_approved", message: "denied or no answer in the approval dialog" } });
+    let anchorError: { anchorError?: string } = {};
+    let auditError: { code: string; message: string } | undefined;
+    let store: AuditStore | undefined;
+    try {
+      store = deps.openAudit();
+      store.append(entry("denied", "not_approved"));
+      anchorError = await saveAnchor(deps, store);
+    } catch {
+      auditError = { code: "audit_failed", message: "the denial's audit record could not be written" };
+    } finally {
+      store?.close();
+    }
+    return json(EXIT_DENIED, { ok: false, error: { code: "not_approved", message: "denied or no answer in the approval dialog" }, ...(auditError ? { auditError } : {}), ...anchorError });
   }
   try {
     const { dropped, failed } = await sweepDbCredentials(source, { keychain: deps.keychain, connect: deps.dbConnect, scope: name }, all);
+    let auditError: { code: string; message: string } | undefined;
+    let anchorError: { anchorError?: string } = {};
+    if (dropped.length + failed.length > 0) {
+      let store: AuditStore | undefined;
+      try {
+        store = deps.openAudit();
+        for (const user of dropped) store.append(entry("applied", "", user));
+        for (const f of failed) store.append(entry("failed", f.code, f.user));
+        anchorError = await saveAnchor(deps, store);
+      } catch {
+        auditError = { code: "audit_failed", message: "the sweep ran but its audit records could not be written" };
+      } finally {
+        store?.close();
+      }
+    }
     // A user left behind is not a success: with --all it can still log in.
-    return json(failed.length ? EXIT_FAILED : EXIT_OK, { ok: failed.length === 0, variable: name, engine, database: source.database, all, dropped, failed });
+    const ok = failed.length === 0 && !auditError;
+    return json(ok ? EXIT_OK : EXIT_FAILED, {
+      ok,
+      variable: name,
+      engine,
+      database: source.database,
+      all,
+      dropped,
+      failed,
+      ...(auditError ? { error: auditError } : {}),
+      ...anchorError,
+    });
   } catch (error) {
     if (!(error instanceof SourceError)) throw error;
     return json(EXIT_FAILED, { ok: false, error: { code: error.code, message: error.message } });

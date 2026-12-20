@@ -149,6 +149,7 @@ export function mysqlEventName(user: string): string {
  * The SQL that creates the one-shot event dropping a MySQL user after `ttlSeconds` (server clock,
  * so a skewed zks clock cannot schedule it in the past), then the user and its grants. MySQL has
  * no time-based account expiry, so the event is what enforces the TTL; it exists before the user.
+ * The event also ends the open sessions of the user it dropped (DROP USER leaves them running).
  */
 export function mysqlCreateSql(
   database: string,
@@ -164,8 +165,24 @@ export function mysqlCreateSql(
   const grantDb = mysqlIdent(database.replace(/[_%]/g, "\\$&"));
   return {
     event: [
-      `CREATE EVENT ${mysqlIdent(database)}.${mysqlIdent(mysqlEventName(user))} ON SCHEDULE AT CURRENT_TIMESTAMP + INTERVAL ${ttlSeconds} SECOND ` +
-        `ON COMPLETION NOT PRESERVE DO DROP USER IF EXISTS ${account}`,
+      [
+        `CREATE EVENT ${mysqlIdent(database)}.${mysqlIdent(mysqlEventName(user))} ON SCHEDULE AT CURRENT_TIMESTAMP + INTERVAL ${ttlSeconds} SECOND ON COMPLETION NOT PRESERVE DO BEGIN`,
+        "DECLARE done INT DEFAULT 0;",
+        "DECLARE pid BIGINT UNSIGNED;",
+        `DECLARE sessions CURSOR FOR SELECT ID FROM information_schema.PROCESSLIST WHERE USER = ${mysqlLiteral(user)};`,
+        "DECLARE CONTINUE HANDLER FOR NOT FOUND SET done = 1;",
+        `DROP USER IF EXISTS ${account};`,
+        "OPEN sessions;",
+        "kill_loop: LOOP",
+        "FETCH sessions INTO pid;",
+        "IF done THEN LEAVE kill_loop; END IF;",
+        // Only the KILL error is ignored (thread already gone, or no CONNECTION_ADMIN): the loop goes on.
+        // DROP USER above is outside this block, so its failure still aborts the event.
+        "BEGIN DECLARE CONTINUE HANDLER FOR SQLEXCEPTION BEGIN END; KILL pid; END;",
+        "END LOOP;",
+        "CLOSE sessions;",
+        "END",
+      ].join(" "),
     ],
     user: [`CREATE USER ${account} IDENTIFIED BY ${mysqlLiteral(password)}${tls === "require" ? " REQUIRE SSL" : ""}`],
     grants: [`GRANT ${tables} ON ${grantDb}.* TO ${account}`],
@@ -279,6 +296,37 @@ async function dropQuietly(client: DbClient, sql: string[]): Promise<void> {
   for (const statement of sql) await client.query(statement).catch(() => undefined);
 }
 
+async function mysqlZksUsers(client: DbClient, database: string, scope: string): Promise<string[]> {
+  const prefix = userPrefix(database, scope);
+  return (await client.query(`SELECT User AS user FROM mysql.user WHERE Host = '%' AND LEFT(User, ${prefix.length}) = ${mysqlLiteral(prefix)}`))
+    .map((r) => String(r.user))
+    .filter((u) => isZksUserOf(database, u, scope));
+}
+
+/**
+ * Ends the open sessions of zks users of this variable whose account is already gone (the expiry
+ * event drops the user and, when its KILL was refused, leaves the session). Best effort, like the
+ * KILL after DROP USER: it needs CONNECTION_ADMIN and read access to the process list.
+ */
+async function killOrphanSessions(client: DbClient, source: DbCredentialSource, scope: string): Promise<void> {
+  if ((source.engine ?? "postgres") !== "mysql") return;
+  try {
+    const prefix = userPrefix(source.database, scope);
+    // Process list first, accounts second: a user created in between by a concurrent apply is in the
+    // later read, so its valid session is never killed; a user absent from it is really gone.
+    const sessions = await client.query(
+      `SELECT ID AS id, USER AS user FROM information_schema.PROCESSLIST WHERE LEFT(USER, ${prefix.length}) = ${mysqlLiteral(prefix)}`,
+    );
+    const existing = new Set(await mysqlZksUsers(client, source.database, scope));
+    for (const s of sessions) {
+      const user = String(s.user);
+      if (isZksUserOf(source.database, user, scope) && !existing.has(user)) await client.query(`KILL ${Number(s.id)}`).catch(() => undefined);
+    }
+  } catch {
+    // Not fatal: the sweep itself still runs.
+  }
+}
+
 /** The zks users of `database` that `sweep` removes: expired ones, or every one with `all`. */
 async function sweepable(client: DbClient, source: DbCredentialSource, all: boolean, scope = ""): Promise<string[]> {
   const prefix = userPrefix(source.database, scope);
@@ -289,9 +337,7 @@ async function sweepable(client: DbClient, source: DbCredentialSource, all: bool
     );
     return rows.map((r) => String(r.rolname)).filter((u) => isZksUserOf(source.database, u, scope));
   }
-  const users = (await client.query(`SELECT User AS user FROM mysql.user WHERE Host = '%' AND LEFT(User, ${prefix.length}) = ${mysqlLiteral(prefix)}`))
-    .map((r) => String(r.user))
-    .filter((u) => isZksUserOf(source.database, u, scope));
+  const users = await mysqlZksUsers(client, source.database, scope);
   if (all) return users;
   // The expiry event drops itself after running; a zks user without its event outlived its TTL.
   const events = new Set(
@@ -339,6 +385,7 @@ export async function sweepDbCredentials(source: DbCredentialSource, deps: DbCre
   let client: DbClient | undefined;
   try {
     client = await connectAdmin(source, deps);
+    await killOrphanSessions(client, source, deps.scope ?? "");
     return await dropUsers(client, source, await sweepable(client, source, all, deps.scope));
   } catch (error) {
     throw safeFailure(source.database, "sweep", error);
@@ -375,6 +422,7 @@ export async function resolveDBCredential(source: DbCredentialSource, deps: DbCr
       }
     }
     // Housekeeping: an admin allowed to create users but not to list them still gets its credential.
+    await killOrphanSessions(client, source, deps.scope ?? "");
     await sweepable(client, source, false, deps.scope)
       .then((users) => dropUsers(client!, source, users))
       .catch(() => undefined);

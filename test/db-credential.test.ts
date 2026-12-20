@@ -20,7 +20,7 @@ import {
 } from "../src/sources/db-credential.ts";
 import { SourceError } from "../src/sources/resolve.ts";
 import { run } from "../src/run.ts";
-import { fakeKeychain, harness, parse } from "./helpers.ts";
+import { auditBytes, fakeKeychain, harness, parse } from "./helpers.ts";
 
 const ADMIN_PASSWORD = "admin-pw-CANARY-7731";
 const NOW = Date.parse("2026-12-20T12:00:00.000Z");
@@ -42,7 +42,7 @@ function pgSource(extra: Partial<DbCredentialSource> = {}): DbCredentialSource {
 }
 
 /** A fake SQL server: records every statement and answers the few SELECTs zks sends. */
-function fakeDb(options: { scheduler?: string; roles?: string[]; users?: string[]; events?: string[]; sessions?: number[]; failOn?: RegExp } = {}) {
+function fakeDb(options: { scheduler?: string; roles?: string[]; users?: string[]; events?: string[]; sessions?: number[]; processes?: Array<{ id: number; user: string }>; failOn?: RegExp } = {}) {
   const sql: string[] = [];
   const connects: DbConnectOptions[] = [];
   let ended = 0;
@@ -56,6 +56,7 @@ function fakeDb(options: { scheduler?: string; roles?: string[]; users?: string[
         if (q.includes("FROM pg_roles")) return (options.roles ?? []).map((rolname) => ({ rolname }));
         if (q.includes("FROM mysql.user")) return (options.users ?? []).map((user) => ({ user }));
         if (q.includes("information_schema.EVENTS")) return (options.events ?? []).map((name) => ({ name }));
+        if (q.includes("information_schema.PROCESSLIST") && q.includes("LEFT(USER")) return (options.processes ?? []).map((p) => ({ id: p.id, user: p.user }));
         if (q.includes("information_schema.PROCESSLIST")) return (options.sessions ?? []).map((id) => ({ id }));
         return [];
       },
@@ -272,7 +273,22 @@ describe("S2: MySQL", () => {
     const statements = db.sql.filter((q) => !q.startsWith("SELECT"));
     assert.equal(
       statements[0],
-      `CREATE EVENT \`app\`.\`zks_expire_${user}\` ON SCHEDULE AT CURRENT_TIMESTAMP + INTERVAL 7200 SECOND ON COMPLETION NOT PRESERVE DO DROP USER IF EXISTS '${user}'@'%'`,
+      [
+        `CREATE EVENT \`app\`.\`zks_expire_${user}\` ON SCHEDULE AT CURRENT_TIMESTAMP + INTERVAL 7200 SECOND ON COMPLETION NOT PRESERVE DO BEGIN`,
+        "DECLARE done INT DEFAULT 0;",
+        "DECLARE pid BIGINT UNSIGNED;",
+        `DECLARE sessions CURSOR FOR SELECT ID FROM information_schema.PROCESSLIST WHERE USER = '${user}';`,
+        "DECLARE CONTINUE HANDLER FOR NOT FOUND SET done = 1;",
+        `DROP USER IF EXISTS '${user}'@'%';`,
+        "OPEN sessions;",
+        "kill_loop: LOOP",
+        "FETCH sessions INTO pid;",
+        "IF done THEN LEAVE kill_loop; END IF;",
+        "BEGIN DECLARE CONTINUE HANDLER FOR SQLEXCEPTION BEGIN END; KILL pid; END;",
+        "END LOOP;",
+        "CLOSE sessions;",
+        "END",
+      ].join(" "),
     );
     assert.match(statements[1]!, new RegExp(`^CREATE USER '${user}'@'%' IDENTIFIED BY '[A-Za-z0-9_-]{43}' REQUIRE SSL$`));
     assert.deepEqual(statements.slice(2), [`GRANT SELECT ON \`app\`.* TO '${user}'@'%'`]);
@@ -327,6 +343,47 @@ describe("S2: MySQL", () => {
     assert.ok(!db.sql.some((q) => q.startsWith("DROP") && q.includes(other)));
     assert.ok(db.sql.includes(`DROP USER IF EXISTS '${expired}'@'%'`));
     assert.ok(!db.sql.some((q) => q.includes(`DROP USER IF EXISTS '${live}'`)));
+  });
+});
+
+describe("S4: orphan MySQL sessions", () => {
+  const mysqlSource = () => pgSource({ engine: "mysql", username: "root" });
+  const live = `${VAR_APP}bbbbbbbbbbbb`;
+  const gone = `${VAR_APP}eeeeeeeeeeee`;
+  const otherVariable = `${userPrefix("app", "OTHER")}ffffffffffff`;
+  const processes = [
+    { id: 51, user: gone },
+    { id: 52, user: live },
+    { id: 53, user: otherVariable },
+    { id: 54, user: "root" },
+  ];
+
+  test("a sweep ends the sessions of this variable's zks users whose account no longer exists", async () => {
+    const db = fakeDb({ users: [live], events: [mysqlEventName(live)], processes });
+    const result = await sweepDbCredentials(mysqlSource(), { ...deps(db), scope: "DATABASE_URL" });
+    assert.deepEqual(result, { dropped: [], failed: [] });
+    assert.deepEqual(db.sql.filter((q) => q.startsWith("KILL")), ["KILL 51"]);
+  });
+
+  test("reads the process list before the account list, so a user created in between is never killed", async () => {
+    const db = fakeDb({ users: [live], events: [mysqlEventName(live)], processes });
+    await sweepDbCredentials(mysqlSource(), { ...deps(db), scope: "DATABASE_URL" });
+    const list = db.sql.findIndex((q) => q.includes("information_schema.PROCESSLIST") && q.includes("LEFT(USER"));
+    const accounts = db.sql.findIndex((q) => q.includes("FROM mysql.user"));
+    assert.ok(list >= 0 && accounts > list, `process list (${list}) before mysql.user (${accounts})`);
+    assert.ok(!db.sql.includes("KILL 52"), "a session whose user exists in the later read is not killed");
+  });
+
+  test("housekeeping inside resolve ends them too", async () => {
+    const db = fakeDb({ users: [live], events: [mysqlEventName(live)], processes });
+    await resolveDBCredential(mysqlSource(), { ...deps(db), scope: "DATABASE_URL" });
+    assert.deepEqual(db.sql.filter((q) => q.startsWith("KILL")), ["KILL 51"]);
+  });
+
+  test("a refused PROCESSLIST read does not fail the sweep", async () => {
+    const db = fakeDb({ users: [], failOn: /LEFT\(USER/ });
+    const result = await sweepDbCredentials(mysqlSource(), { ...deps(db), scope: "DATABASE_URL" });
+    assert.deepEqual(result, { dropped: [], failed: [] });
   });
 });
 
@@ -465,6 +522,128 @@ describe("CLI", () => {
     assert.deepEqual(parse(out.stdout), { ok: false, variable: "DATABASE_URL", engine: "postgres", database: "app", all: true, dropped: [], failed: [{ user: VAR_OLD, code: "42501" }] });
   });
 
+  describe("S5: audit records", () => {
+    const TARGET = "postgres:app@db.example.com";
+    const audited = (h: ReturnType<typeof harness>) => {
+      const store = h.deps.openAudit();
+      try {
+        return store.list({ limit: 50 });
+      } finally {
+        store.close();
+      }
+    };
+    const anchorOk = async (h: ReturnType<typeof harness>) => {
+      const verify = parse((await run(["audit", "verify"], h.deps)).stdout);
+      assert.equal(verify.ok, true, JSON.stringify(verify));
+      assert.equal(verify.anchored, true, "the anchor was updated");
+    };
+
+    test("one applied record per dropped user and one failed record per failed user, metadata only", async () => {
+      const h = harness({ policy: sweepPolicy, keychain: { "db-admin/app": ADMIN_PASSWORD } });
+      const other = `${VAR_APP}cccccccccccc`;
+      const db = fakeDb({ roles: [VAR_OLD, other], failOn: new RegExp(`^GRANT "${other}"`) });
+      h.deps.dbConnect = db.connect;
+      const out = await run(["db-credential", "sweep", "DATABASE_URL", "--all"], h.deps);
+      assert.equal(out.exitCode, 1, out.stdout);
+      const records = audited(h).filter((r) => r.action === "revoke");
+      assert.equal(records.length, 2);
+      for (const r of records) {
+        assert.equal(r.project, "demo");
+        assert.equal(r.provider, "database");
+        assert.equal(r.target, TARGET);
+        assert.equal(r.variableName, "DATABASE_URL");
+        assert.equal(r.environment, "all");
+        assert.equal(r.sourceKind, "db-credential");
+        assert.equal(r.actorHuman, "tester");
+        assert.equal(r.actorAgent, "pi:test-session");
+      }
+      assert.deepEqual(records.map((r) => [r.result, r.errorCode, r.providerVersion]).sort(), [["applied", "", `user=${VAR_OLD}`], ["failed", "42501", `user=${other}`]]);
+      await anchorOk(h);
+      assert.ok(h.keychain.store.has("zks/audit-head"));
+      const bytes = await auditBytes(h.auditDb);
+      for (const user of [VAR_OLD, other]) assert.ok(bytes.includes(user), "the user name is in the audit bytes");
+      assert.ok(!bytes.includes(ADMIN_PASSWORD), "no admin password in the audit bytes");
+      assert.ok(!/postgres(ql)?:\/\/|mysql:\/\//.test(bytes), "no connection URL in the audit bytes");
+    });
+
+    test("an expired-only sweep records environment expired and needs no dialog", async () => {
+      const h = harness({ policy: sweepPolicy, keychain: { "db-admin/app": ADMIN_PASSWORD } });
+      h.deps.dbConnect = fakeDb({ roles: [VAR_OLD] }).connect;
+      const out = await run(["db-credential", "sweep", "DATABASE_URL"], h.deps);
+      assert.equal(out.exitCode, 0, out.stdout);
+      const records = audited(h);
+      assert.equal(records.length, 1);
+      assert.equal(records[0]!.environment, "expired");
+      assert.equal(records[0]!.result, "applied");
+      assert.equal(records[0]!.providerVersion, `user=${VAR_OLD}`);
+      await anchorOk(h);
+    });
+
+    test("a denied --all dialog writes one denied record", async () => {
+      const h = harness({ policy: sweepPolicy, keychain: { "db-admin/app": ADMIN_PASSWORD }, approve: false });
+      const db = fakeDb();
+      h.deps.dbConnect = db.connect;
+      const out = await run(["db-credential", "sweep", "DATABASE_URL", "--all"], h.deps);
+      assert.equal(out.exitCode, 3, out.stdout);
+      assert.equal(parse(out.stdout).error.code, "not_approved");
+      assert.equal(db.connects.length, 0);
+      const records = audited(h);
+      assert.equal(records.length, 1);
+      assert.deepEqual([records[0]!.action, records[0]!.result, records[0]!.errorCode, records[0]!.environment, records[0]!.target, records[0]!.providerVersion], ["revoke", "denied", "not_approved", "all", TARGET, ""]);
+      await anchorOk(h);
+    });
+
+    test("an audit write failing after the sweep: ok false, audit_failed, exit 1, the drops are still reported", async () => {
+      const h = harness({ policy: sweepPolicy, keychain: { "db-admin/app": ADMIN_PASSWORD } });
+      h.deps.dbConnect = fakeDb({ roles: [VAR_OLD] }).connect;
+      h.deps.openAudit = () => {
+        throw new Error("disk full");
+      };
+      const out = await run(["db-credential", "sweep", "DATABASE_URL"], h.deps);
+      assert.equal(out.exitCode, 1, out.stdout);
+      const body = parse(out.stdout);
+      assert.equal(body.ok, false);
+      assert.equal(body.error.code, "audit_failed");
+      assert.deepEqual(body.dropped, [VAR_OLD]);
+      assert.ok(!out.stdout.includes("disk full"));
+    });
+
+    test("an audit failure on the denied --all path still returns not_approved and exit 3, with an audit_failed note", async () => {
+      const h = harness({ policy: sweepPolicy, keychain: { "db-admin/app": ADMIN_PASSWORD }, approve: false });
+      const db = fakeDb();
+      h.deps.dbConnect = db.connect;
+      h.deps.openAudit = () => {
+        throw new Error("disk full");
+      };
+      const out = await run(["db-credential", "sweep", "DATABASE_URL", "--all"], h.deps);
+      assert.equal(out.exitCode, 3, out.stdout);
+      const body = parse(out.stdout);
+      assert.equal(body.ok, false);
+      assert.equal(body.error.code, "not_approved");
+      assert.equal(body.auditError.code, "audit_failed");
+      assert.equal(db.connects.length, 0);
+      assert.ok(!out.stdout.includes("disk full"));
+    });
+
+    test("apply's housekeeping sweep drops an expired user without a revoke record", async () => {
+      const h = harness({ policy: sweepPolicy, keychain: { "db-admin/app": ADMIN_PASSWORD } });
+      const db = fakeDb({ roles: [VAR_OLD] });
+      h.deps.dbConnect = db.connect;
+      const out = await run(["apply", "--policy", "zks.policy.json"], h.deps);
+      assert.ok(db.sql.includes(`DROP ROLE IF EXISTS "${VAR_OLD}"`), `housekeeping dropped the user: ${out.stdout}`);
+      const records = audited(h);
+      assert.ok(records.length > 0, "apply wrote its own records");
+      assert.ok(!records.some((r) => r.action === "revoke"));
+    });
+
+    test("a sweep that finds nothing, and housekeeping inside resolve, write no record", async () => {
+      const h = harness({ policy: sweepPolicy, keychain: { "db-admin/app": ADMIN_PASSWORD } });
+      h.deps.dbConnect = fakeDb().connect;
+      assert.equal((await run(["db-credential", "sweep", "DATABASE_URL"], h.deps)).exitCode, 0);
+      assert.equal(audited(h).length, 0);
+    });
+  });
+
   test("sweep refuses a variable that is not a db-credential and bad usage", async () => {
     const h = harness({ policy: sweepPolicy });
     const other = await run(["db-credential", "sweep", "OTHER"], h.deps);
@@ -567,5 +746,35 @@ test("S11: MySQL integration (ZKS_TEST_MYSQL_URL)", { skip: !process.env.ZKS_TES
   } finally {
     const { dropped } = await sweepDbCredentials(source, { keychain }, true);
     assert.ok(dropped.includes(created.username));
+  }
+});
+
+test("S4: MySQL integration: a session of the delivered credential is closed after the TTL (ZKS_TEST_MYSQL_URL)", { skip: !process.env.ZKS_TEST_MYSQL_URL && "ZKS_TEST_MYSQL_URL not set" }, async () => {
+  const { source, keychain } = integrationSource("ZKS_TEST_MYSQL_URL", "mysql")!;
+  const created = await resolveDBCredential({ ...source, ttl: "3s" }, { keychain });
+  const mysql = await import("mysql2/promise");
+  const url = new URL(created.url);
+  const conn = await mysql.createConnection({
+    host: url.hostname,
+    port: Number(url.port),
+    user: decodeURIComponent(url.username),
+    password: decodeURIComponent(url.password),
+    database: url.pathname.slice(1),
+    allowPublicKeyRetrieval: true,
+  });
+  conn.on("error", () => undefined);
+  try {
+    await conn.query("SELECT 1");
+    // Poll with a bounded wait: the event fires on the server clock a few seconds after creation.
+    const deadline = Date.now() + 30_000;
+    let closed = false;
+    while (!closed && Date.now() < deadline) {
+      await new Promise((resolve) => setTimeout(resolve, 500));
+      closed = await conn.query("SELECT 1").then(() => false, () => true);
+    }
+    assert.ok(closed, "the open session was closed after the TTL");
+  } finally {
+    await conn.end().catch(() => undefined);
+    await sweepDbCredentials(source, { keychain }, true);
   }
 });
