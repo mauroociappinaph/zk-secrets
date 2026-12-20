@@ -203,6 +203,9 @@ export function mysqlDropSql(database: string, user: string): string[] {
 }
 
 /** The connection URL delivered to the targets. */
+/** The only PostgreSQL TLS form Prisma's Rust engine (Prisma 6 app, Prisma CLI) verifies: chain and host name. */
+export const PRISMA_PG_TLS: Readonly<Record<string, string>> = Object.freeze({ sslmode: "require", sslaccept: "strict" });
+
 export function connectionUrl(
   engine: DbEngine,
   host: string,
@@ -466,7 +469,9 @@ export async function resolveDBCredential(source: DbCredentialSource, deps: DbCr
       await runAll(client, sql.grants);
     }
     const port = source.port ?? (engine === "mysql" ? 3306 : 5432);
-    return { username: user, url: connectionUrl(engine, source.host, port, source.database, loginName(source, user), password, tls, source.urlParams), ttlMs, expiresAt };
+    // For Prisma's Rust engine (client "prisma"), verify-full means "prefer": its verifying form is the default.
+    const params = source.urlParams ?? (engine === "postgres" && tls === "require" && source.client === "prisma" ? PRISMA_PG_TLS : undefined);
+    return { username: user, url: connectionUrl(engine, source.host, port, source.database, loginName(source, user), password, tls, params), ttlMs, expiresAt };
   } catch (error) {
     if (created && client) await dropQuietly(client, engine === "postgres" ? postgresDropSql(user) : mysqlDropSql(source.database, user));
     throw safeFailure(source.database, "creating the credential", error);
