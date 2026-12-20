@@ -2113,8 +2113,8 @@ async function audit(deps: Deps, sub: string | undefined, flags: Map<string, str
                 // trust.json goes last: it cannot be removed through deps, so nothing may fail after it is written.
                 anchorTouched = true;
                 await writeAuditAnchor(deps.keychain, anchor);
-                trustTouched = true;
                 await deps.writeTrust(trustFile);
+                trustTouched = true;
               },
             });
           } catch (error) {
@@ -2127,7 +2127,9 @@ async function audit(deps: Deps, sub: string | undefined, flags: Map<string, str
                 notRolledBack.push(name);
               }
             };
-            if (trustTouched && previousTrust) await step("trust.json", () => deps.writeTrust(previousTrust));
+            // With no previous trust.json there is nothing to put back and deps cannot remove the file: write a
+            // validly signed empty one instead, so the backup's destinations are never left trusted.
+            if (trustTouched) await step("trust.json", () => (previousTrust ? deps.writeTrust(previousTrust) : saveTrust(trustIo(deps), [])));
             if (anchorTouched) {
               await step(
                 "Keychain anchor",

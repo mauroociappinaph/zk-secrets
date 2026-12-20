@@ -143,33 +143,43 @@ test("restore: a writer that starts while the restore holds the lock waits and l
   const { h, paths } = setup();
   await seedLocal(h, 1);
   const dir = tempDir();
+  const opened = join(dir, "opened");
+  const go = join(dir, "go");
   const marker = join(dir, "ready");
   const script = join(dir, "writer.ts");
   writeFileSync(
     script,
-    `import { writeFileSync } from "node:fs";
+    `import { existsSync, writeFileSync } from "node:fs";
 import { openAuditStore } from ${JSON.stringify(STORE_URL)};
-const store = openAuditStore(process.argv[2]);
-writeFileSync(process.argv[3], "ready");
+const [dbPath, opened, go, ready] = process.argv.slice(2);
+const store = openAuditStore(dbPath);
+writeFileSync(opened, "opened");
+const deadline = Date.now() + 20000;
+while (!existsSync(go)) if (Date.now() > deadline) throw new Error("never told to go");
+writeFileSync(ready, "ready");
 store.append(${JSON.stringify(entry("WAITED"))});
 store.close();`,
   );
-  let child: ReturnType<typeof spawn> | undefined;
+  // The writer opens its connection before the restore takes the lock (opening needs no lock then),
+  // and appends only once the restore holds it.
+  const child = spawn(process.execPath, ["--disable-warning=ExperimentalWarning", script, paths.auditDb, opened, go, marker]);
   let stderr = "";
-  const exited = new Promise<number | null>((resolve) => {
-    hookReplaceChain(h, paths, () => {
-      child = spawn(process.execPath, ["--disable-warning=ExperimentalWarning", script, paths.auditDb, marker]);
-      child.stderr!.on("data", (d) => (stderr += String(d)));
-      child.on("close", resolve);
-      // Hold the lock until the writer has opened the database and is about to append (no fixed sleep).
-      const deadline = Date.now() + 20000;
-      while (!existsSync(marker)) if (Date.now() > deadline) throw new Error("writer never started");
-    });
+  child.stderr.on("data", (d) => (stderr += String(d)));
+  const exited = new Promise<number | null>((resolve) => child.on("close", resolve));
+  const deadline = Date.now() + 20000;
+  while (!existsSync(opened)) {
+    if (Date.now() > deadline) throw new Error("writer never opened the database: " + stderr);
+    await new Promise((resolve) => setImmediate(resolve));
+  }
+  hookReplaceChain(h, paths, () => {
+    writeFileSync(go, "go");
+    // Hold the lock until the writer is about to append (no fixed sleep).
+    const limit = Date.now() + 20000;
+    while (!existsSync(marker)) if (Date.now() > limit) throw new Error("writer never reached its append");
   });
   const out = await restoreFrom(h, makeArchive(2));
   assert.equal(out.exitCode, 0);
   assert.equal(await exited, 0, stderr);
-  assert.equal(readFileSync(marker, "utf8"), "ready");
   const store = h.deps.openAudit();
   const names = store.list({ limit: 10 }).map((r) => r.variableName);
   assert.deepEqual(names, ["WAITED", "", "B1", "B0"]);
@@ -345,4 +355,39 @@ store.close();`,
   assert.equal(statSync(paths.auditDb).ino, inodeBefore);
   store.close();
   assert.equal((await run(["audit", "verify"], h.deps)).exitCode, 0);
+});
+
+test("restore: a COMMIT that fails after trust.json was written, with no prior trust, leaves no trusted destinations", async () => {
+  const { h, paths } = setup();
+  await seedLocal(h, 2);
+  assert.equal(h.trust, null);
+  const before = h.deps.openAudit();
+  const rowsBefore = before.list({ limit: 10 });
+  before.close();
+  const triggersBefore = triggerNames(paths.auditDb);
+  let store: AuditStore | undefined;
+  h.deps.openAudit = () => (store = openAuditStore(paths.auditDb));
+  const realWrite = h.deps.writeTrust;
+  let first = true;
+  h.deps.writeTrust = async (file) => {
+    await realWrite(file);
+    if (first) {
+      first = false;
+      // The backup's trust is now written; closing the connection makes the COMMIT that follows fail.
+      store!.close();
+    }
+  };
+  const out = await restoreFrom(h, makeArchive(3));
+  h.deps.openAudit = () => openAuditStore(paths.auditDb);
+  assert.equal(out.exitCode, 1);
+  assert.match(out.body.error.message, /not open|closed/i);
+  assert.doesNotMatch(out.body.error.message, /could not be rolled back/);
+  const list = await run(["trust", "list"], h.deps);
+  const listed = parse(list.stdout);
+  assert.equal(listed.valid, true);
+  assert.deepEqual(listed.destinations, []);
+  const after = h.deps.openAudit();
+  assert.deepEqual(after.list({ limit: 10 }), rowsBefore);
+  after.close();
+  assert.deepEqual(triggerNames(paths.auditDb), triggersBefore);
 });
