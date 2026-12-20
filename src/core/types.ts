@@ -1,6 +1,7 @@
 import type { AuditStore, Mirror } from "../audit/types.ts";
 import type { HumanChannel } from "../gate/dialog.ts";
-import { DIALOG_LINE_LIMIT, MAX_WRITES_PER_DIALOG, type LangSource } from "../gate/messages.ts";
+import type { LangSource } from "../gate/messages.ts";
+import { DIALOG_LINE_LIMIT, MAX_WRITES_PER_DIALOG } from "./limits.ts";
 import type { Exec, SpawnInherited } from "../platform/exec.ts";
 import type { FileIo } from "../platform/files.ts";
 import type { Keychain } from "../platform/keychain.ts";

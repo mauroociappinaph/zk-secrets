@@ -1284,8 +1284,9 @@ async function dbCredential(deps: Deps, sub: string | undefined, name: string | 
     errorCode,
     ...(all ? { approval: "dialog" as const } : {}),
   });
-  const revokeDialog = (await resolveMessages(deps.lang)).revokeDatabaseCredentials({ name, engine, database: source.database, host: source.host });
-  if (all && !(await deps.human.approve(revokeDialog.title, revokeDialog.lines))) {
+  // The language is looked up only when the sweep asks (--all).
+  const revokeDialog = all ? (await resolveMessages(deps.lang)).revokeDatabaseCredentials({ name, engine, database: source.database, host: source.host }) : null;
+  if (revokeDialog && !(await deps.human.approve(revokeDialog.title, revokeDialog.lines))) {
     let anchorError: { anchorError?: string } = {};
     let auditError: { code: string; message: string } | undefined;
     let store: AuditStore | undefined;
@@ -1444,21 +1445,23 @@ async function writeOperations(
   // A value read from the clipboard (directly or through a template/public key) always asks:
   // trust never lets clipboard content reach a destination without the human seeing it.
   const clipboardNames = [...new Set(ops.map((op) => op.name))].filter((name) => usesClipboard(policy, name));
-  const dialog = await approvalDialog(deps, policy, ops, new Set(newKeys), clipboardNames, opts.rotate);
-  const lines = dialog.lines;
-  if (lines.length > MAX_LINES || lines.some((line) => line.length > MAX_DIALOG_LINE) || lines.join("\n").length > MAX_DIALOG_TEXT) {
-    return json(EXIT_USAGE, {
-      ok: false,
-      error: { code: "dialog_too_long", message: "the approval text is too long for one dialog; narrow with --only or --target" },
-    });
+  // Every destination already trusted: no dialog (unless the command always asks or the clipboard is read).
+  // Otherwise the human sees every write. No dialog also means no language lookup.
+  const approval: ApprovalMode = newKeys.length === 0 && !opts.alwaysAsk && clipboardNames.length === 0 ? "trusted" : "dialog";
+  const dialog = approval === "trusted" ? null : await approvalDialog(deps, policy, ops, new Set(newKeys), clipboardNames, opts.rotate);
+  if (dialog) {
+    const lines = dialog.lines;
+    if (lines.length > MAX_LINES || lines.some((line) => line.length > MAX_DIALOG_LINE) || lines.join("\n").length > MAX_DIALOG_TEXT) {
+      return json(EXIT_USAGE, {
+        ok: false,
+        error: { code: "dialog_too_long", message: "the approval text is too long for one dialog; narrow with --only or --target" },
+      });
+    }
   }
   const trustReport = trustState.valid ? {} : { trust: "invalid" as const };
 
   const agent = opts.agent;
   const extra = opts.extra;
-  // Every destination already trusted: no dialog (unless the command always asks or the clipboard is read).
-  // Otherwise the human sees every write.
-  const approval: ApprovalMode = newKeys.length === 0 && !opts.alwaysAsk && clipboardNames.length === 0 ? "trusted" : "dialog";
   const store = deps.openAudit();
   const results: OperationResult[] = [];
   try {
@@ -1466,7 +1469,7 @@ async function writeOperations(
     const record = (op: Operation, result: OperationResult["result"], extra: { version?: string; errorCode?: string }) =>
       appendOperation(deps, store, ctx, op, result, extra, approval);
 
-    const decision = approval === "trusted" ? "once" : await deps.human.approveWithTrust(dialog.title, lines);
+    const decision = dialog === null ? "once" : await deps.human.approveWithTrust(dialog.title, dialog.lines);
     if (decision === "deny") {
       for (const op of ops) {
         const entry = record(op, "denied", { errorCode: "not_approved" });

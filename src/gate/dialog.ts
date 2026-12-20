@@ -1,6 +1,7 @@
 import { SecretBuffer } from "../secret/secret-buffer.ts";
 import type { Exec } from "../platform/exec.ts";
-import { MAX_DIALOG_LINES, messagesFor, type Buttons, resolveLang, type LangSource } from "./messages.ts";
+import { MAX_DIALOG_LINES } from "../core/limits.ts";
+import { messagesFor, type Buttons, resolveLang, type LangSource } from "./messages.ts";
 
 /** Answer of the apply dialog: "always" also trusts the new places for later applies. */
 export type TrustDecision = "deny" | "once" | "always";

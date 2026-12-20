@@ -304,7 +304,8 @@ export async function captureClipboard(deps: Deps, flags: Map<string, string>, r
     let previous: SecretBuffer | null = null;
     const exists = await deps.keychain.has(service, account);
     approval = "dialog";
-    const clipboardDialog = exists ? (await resolveMessages(deps.lang)).replaceFromClipboard(store) : (await resolveMessages(deps.lang)).storeClipboard(store);
+    const clipboardMessages = await resolveMessages(deps.lang);
+    const clipboardDialog = exists ? clipboardMessages.replaceFromClipboard(store) : clipboardMessages.storeClipboard(store);
     const approved = await deps.human.approve(clipboardDialog.title, clipboardDialog.lines);
     if (!approved) {
       const message = exists ? undefined : "storing the clipboard was not approved; the clipboard was not read";

@@ -45,6 +45,8 @@ test("sanitize: letters with accents, ñ, ¿ and ¡ stay; control, bidi, zero-wi
   assert.equal(sanitizeLine("pаypal"), "p?ypal", "a Cyrillic а is not shown as a Latin a");
   assert.equal(sanitizeLine("α中\u{1f600}"), "????");
   assert.equal(sanitizeLine("×÷©"), "???", "symbols outside the letters are not shown");
+  assert.equal(sanitizeLine("ã ç œ ß"), "ã ç œ ß", "Latin-1 letters and Œ œ stay");
+  assert.equal(sanitizeLine("ł ő ș ı ń ž"), "? ? ? ? ? ?", "letters outside Latin-1 (Polish, Hungarian, Romanian, Czech) are shown as ? on purpose");
 });
 
 /** Compiles `script` with the real AppleScript compiler (no dialog is shown); null where it does not exist. */
@@ -137,6 +139,38 @@ test("language: `defaults` runs only when a dialog is about to be shown, once pe
   assert.match(h.human.dialogs[0]!.title, /aprobar/, "in Spanish");
   assert.equal(await human.approve("t", ["a"]), false);
   assert.equal(defaults.calls.filter((c) => c.command === "/usr/bin/defaults").length, 1, "never looked up twice");
+});
+
+test("language: neither a sweep without --all nor an apply to trusted places looks it up; --all does", async () => {
+  const defaults = fakeExec(() => ({ stdout: Buffer.from(defaultsOutput("es")) }));
+  const sweepable = {
+    DATABASE_URL: {
+      sensitive: true,
+      source: { kind: "db-credential", database: "app", host: "db.example.com", username: "postgres", admin: { service: "db-admin", account: "app" } },
+      targets: ["gh"],
+    },
+  };
+  const policy = { version: 1, project: "p", targets: { gh: { provider: "github", repo: "acme/web" } }, variables: sweepable };
+  const h = harness({ policy, keychain: { "db-admin/app": "pw" }, approve: false });
+  h.deps.lang = memoizedLanguage(defaults.exec);
+  h.deps.dbConnect = async () => ({ query: async () => [], end: async () => undefined });
+  assert.equal((await run(["db-credential", "sweep", "DATABASE_URL"], h.deps)).exitCode, 0);
+  assert.equal(defaults.calls.length, 0, "a sweep that asks nothing needs no language");
+  assert.equal((await run(["db-credential", "sweep", "DATABASE_URL", "--all"], h.deps)).exitCode, 3);
+  assert.equal(defaults.calls.length, 1, "--all asks, so it looks the language up");
+  assert.match(h.human.dialogs[0]!.title, /aprobar/);
+
+  const trusted = harness({
+    policy: { version: 1, project: "p", targets: { gh: { provider: "github", repo: "acme/web" } }, variables: { LEVEL: { sensitive: false, value: "info", targets: ["gh"] } } },
+    decision: "always",
+  });
+  assert.equal((await run(["apply"], trusted.deps)).exitCode, 0, "first apply asks and trusts the owner");
+  const later = fakeExec(() => ({ stdout: Buffer.from(defaultsOutput("es")) }));
+  trusted.deps.lang = memoizedLanguage(later.exec);
+  const asked = trusted.human.dialogs.length;
+  assert.equal((await run(["apply"], trusted.deps)).exitCode, 0);
+  assert.equal(trusted.human.dialogs.length, asked, "no dialog for trusted places");
+  assert.equal(later.calls.length, 0, "no dialog, so no language lookup");
 });
 
 /** osacompile + osadecompile of `script` (no dialog is shown); null where the tools do not exist. */

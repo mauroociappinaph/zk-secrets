@@ -4,7 +4,8 @@ import { dirname, join } from "node:path";
 import { test } from "node:test";
 import { MAX_DIALOG_LINE, MAX_DIALOG_TEXT } from "../src/core/types.ts";
 import { MAX_LINES } from "../src/gate/dialog.ts";
-import { DIALOG_OVERHEAD_LINES, MAX_DIALOG_LINES, MAX_WRITES_PER_DIALOG, messagesFor, type Lang } from "../src/gate/messages.ts";
+import { DIALOG_OVERHEAD_LINES, MAX_DIALOG_LINES, MAX_WRITES_PER_DIALOG } from "../src/core/limits.ts";
+import { messagesFor, type Lang } from "../src/gate/messages.ts";
 import { MAX_OPERATIONS_PER_APPROVAL } from "../src/core/types.ts";
 import { run } from "../src/run.ts";
 import { CANARY, assertPlainDialog, harness, parse } from "./helpers.ts";
@@ -150,4 +151,25 @@ test("a write line over the limit is still refused as dialog_too_long and nothin
   assert.equal(out.exitCode, 2, out.stdout);
   assert.equal(parse(out.stdout).error.code, "dialog_too_long");
   assert.equal(h.human.dialogs.length, 0);
+});
+
+test("a KMS key is shown whole minus the arn:aws:kms: prefix: the same suffix in two accounts or regions reads differently", async () => {
+  const kms = (account: string, region = "us-east-1", name = "key/1234abcd-12ab-34cd-56ef-1234567890ab") => `arn:aws:kms:${region}:${account}:${name}`;
+  const keys = [kms("123456789012"), kms("999999999999"), kms("123456789012", "eu-west-1"), kms("123456789012", "us-east-1", "alias/zks"), kms("999999999999", "us-east-1", "alias/zks"), "alias/zks", "1234abcd-12ab-34cd-56ef-1234567890ab"];
+  for (const lang of LANGS) {
+    const lines = keys.map((key) => {
+      const policy = { version: 1, project: "p", targets: { ssm: { ...AWS_TARGET, kmsKeyId: key } }, variables: { S: { sensitive: true, source: { kind: "generate", format: "password" }, targets: ["ssm"] } } };
+      return { key, policy };
+    });
+    const written: string[] = [];
+    for (const { key, policy } of lines) {
+      const h = harness({ policy, approve: false, lang });
+      assert.equal((await run(["apply"], h.deps)).exitCode, 3);
+      const write = h.human.dialogs[0]!.lines.find((l) => l.startsWith("- S "))!;
+      assert.ok(write.includes(key.replace(/^arn:aws:kms:/, "")), `${key} is shown whole: ${write}`);
+      assert.ok(!write.includes("arn:aws:kms:"), "only the constant prefix is dropped");
+      written.push(write);
+    }
+    assert.equal(new Set(written).size, keys.length, `${lang}: every key reads differently`);
+  }
 });

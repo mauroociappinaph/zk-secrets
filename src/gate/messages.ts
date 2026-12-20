@@ -1,4 +1,5 @@
 import { join, resolve as resolvePath } from "node:path";
+import { DIALOG_LINE_LIMIT } from "../core/limits.ts";
 import type { Exec } from "../platform/exec.ts";
 import type { GenerateSource, Operation, SourceSpec } from "../policy/types.ts";
 import { PASSWORD_DEFAULT_LENGTH, RSA_DEFAULT_BITS, dependenciesOf } from "../policy/validate.ts";
@@ -124,18 +125,6 @@ export const UNKNOWN_PLACE = "unknown";
 const placeOf = (lang: Lang, from: string): string =>
   from === UNKNOWN_PLACE ? (lang === "es" ? "un lugar desconocido" : "an unknown place") : from;
 
-/**
- * The dialog size limits, in one place. A dialog lists at most MAX_WRITES_PER_DIALOG writes, one line each,
- * plus DIALOG_OVERHEAD_LINES: up to 2 header lines (rotate), 1 blank line and up to 2 footer lines (the
- * clipboard note and the "Always approve here" note). 20 + 5 = 25: a full rotate that reads the clipboard
- * and writes to new places still fits. A line may hold 420 characters (long paths, AWS role/key ids) and the
- * whole text 6000: past any limit zks refuses with dialog_too_long and shows nothing, it never cuts a line.
- */
-export const MAX_WRITES_PER_DIALOG = 20;
-export const DIALOG_OVERHEAD_LINES = 5;
-export const MAX_DIALOG_LINES = MAX_WRITES_PER_DIALOG + DIALOG_OVERHEAD_LINES;
-export const DIALOG_LINE_LIMIT = 420;
-
 const one = (n: number, singular: string, plural: string): string => `${n} ${n === 1 ? singular : plural}`;
 
 /** arn:aws:iam::123456789012:role/path/zks-deploy -> zks-deploy@123456789012 (anything else is shown whole). */
@@ -144,8 +133,11 @@ function shortRole(arn: string): string {
   return m ? `${m[2]}@${m[1]}` : arn;
 }
 
-/** A long key id keeps its last 8 characters: enough to tell keys apart. */
-const shortKey = (id: string): string => (id.length <= 24 ? id : `...${id.slice(-8)}`);
+/**
+ * A KMS key is shown whole: only the constant "arn:aws:kms:" prefix is dropped (region, account and key
+ * or alias name stay, because an alias name is chosen by whoever creates it). A bare key id or alias is shown as is.
+ */
+const shortKey = (id: string): string => id.replace(/^arn:aws[a-z-]*:kms:/, "");
 
 function generateText(lang: Lang, source: GenerateSource): string {
   const en = lang === "en";
