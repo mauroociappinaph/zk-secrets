@@ -1,0 +1,84 @@
+import type { AuditStore, Mirror } from "../audit/types.ts";
+import type { HumanChannel } from "../gate/dialog.ts";
+import type { Exec, SpawnInherited } from "../platform/exec.ts";
+import type { FileIo } from "../platform/files.ts";
+import type { Keychain } from "../platform/keychain.ts";
+import type { PermissionFix } from "../platform/permissions.ts";
+import type { ToolPaths } from "../platform/tools.ts";
+import type { TrustFile } from "../policy/trust.ts";
+import type { Provider } from "../policy/types.ts";
+import type { TokenBucketRateLimiter } from "../rate-limit/rate-limiter.ts";
+import type { AwsClientFactory, Sink } from "../sinks/types.ts";
+import type { DbConnect } from "../sources/db-credential.ts";
+
+// Shared types and constants of the command layer. A leaf module: it imports nothing from run.ts,
+// mcp/ or services/, so none of them can form an import cycle through it.
+
+export const EXIT_OK = 0;
+export const EXIT_FAILED = 1;
+export const EXIT_USAGE = 2;
+export const EXIT_DENIED = 3;
+
+/** One dialog must show every write in full; larger applies are refused, never truncated. */
+export const MAX_OPERATIONS_PER_APPROVAL = 20;
+export const MAX_DIALOG_LINE = 300;
+export const MAX_DIALOG_TEXT = 6000;
+
+export const TOKEN_ACCOUNTS = ["vercel", "railway", "supabase", "netlify", "sheets-hmac"] as const;
+export type TokenAccount = (typeof TOKEN_ACCOUNTS)[number];
+/** The zks token accounts `auth set|delete` and `capture read` take, as their refusals name them. */
+export const TOKEN_ACCOUNTS_TEXT = `${TOKEN_ACCOUNTS.join(", ")}, or a cPanel token account cpanel_<user>_<host>[_<port>]`;
+
+export interface ZksConfig {
+  sheets?: { webhookUrl?: string };
+  /** ego-browser profile for `zks capture --isolated`; never the default profile. */
+  capture?: { profileId?: string };
+}
+
+export interface Deps {
+  /** Opens a database connection for db-credential; tests inject a fake. */
+  dbConnect?: DbConnect;
+  version: string;
+  cwd: string;
+  user: string;
+  agentId: string;
+  now(): Date;
+  exec: Exec;
+  /** Absolute paths of ego-browser, gh and op (tools.json of the install); never a PATH lookup. */
+  tools: ToolPaths;
+  keychain: Keychain;
+  human: HumanChannel;
+  fetch: typeof fetch;
+  aws: AwsClientFactory;
+  sinks: Record<Provider, Sink>;
+  openAudit(): AuditStore;
+  rateLimiter: TokenBucketRateLimiter;
+  mirror: Mirror;
+  readFile(path: string): Promise<Buffer>;
+  /** Writes a file only if it does not exist yet. */
+  createFile(path: string, data: string): Promise<boolean>;
+  readConfig(): Promise<ZksConfig>;
+  writeConfig(config: ZksConfig): Promise<void>;
+  /** ~/.config/zks/trust.json as stored, or null when it does not exist; verified by policy/trust.ts. */
+  readTrust(): Promise<TrustFile | null>;
+  writeTrust(file: TrustFile): Promise<void>;
+  doctor(): Promise<Record<string, unknown>>;
+  /** `zks doctor --fix`: directory and file modes of ~/.config/zks and ~/.local/state/zks only. */
+  fixPermissions(): Promise<PermissionFix>;
+  /** `zks run`: starts the approved command with inherited stdio and childEnv plus the injected values. */
+  spawnInherited: SpawnInherited;
+  randomBytes?: (size: number) => Buffer;
+  /** The real home directory (from the OS user database): `zks capture file` allows ~/Downloads. */
+  home: string;
+  /** `zks capture file`: lstat, realpath, no-follow read and unlink. */
+  fileIo: FileIo;
+  /** `zks where`: most files read (default WHERE_MAX_FILES); tests lower it. */
+  whereMaxFiles?: number;
+}
+
+export interface RunOutput {
+  exitCode: number;
+  stdout: string;
+}
+
+export class UsageError extends Error {}
