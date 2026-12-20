@@ -326,7 +326,7 @@ test("S12 S1 S5: apply to compose resolves dir against cwd, asks for the new des
 
   const out = await run(["apply"], h.deps);
   assert.equal(out.exitCode, 0, out.stdout);
-  assert.ok(h.human.approvals[0]!.some((line) => line.includes(`compose file ${dir}/API_KEY`) && line.includes("[NEW destination]")));
+  assert.ok(h.human.approvals[0]!.some((line) => line.includes(`Compose secret file ${dir}/API_KEY (plain text)`) && line.includes("[NEW place]")));
   assert.equal(readFileSync(join(dir, "API_KEY"), "utf8"), CANARY);
   assert.ok(!out.stdout.includes(CANARY));
   assert.ok(!(await auditBytes(h.auditDb)).includes(CANARY));

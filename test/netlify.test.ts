@@ -148,7 +148,7 @@ test("S11 S1 S5: apply to Netlify asks for a new destination and keeps the value
   const out = await run(["apply"], h.deps);
   assert.equal(out.exitCode, 0, out.stdout);
   assert.equal(h.human.approvals.length, 1);
-  assert.ok(h.human.approvals[0]!.some((line) => line.includes("netlify account acme-team site 5f1c2d3e context production") && line.includes("[NEW destination]")));
+  assert.ok(h.human.approvals[0]!.some((line) => line.includes("Netlify account acme-team (site 5f1c2d3e, context production)") && line.includes("[NEW place]")));
   assert.equal(parse(out.stdout).results[0].result, "applied");
   assert.ok(!out.stdout.includes(CANARY));
   assert.ok(!h.human.approvals.flat().join("\n").includes(CANARY));

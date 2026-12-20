@@ -295,7 +295,7 @@ test("S6: a prompt referenced by a template and written itself asks only once", 
     prompt: `${CANARY} &x`,
   });
   const out = await applyOk(h);
-  assert.deepEqual(h.human.prompts, ["Value for B"]);
+  assert.deepEqual(h.human.prompts, ["Type the value for B. It is hidden and the agent never sees it."]);
   assert.equal(written(h).get("prj_1/A")!.value, `${CANARY} &x-${encodeURIComponent(`${CANARY} &x`)}`);
   await assertNotLeaked(h, out.stdout, [CANARY]);
 });
@@ -373,7 +373,7 @@ test("S6: describe and the approval dialog show the template source without valu
   const h = harness({ policy: policyWith(dbVariables), keychain: tokens });
   await applyOk(h);
   const line = h.human.approvals[0]!.find((l) => l.startsWith("- DATABASE_URL"));
-  assert.equal(line, "- DATABASE_URL -> vercel project prj_2 env production [secret; template(DB_USER, DB_PASSWORD, DB_HOST)] (target v2) [NEW destination]");
+  assert.equal(line, "- DATABASE_URL (secret) -> Vercel project prj_2 (production); value: built from DB_USER, DB_PASSWORD, DB_HOST [NEW place]");
 });
 
 test("S5/S6: the resolver zeroes every value it resolved, dependencies included", async () => {

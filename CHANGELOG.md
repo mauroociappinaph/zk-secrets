@@ -7,6 +7,23 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [3.3.0] - 2026-12-20
+
+### Changed
+- **Plain-language approval dialogs, in the language of your Mac.** Spanish when macOS prefers Spanish, otherwise English. Every approval, confirmation and hidden-value prompt now says in plain words what zks wants to do, where, with which secret name (never its value), what is risky, and what to press.
+- **New button names:**
+  - English: Deny / Approve / Approve this time / Always approve here.
+  - Spanish: Rechazar / Aprobar / Aprobar solo esta vez / Aprobar siempre aquí.
+- **"Always approve here"** names exactly what becomes trusted for each kind of place. It also says that rotations and clipboard reads still ask, and how to undo it (`zks trust list`, then `zks trust remove <key>`).
+- **Compact write lines.** Each write is one line that keeps the service, the place, the environment, the role (`name@account`) and the full KMS key identity. The per-line cap is now 420 characters (was 300), and the 25-line cap is derived from 20 writes plus 5 lines of header and notes.
+- **A dialog over the caps** reports `dialog_too_long`; it used to be a silent denial. An apply whose destinations are all already trusted shows no dialog, so the caps do not apply to it.
+- **Characters shown in dialogs.** The accented letters of Spanish, French, German and Portuguese, `¿` and `¡` are now kept. Control, direction and zero-width characters, look-alike letters and letters outside Latin-1 still show as `?`, as look-alike protection.
+- **README:** a new section, "What the approval dialogs say", with English and Spanish examples and what to choose.
+
+### Security
+- osascript dialogs return fixed ASCII tokens instead of the clicked label, so no label text in any language can be mistaken for an approval. 32 hostile payloads compile in both languages with only their string literals changing.
+- The macOS language is read only when a dialog is about to be shown, with no shell (`/usr/bin/defaults`). Any failure falls back to English.
+
 ## [3.2.1] - 2026-12-20
 
 The 3.2.1 rows of the Release plan in RELEASE_POLICY.md.

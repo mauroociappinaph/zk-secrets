@@ -172,7 +172,7 @@ function changingClipboardExec(reads: string[]) {
 
 const promptPolicy = { ...githubPolicy, variables: { OTHER: { sensitive: true, source: { kind: "prompt" }, targets: ["gh"] } } };
 
-/** A harness whose GitHub owner acme is already trusted ("Always allow" on a first apply without the clipboard). */
+/** A harness whose GitHub owner acme is already trusted ("Always approve here" on a first apply without the clipboard). */
 async function trustedHarness(policy: unknown) {
   const h = harness({ policy: promptPolicy, prompt: "typed-value", decision: "always", exec: clipboardExec(CANARY) });
   const first = await run(["apply"], h.deps);
@@ -188,7 +188,7 @@ test("S5: a clipboard value always opens the dialog, even for a trusted destinat
   assert.equal(out.exitCode, 0, out.stdout);
   assert.equal(parse(out.stdout).approval, "dialog");
   assert.equal(h.human.approvals.length, 2);
-  assert.ok(h.human.approvals[1]!.includes("Reads the clipboard: API_KEY"), h.human.approvals[1]!.join("\n"));
+  assert.ok(h.human.approvals[1]!.includes("This reads the clipboard: API_KEY."), h.human.approvals[1]!.join("\n"));
   assert.equal(parse(out.stdout).clipboardCleared, true);
 });
 
@@ -222,7 +222,7 @@ test("S5: a template that uses a clipboard value also always asks", async () => 
   assert.equal(out.exitCode, 0, out.stdout);
   assert.equal(parse(out.stdout).approval, "dialog");
   assert.equal(h.human.approvals.length, 2);
-  assert.ok(h.human.approvals[1]!.includes("Reads the clipboard: URL"), h.human.approvals[1]!.join("\n"));
+  assert.ok(h.human.approvals[1]!.includes("This reads the clipboard: URL."), h.human.approvals[1]!.join("\n"));
   const put = h.fetch.calls.filter((c) => c.init.method === "PUT").at(-1)!;
   assert.equal(put.url, "https://api.github.com/repos/acme/web/actions/secrets/URL");
   assert.equal(openSealed(JSON.parse(put.body).encrypted_value), `https://u:${CANARY}@db`);
@@ -329,7 +329,7 @@ test("S3: zks run reads a clipboard variable only after approval and clears the 
   assert.equal(out.exitCode, 0, out.stdout);
   assert.equal(out.stdout, "");
   assert.deepEqual(beforeApproval, [[]], "nothing read before the dialog");
-  assert.ok(h.human.approvals[0]!.some((l) => l.includes("API_KEY") && l.includes("the clipboard (cleared once used, if unchanged)")));
+  assert.ok(h.human.approvals[0]!.some((l) => l.includes("API_KEY") && l.includes("from the clipboard (cleared afterwards)")));
   assert.deepEqual(h.exec.calls.map((c) => c.command), [PBPASTE, PBPASTE, PBCOPY], "read, re-read, cleared");
   assert.equal(spawned.length, 1);
   assert.equal(spawned[0]!.env.API_KEY, CANARY);
@@ -374,7 +374,7 @@ test("S3: rotating a generated value whose derived variable reads the clipboard 
   assert.equal(body.approval, "dialog");
   assert.deepEqual(body.dependents, ["URL"]);
   assert.equal(h.human.approvals.length, 2, "the trusted destination still gets the dialog");
-  assert.ok(h.human.approvals[1]!.includes("Reads the clipboard: URL"), h.human.approvals[1]!.join("\n"));
+  assert.ok(h.human.approvals[1]!.includes("This reads the clipboard: URL."), h.human.approvals[1]!.join("\n"));
   assert.equal(body.clipboardCleared, true);
   assert.ok(!out.stdout.includes(CANARY));
 });

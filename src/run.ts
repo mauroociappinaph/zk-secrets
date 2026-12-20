@@ -11,6 +11,7 @@ import type {
   WrittenDestination,
 } from "./audit/types.ts";
 import { MAX_LINES, sanitizeLine } from "./gate/dialog.ts";
+import { resolveMessages, type ConfigChange, type Dialog } from "./gate/messages.ts";
 import { SAFE_PATH, resolveExecutable, type SpawnedChild } from "./platform/exec.ts";
 import { zksPaths } from "./platform/paths.ts";
 import { ZKS_KEYCHAIN_SERVICE } from "./platform/keychain.ts";
@@ -82,10 +83,6 @@ export {
   type TokenAccount,
   type ZksConfig,
 };
-
-const NEW_DESTINATION = "[NEW destination]";
-const ALWAYS_ALLOW_NOTE =
-  "Always allow: trust every [NEW destination] (whole GitHub owner, Vercel team, AWS profile+role+region or project) for all projects.";
 
 
 interface OperationResult {
@@ -349,18 +346,30 @@ function describeOperation(op: Operation, cwd: string): Record<string, unknown> 
   };
 }
 
-/** Every write in full; writes to a destination that is not trusted yet end with [NEW destination]. */
-function approvalLines(policy: Policy, ops: Operation[], cwd: string, newKeys: Set<string>, header: string[] = []): string[] {
-  const lines = [...header, `Project: ${policy.project}`, `Write ${ops.length} value(s):`, ""];
-  for (const op of ops) {
-    lines.push(
-      `- ${op.name} -> ${describeDestination(op)} ` +
-        `[${op.variable.sensitive ? "secret" : "plain"}; ${describeSource(op.variable.source, cwd)}] (target ${op.targetKey})` +
-        (newKeys.has(trustKeyOf(op)) ? ` ${NEW_DESTINATION}` : ""),
-    );
-  }
-  if (newKeys.size > 0) lines.push("", ALWAYS_ALLOW_NOTE);
-  return lines;
+/** Every write in full, in plain words; writes to a place that is not trusted yet are marked NEW. */
+async function approvalDialog(
+  deps: Deps,
+  policy: Policy,
+  ops: Operation[],
+  newKeys: Set<string>,
+  clipboard: string[],
+  rotate?: { name: string; rebuilt: string[] },
+): Promise<Dialog> {
+  const m = await resolveMessages(deps.lang);
+  return m.writes({
+    project: policy.project,
+    writes: ops.map((op) => ({
+      name: op.name,
+      secret: op.variable.sensitive,
+      destination: m.destination(op),
+      source: m.source(op.variable.source, deps.cwd),
+      isNew: newKeys.has(trustKeyOf(op)),
+    })),
+    rotate,
+    clipboard,
+    // One operation per new place: the note under the writes says what "Always approve here" trusts for each.
+    newPlaces: [...new Map(ops.filter((op) => newKeys.has(trustKeyOf(op))).map((op) => [trustKeyOf(op), op])).values()],
+  });
 }
 
 function trustIo(deps: Deps): TrustIo {
@@ -492,7 +501,7 @@ function notFixable(fix: PermissionFix, report: Record<string, unknown>): NotFix
     if (status === "changed") out.push({ check: `tools.pins.${tool}`, status, command: reinstall });
   }
   if (field(report, "trust") === "invalid") {
-    out.push({ check: "trust", status: "invalid", command: "zks trust list, then choose Always allow in the next apply to sign trust.json again" });
+    out.push({ check: "trust", status: "invalid", command: "zks trust list, then choose \"Always approve here\" in the next apply to sign trust.json again" });
   }
   if (field(field(report, "audit"), "ok") === false) out.push({ check: "audit", status: "broken", command: "zks audit verify" });
   const tokens = field(report, "tokens");
@@ -516,8 +525,6 @@ async function apply(deps: Deps, flags: Map<string, string>, redactor: Redactor)
     agent: flags.get("--agent") ?? deps.agentId,
     action: "set",
     alwaysAsk: false,
-    title: "zks: approve secret changes",
-    header: [],
     extra: {},
   });
 }
@@ -605,12 +612,7 @@ async function rotate(deps: Deps, name: string | undefined, flags: Map<string, s
     agent,
     action: "rotate",
     alwaysAsk: true,
-    title: "zks: approve secret rotation",
-    header: [
-      `Rotate ${name}: a NEW value replaces the current one${written.length > 0 ? `; derived ${written.join(", ")} rewritten with it` : ""}.`,
-      "The old value is not revoked anywhere.",
-      "",
-    ],
+    rotate: { name, rebuilt: written },
     extra: { rotated: name, dependents: written },
   });
 }
@@ -778,18 +780,15 @@ async function runCommand(
     });
   }
 
-  const lines = [
-    `Project: ${policy.project}`,
-    `Run a command with ${names.length} value(s) in its environment:`,
-    `Command: ${executable}`,
-    "Arguments:",
-    shownArguments,
-    `Directory: ${deps.cwd}`,
-    "Variables:",
-    ...names.map((n) => `- ${n} [${spec(n).sensitive ? "secret" : "plain"}; ${describeSource(spec(n).source, deps.cwd)}]`),
-    "",
-    "The command and every process it starts can read these values. zks asks on every run.",
-  ];
+  const runMessages = (await resolveMessages(deps.lang));
+  const dialog = runMessages.run({
+    project: policy.project,
+    command: executable,
+    args: shownArguments,
+    dir: deps.cwd,
+    variables: names.map((n) => ({ name: n, secret: spec(n).sensitive, source: runMessages.source(spec(n).source, deps.cwd) })),
+  });
+  const lines = dialog.lines;
   if (lines.length > MAX_LINES) {
     return json(EXIT_USAGE, {
       ok: false,
@@ -833,7 +832,7 @@ async function runCommand(
     };
 
     // Approve before resolving: a denied run never reads a secret.
-    if (!(await deps.human.approve("zks: approve a command with secrets", lines))) {
+    if (!(await deps.human.approve(dialog.title, lines))) {
       for (const name of names) record(name, "denied", "not_approved");
       return await finish(EXIT_DENIED, { code: "not_approved", message: "denied or no answer in the approval dialog" });
     }
@@ -846,6 +845,7 @@ async function runCommand(
         tools: deps.tools,
         keychain: deps.keychain,
         human: deps.human,
+        lang: deps.lang,
         cwd: deps.cwd,
         readFile: deps.readFile,
         dbConnect: deps.dbConnect,
@@ -1284,13 +1284,9 @@ async function dbCredential(deps: Deps, sub: string | undefined, name: string | 
     errorCode,
     ...(all ? { approval: "dialog" as const } : {}),
   });
-  if (
-    all &&
-    !(await deps.human.approve("zks: revoke database credentials", [
-      `Drop every user zks created for ${name} (${engine} ${source.database} on ${source.host}), expired or not.`,
-      "Apps still using one of them lose access now.",
-    ]))
-  ) {
+  // The language is looked up only when the sweep asks (--all).
+  const revokeDialog = all ? (await resolveMessages(deps.lang)).revokeDatabaseCredentials({ name, engine, database: source.database, host: source.host }) : null;
+  if (revokeDialog && !(await deps.human.approve(revokeDialog.title, revokeDialog.lines))) {
     let anchorError: { anchorError?: string } = {};
     let auditError: { code: string; message: string } | undefined;
     let store: AuditStore | undefined;
@@ -1419,9 +1415,8 @@ interface WriteOptions {
   action: "set" | "rotate";
   /** Show the dialog even when every destination is trusted. */
   alwaysAsk: boolean;
-  title: string;
-  /** Lines shown above the writes in the dialog. */
-  header: string[];
+  /** Set for `zks rotate`: the dialog says a NEW value replaces the current one and names the values rebuilt from it. */
+  rotate?: { name: string; rebuilt: string[] };
   /** Fields added to the JSON output. */
   extra: Record<string, unknown>;
 }
@@ -1450,21 +1445,23 @@ async function writeOperations(
   // A value read from the clipboard (directly or through a template/public key) always asks:
   // trust never lets clipboard content reach a destination without the human seeing it.
   const clipboardNames = [...new Set(ops.map((op) => op.name))].filter((name) => usesClipboard(policy, name));
-  const header = clipboardNames.length > 0 ? [...opts.header, `Reads the clipboard: ${clipboardNames.join(", ")}`] : opts.header;
-  const lines = approvalLines(policy, ops, deps.cwd, new Set(newKeys), header);
-  if (lines.some((line) => line.length > MAX_DIALOG_LINE) || lines.join("\n").length > MAX_DIALOG_TEXT) {
-    return json(EXIT_USAGE, {
-      ok: false,
-      error: { code: "dialog_too_long", message: "the approval text is too long for one dialog; narrow with --only or --target" },
-    });
+  // Every destination already trusted: no dialog (unless the command always asks or the clipboard is read).
+  // Otherwise the human sees every write. No dialog also means no language lookup.
+  const approval: ApprovalMode = newKeys.length === 0 && !opts.alwaysAsk && clipboardNames.length === 0 ? "trusted" : "dialog";
+  const dialog = approval === "trusted" ? null : await approvalDialog(deps, policy, ops, new Set(newKeys), clipboardNames, opts.rotate);
+  if (dialog) {
+    const lines = dialog.lines;
+    if (lines.length > MAX_LINES || lines.some((line) => line.length > MAX_DIALOG_LINE) || lines.join("\n").length > MAX_DIALOG_TEXT) {
+      return json(EXIT_USAGE, {
+        ok: false,
+        error: { code: "dialog_too_long", message: "the approval text is too long for one dialog; narrow with --only or --target" },
+      });
+    }
   }
   const trustReport = trustState.valid ? {} : { trust: "invalid" as const };
 
   const agent = opts.agent;
   const extra = opts.extra;
-  // Every destination already trusted: no dialog (unless the command always asks or the clipboard is read).
-  // Otherwise the human sees every write.
-  const approval: ApprovalMode = newKeys.length === 0 && !opts.alwaysAsk && clipboardNames.length === 0 ? "trusted" : "dialog";
   const store = deps.openAudit();
   const results: OperationResult[] = [];
   try {
@@ -1472,7 +1469,7 @@ async function writeOperations(
     const record = (op: Operation, result: OperationResult["result"], extra: { version?: string; errorCode?: string }) =>
       appendOperation(deps, store, ctx, op, result, extra, approval);
 
-    const decision = approval === "trusted" ? "once" : await deps.human.approveWithTrust(opts.title, lines);
+    const decision = dialog === null ? "once" : await deps.human.approveWithTrust(dialog.title, dialog.lines);
     if (decision === "deny") {
       for (const op of ops) {
         const entry = record(op, "denied", { errorCode: "not_approved" });
@@ -1512,6 +1509,7 @@ async function writeOperations(
         tools: deps.tools,
         keychain: deps.keychain,
         human: deps.human,
+        lang: deps.lang,
         cwd: deps.cwd,
         readFile: deps.readFile,
         dbConnect: deps.dbConnect,
@@ -1745,7 +1743,8 @@ async function auth(deps: Deps, sub: string | undefined, arg: string | undefined
     }
     case "set": {
       const account = parseAccount(arg);
-      const value = await deps.human.promptSecret("zks: store token", `Paste the ${account} token. It goes straight to the macOS Keychain.`);
+      const prompt = (await resolveMessages(deps.lang)).promptToken(account);
+      const value = await deps.human.promptSecret(prompt.title, prompt.lines.join("\n"));
       if (!value) return json(EXIT_DENIED, { ok: false, error: { code: "cancelled", message: "no token entered" } });
       try {
         await deps.keychain.set(ZKS_KEYCHAIN_SERVICE, account, value);
@@ -1756,7 +1755,8 @@ async function auth(deps: Deps, sub: string | undefined, arg: string | undefined
     }
     case "delete": {
       const account = parseAccount(arg);
-      const approved = await deps.human.approve("zks: delete token", [`Delete the ${account} token from the Keychain?`]);
+      const confirm = (await resolveMessages(deps.lang)).deleteToken(account);
+      const approved = await deps.human.approve(confirm.title, confirm.lines);
       if (!approved) return json(EXIT_DENIED, { ok: false, error: { code: "not_approved", message: "deletion not approved" } });
       const removed = await deps.keychain.remove(ZKS_KEYCHAIN_SERVICE, account);
       return json(EXIT_OK, { ok: true, removed });
@@ -1775,9 +1775,9 @@ function shownText(value: string, max = 60): string {
 }
 
 /** Distinct values, sanitized, at most `limit` shown. */
-function summarize(values: string[], limit: number): string {
+function summarize(values: string[], limit: number, andMore: (n: number) => string): string {
   const distinct = [...new Set(values.map((v) => shownText(v)))];
-  return distinct.slice(0, limit).join(", ") + (distinct.length > limit ? ` and ${distinct.length - limit} more` : "");
+  return distinct.slice(0, limit).join(", ") + (distinct.length > limit ? ` ${andMore(distinct.length - limit)}` : "");
 }
 const IMPORT_TEXT_FIELDS = [
   "auditId", "ts", "actorHuman", "actorAgent", "project", "provider", "target", "environment",
@@ -1923,16 +1923,18 @@ async function audit(deps: Deps, sub: string | undefined, flags: Map<string, str
         if (project && records.some((r) => r.project !== project)) {
           throw new UsageError("import: --project given but the file holds records of other projects");
         }
-        const lines = [
-          `Append ${records.length} audit record(s) from a file to the local audit log?`,
-          `Projects: ${summarize(records.map((r) => r.project), 5)}`,
-          `Actors: ${summarize(records.map((r) => `${r.actorHuman}/${r.actorAgent}`), 5)}`,
-          `From ${shownText(records.map((r) => r.ts).sort()[0]!)} to ${shownText(records.map((r) => r.ts).sort().at(-1)!)}`,
-          `Actions: ${summarize(records.map((r) => r.action), 5)}`,
-          `Approval claimed: ${summarize(records.map((r) => r.approval || "none"), 3)}`,
-          "The records form a valid hash chain that continues the local log.",
-        ];
-        const approved = await deps.human.approve("zks: import audit records", lines);
+        const importMessages = (await resolveMessages(deps.lang));
+        const more = importMessages.andMore;
+        const dialog = importMessages.importAudit({
+          count: records.length,
+          projects: summarize(records.map((r) => r.project), 5, more),
+          actors: summarize(records.map((r) => `${r.actorHuman}/${r.actorAgent}`), 5, more),
+          from: shownText(records.map((r) => r.ts).sort()[0]!),
+          to: shownText(records.map((r) => r.ts).sort().at(-1)!),
+          actions: summarize(records.map((r) => r.action), 5, more),
+          approvals: summarize(records.map((r) => r.approval || "none"), 3, more),
+        });
+        const approved = await deps.human.approve(dialog.title, dialog.lines);
         if (!approved) {
           store.append(auditMeta(deps, "import", "denied", `${records.length} records`, "not_approved"));
           const anchorError = await saveAnchor(deps, store);
@@ -2055,30 +2057,32 @@ async function audit(deps: Deps, sub: string | undefined, flags: Map<string, str
 
           const current = store.head();
           // Where the backup's history departs from the local log (null: one is a prefix of the other).
-          let divergence: string | null = null;
+          let divergenceAt: { record: number; lost: number; total: number } | null = null;
+          let compareFailed = false;
           try {
             const local = store.list({ limit: current.count }).reverse();
             const shared = Math.min(local.length, verified.length);
             for (let i = 0; i < shared; i++) {
               if (local[i]!.hash !== verified[i]!.hash) {
-                divergence = `WARNING: the backup's history differs from this log at record ${i + 1}; approving discards the local records from that point (${local.length - i} of ${local.length}).`;
+                divergenceAt = { record: i + 1, lost: local.length - i, total: local.length };
                 break;
               }
             }
           } catch {
-            divergence = "WARNING: the local log could not be compared with the backup; approving may discard local records.";
+            compareFailed = true;
           }
-          const lines = [
-            "Replace the local audit log, trusted destinations and audit anchor with a backup?",
-            // Warnings come first: the dialog cap must never be what drops them.
-            ...(divergence ? [divergence] : []),
-            ...(backupHead.count < current.count ? ["WARNING: the backup is OLDER than the local log; records will be lost."] : []),
-            `Backup: ${backupHead.count} audit record(s), ${trustState.destinations.length} trusted destination(s):`,
-            ...trustState.destinations.slice(0, 15).map((d) => `  ${shownText(d.key, 80)}`),
-            ...(trustState.destinations.length > 15 ? [`  and ${trustState.destinations.length - 15} more`] : []),
-            `Now: ${current.count} audit record(s).`,
-          ];
-          if (!(await deps.human.approve("zks: restore audit backup", lines))) {
+          const restoreMessages = (await resolveMessages(deps.lang));
+          const dialog = restoreMessages.restoreAudit({
+            divergenceAt,
+            compareFailed,
+            backupOlder: backupHead.count < current.count,
+            backupRecords: backupHead.count,
+            currentRecords: current.count,
+            places: trustState.destinations.slice(0, 15).map((d) => shownText(d.key, 80)),
+            morePlaces: Math.max(0, trustState.destinations.length - 15),
+            placesCount: trustState.destinations.length,
+          });
+          if (!(await deps.human.approve(dialog.title, dialog.lines))) {
             return json(EXIT_DENIED, { ok: false, error: { code: "not_approved", message: "restore not approved" } });
           }
 
@@ -2217,7 +2221,7 @@ async function config(deps: Deps, sub: string | undefined, key: string | undefin
         if (value === undefined || !CAPTURE_PROFILE.test(value)) {
           throw new UsageError("capture-profile must be an ego-browser profile id (letters, digits, space, _ . -; at most 64)");
         }
-        if (!(await deps.human.approve("zks: approve config change", [`Run isolated captures in the ego-browser profile ${value} (set capture-profile)?`]))) {
+        if (!(await approveConfig(deps, { kind: "set-capture-profile", value }))) {
           return configNotApproved();
         }
         const next = { ...current, capture: { ...current.capture, profileId: value } };
@@ -2230,7 +2234,7 @@ async function config(deps: Deps, sub: string | undefined, key: string | undefin
         );
       }
       if (!value || !SHEETS_WEBHOOK_URL.test(value)) throw new UsageError("sheets-webhook must be a deployed Apps Script URL ending in /exec");
-      if (!(await deps.human.approve("zks: approve config change", [`Mirror the audit log to ${value} (set sheets-webhook)?`]))) {
+      if (!(await approveConfig(deps, { kind: "set-sheets-webhook", value }))) {
         return configNotApproved();
       }
       const next = { ...current, sheets: { ...current.sheets, webhookUrl: value } };
@@ -2239,7 +2243,7 @@ async function config(deps: Deps, sub: string | undefined, key: string | undefin
     }
     case "unset": {
       if (key === "capture-profile") {
-        if (!(await deps.human.approve("zks: approve config change", ["Stop isolated captures (unset capture-profile)?"]))) {
+        if (!(await approveConfig(deps, { kind: "unset-capture-profile" }))) {
           return configNotApproved();
         }
         const next = { ...current, capture: {} };
@@ -2247,7 +2251,7 @@ async function config(deps: Deps, sub: string | undefined, key: string | undefin
         return json(EXIT_OK, { ok: true, config: next });
       }
       if (key !== "sheets-webhook") throw new UsageError("usage: zks config unset sheets-webhook | zks config unset capture-profile");
-      if (!(await deps.human.approve("zks: approve config change", ["Stop mirroring the audit log to Google Sheets (unset sheets-webhook)?"]))) {
+      if (!(await approveConfig(deps, { kind: "unset-sheets-webhook" }))) {
         return configNotApproved();
       }
       const next = { ...current, sheets: {} };
@@ -2260,6 +2264,11 @@ async function config(deps: Deps, sub: string | undefined, key: string | undefin
           "zks config unset sheets-webhook | zks config unset capture-profile",
       );
   }
+}
+
+async function approveConfig(deps: Deps, change: ConfigChange): Promise<boolean> {
+  const dialog = (await resolveMessages(deps.lang)).configChange(change);
+  return deps.human.approve(dialog.title, dialog.lines);
 }
 
 function configNotApproved(): RunOutput {

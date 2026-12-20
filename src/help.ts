@@ -2,8 +2,8 @@ export const HELP_TEXT = `zks - zero-knowledge secrets and env vars for Vercel, 
 
 Secret values never pass through argv, stdout, logs or the agent. zks reads them from a
 source (1Password, Keychain, hidden dialog, clipboard, generator or dotenv file) and writes them straight
-to the provider after you approve a native dialog (Deny / Approve once / Always allow); writes to
-a destination you chose "Always allow" for skip the dialog. Output is JSON with metadata only.
+to the provider after you approve a native dialog (Deny / Approve this time / Always approve here;
+in Spanish on a Mac set to Spanish); writes to a place you chose "Always approve here" for skip the dialog. Output is JSON with metadata only.
 
 Usage:
   zks init [--policy FILE] [--project NAME] [--detect] [--template NAME]

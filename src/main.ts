@@ -7,6 +7,7 @@ import { readAuditAnchor } from "./audit/anchor.ts";
 import { createSheetsMirror } from "./audit/mirror.ts";
 import { openAuditStore } from "./audit/store.ts";
 import { createMacDialogs } from "./gate/dialog.ts";
+import { memoizedLanguage } from "./gate/messages.ts";
 import { createExec, createSpawnInherited, isExecutableFile } from "./platform/exec.ts";
 import { createFileIo } from "./platform/files.ts";
 import { checkIntegrity, checkOwnership } from "./platform/integrity.ts";
@@ -91,6 +92,8 @@ export async function main(identity: Identity): Promise<number> {
     warn: (line) => void process.stderr.write(line),
   });
   const keychain = createKeychain(exec);
+  // The launcher runs node with a clean environment, so the language comes from the Mac's preferences, read only when a dialog is about to be shown.
+  const lang = process.platform === "darwin" ? memoizedLanguage(exec) : "en";
   const pkg = JSON.parse(await readFile(join(appRoot, "package.json"), "utf8")) as { version: string };
 
   const deps: Deps = {
@@ -102,7 +105,8 @@ export async function main(identity: Identity): Promise<number> {
     exec,
     tools,
     keychain,
-    human: createMacDialogs(exec),
+    human: createMacDialogs(exec, process.platform, lang),
+    lang,
     fetch: globalThis.fetch,
     aws: createAwsClientFactory(),
     sinks: createSinks(),

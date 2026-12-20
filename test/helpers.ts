@@ -1,3 +1,4 @@
+import assert from "node:assert/strict";
 import { mkdtempSync, rmSync } from "node:fs";
 import { readFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
@@ -5,7 +6,9 @@ import { join } from "node:path";
 import sodium from "libsodium-wrappers";
 import { openAuditStore } from "../src/audit/store.ts";
 import type { Mirror } from "../src/audit/types.ts";
-import type { HumanChannel, TrustDecision } from "../src/gate/dialog.ts";
+import { MAX_DIALOG_LINE, MAX_DIALOG_TEXT } from "../src/core/types.ts";
+import { MAX_LINES, sanitizeLine, type HumanChannel, type TrustDecision } from "../src/gate/dialog.ts";
+import type { Lang } from "../src/gate/messages.ts";
 import { createSpawnInherited, type Exec, type ExecOptions, type ExecResult } from "../src/platform/exec.ts";
 import { createFileIo } from "../src/platform/files.ts";
 import type { Keychain } from "../src/platform/keychain.ts";
@@ -150,22 +153,27 @@ export function fakeAws(respond: (call: AwsCall) => unknown = () => ({})) {
 export function fakeHuman(options: { approve?: boolean; prompt?: string | null; decision?: TrustDecision } = {}) {
   const approvals: string[][] = [];
   const prompts: string[] = [];
+  /** Every dialog in order: its kind, title and text (prompts hold their message in `lines`). */
+  const dialogs: Array<{ kind: "approve" | "approveWithTrust" | "promptSecret"; title: string; lines: string[] }> = [];
   const human: HumanChannel = {
-    async approve(_title, lines) {
+    async approve(title, lines) {
       approvals.push(lines);
+      dialogs.push({ kind: "approve", title, lines });
       return options.approve ?? true;
     },
-    async approveWithTrust(_title, lines) {
+    async approveWithTrust(title, lines) {
       approvals.push(lines);
+      dialogs.push({ kind: "approveWithTrust", title, lines });
       return options.decision ?? ((options.approve ?? true) ? "once" : "deny");
     },
-    async promptSecret(_title, message) {
+    async promptSecret(title, message) {
       prompts.push(message);
+      dialogs.push({ kind: "promptSecret", title, lines: [message] });
       const v = options.prompt === undefined ? null : options.prompt;
       return v === null ? null : SecretBuffer.fromString(v);
     },
   };
-  return { human, approvals, prompts };
+  return { human, approvals, prompts, dialogs };
 }
 
 export interface TestHarness {
@@ -192,6 +200,8 @@ export function harness(
     approve?: boolean;
     prompt?: string | null;
     decision?: TrustDecision;
+    /** Language of the dialogs; English unless a test says otherwise. */
+    lang?: Lang;
     fetch?: Parameters<typeof fakeFetch>[0];
     exec?: Parameters<typeof fakeExec>[0];
     aws?: Parameters<typeof fakeAws>[0];
@@ -236,6 +246,7 @@ export function harness(
     tools: { ...TEST_TOOLS },
     keychain: keychain.keychain,
     human: human.human,
+    lang: options.lang ?? "en",
     fetch: fetch.fetch,
     aws: aws.aws,
     sinks: createSinks(),
@@ -283,4 +294,35 @@ export async function auditBytes(auditDb: string): Promise<string> {
 
 export function parse(stdout: string): Record<string, any> {
   return JSON.parse(stdout) as Record<string, any>;
+}
+
+/** Words a non-developer does not know; no approval dialog may use them (README: "What the approval dialogs say"). */
+export const DIALOG_JARGON = [
+  "target key", "audit anchor", "trusted destination", "origin", "Keychain item", "ego-browser", "TaskSpace",
+  "derived", "rewritten", "kms", "roleArn", "skipDeploys", "sink", "anchor", "HMAC", "urlParams", "hash chain",
+  // The Spanish equivalents of the same jargon.
+  "origen", "ancla", "derivad", "reescrit", "destino de confianza", "elemento del Llavero",
+];
+
+/**
+ * What every approval dialog must satisfy in both languages: within the line caps, printable text only
+ * (sanitizing it changes nothing), no jargon, no value of a variable, and the language the Mac asked for.
+ */
+export function assertPlainDialog(dialog: { kind: string; title: string; lines: string[] }, lang: Lang, values: string[] = []): void {
+  const where = `${lang} ${dialog.kind} "${dialog.title}"`;
+  const text = `${dialog.title}\n${dialog.lines.join("\n")}`;
+  assert.ok(dialog.title.length > 0 && dialog.title.length <= MAX_DIALOG_LINE, `${where}: title`);
+  assert.ok(dialog.lines.length > 0 && dialog.lines.length <= MAX_LINES, `${where}: ${dialog.lines.length} lines`);
+  for (const line of dialog.lines) assert.ok(line.length <= MAX_DIALOG_LINE, `${where}: line of ${line.length} characters: ${line}`);
+  assert.ok(dialog.lines.join("\n").length <= MAX_DIALOG_TEXT, `${where}: too many characters`);
+  for (const line of [dialog.title, ...dialog.lines]) assert.equal(sanitizeLine(line), line, `${where}: not printable text: ${line}`);
+  for (const word of DIALOG_JARGON) {
+    const pattern = new RegExp(`(^|[^\\p{L}])${word.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")}`, "iu");
+    assert.doesNotMatch(text, pattern, `${where}: jargon "${word}"`);
+  }
+  for (const value of values) assert.ok(!text.includes(value), `${where}: a value is shown`);
+  const first = dialog.lines[0]!;
+  assert.match(first, lang === "es" ? /^(zks quiere|Escriba|Pegue)/ : /^(zks wants|Type|Paste)/, `${where}: wrong language: ${first}`);
+  assert.match(dialog.title, /^zks: /, `${where}: title`);
+  if (lang === "es") assert.doesNotMatch(dialog.title, /\b(approve|saving|running|replacing|type|save)\b/i, `${where}: English title`);
 }

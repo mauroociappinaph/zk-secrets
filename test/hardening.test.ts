@@ -103,17 +103,15 @@ test("S5: the approval dialog shows the real destination of every write", async 
 
   assert.equal(out.exitCode, 3);
   assert.deepEqual(h.human.approvals[0], [
-    "Project: hismia-web",
-    "Write 6 value(s):",
+    'zks wants to save 6 values for project "hismia-web". Values are never shown here. Approve only if you asked for this.',
+    "- STRIPE_SECRET_KEY (secret) -> Vercel project prj_1 (team team_1, production + preview, branch main); value: from the Keychain hismia/stripe [NEW place]",
+    "- STRIPE_SECRET_KEY (secret) -> AWS SSM /hismia/prod/STRIPE_SECRET_KEY (sa-east-1, role w@123456789012, profile prod, key alias/hismia); value: from the Keychain hismia/stripe [NEW place]",
+    "- STRIPE_SECRET_KEY (secret) -> AWS Secrets Manager hismia/prod/STRIPE_SECRET_KEY (sa-east-1); value: from the Keychain hismia/stripe [NEW place]",
+    "- STRIPE_SECRET_KEY (secret) -> GitHub acme/web (environment production), as secret; value: from the Keychain hismia/stripe [NEW place]",
+    "- STRIPE_SECRET_KEY (secret) -> Railway project p1 (environment e1, service s1); value: from the Keychain hismia/stripe [NEW place]",
+    "- STRIPE_SECRET_KEY (secret) -> Supabase project abcdefghijklmnopqrst; value: from the Keychain hismia/stripe [NEW place]",
     "",
-    "- STRIPE_SECRET_KEY -> vercel project prj_1 team team_1 env production+preview branch main [secret; Keychain hismia/stripe] (target vercel-prod) [NEW destination]",
-    "- STRIPE_SECRET_KEY -> aws-ssm sa-east-1 /hismia/prod/STRIPE_SECRET_KEY role arn:aws:iam::123456789012:role/w profile prod kms alias/hismia [secret; Keychain hismia/stripe] (target ssm) [NEW destination]",
-    "- STRIPE_SECRET_KEY -> aws-sm sa-east-1 hismia/prod/STRIPE_SECRET_KEY [secret; Keychain hismia/stripe] (target sm) [NEW destination]",
-    "- STRIPE_SECRET_KEY -> github acme/web env production secret [secret; Keychain hismia/stripe] (target gh) [NEW destination]",
-    "- STRIPE_SECRET_KEY -> railway project p1 env e1 service s1 [secret; Keychain hismia/stripe] (target railway) [NEW destination]",
-    "- STRIPE_SECRET_KEY -> supabase project abcdefghijklmnopqrst [secret; Keychain hismia/stripe] (target supa) [NEW destination]",
-    "",
-    "Always allow: trust every [NEW destination] (whole GitHub owner, Vercel team, AWS profile+role+region or project) for all projects.",
+    '"Always approve here" saves now and stops asking, in every project, for: each place marked NEW as a whole (Vercel team, AWS profile + role + region, GitHub owner, Railway project, Supabase project). Rotations and clipboard reads still ask. Undo: zks trust list, then zks trust remove <key>.',
   ]);
 });
 
@@ -145,14 +143,14 @@ test("S5: apply refuses more writes than one dialog can show, before any dialog 
 });
 
 test("S5: dialog lines are reduced to printable ASCII and an oversized dialog is denied", async () => {
-  const f = fakeExec(() => ({ stdout: Buffer.from("Approve\n") }));
-  await createMacDialogs(f.exec, "darwin").approve("t\u202e", ["a\u202eb", "c\nd\te", "ok é"]);
+  const f = fakeExec(() => ({ stdout: Buffer.from("approve\n") }));
+  await createMacDialogs(f.exec, "darwin").approve("t\u202e", ["a\u202eb", "c\nd\te", "ok é ¿ñ? \u200b\u0430"]);
   const script = f.calls[0]!.input;
-  assert.ok(script.includes("a?b\nc?d?e\nok ?"), script);
-  assert.ok(!/[\u202e\u00e9\t]/.test(script));
+  assert.ok(script.includes("a?b\nc?d?e\nok é ¿ñ? ??"), script);
+  assert.ok(!/[\u202e\u200b\u0430\t]/.test(script));
   assert.ok(script.includes('with title "t?"'));
 
-  const big = fakeExec(() => ({ stdout: Buffer.from("Approve\n") }));
+  const big = fakeExec(() => ({ stdout: Buffer.from("approve\n") }));
   assert.equal(await createMacDialogs(big.exec, "darwin").approve("t", Array(26).fill("x")), false);
   assert.equal(big.calls.length, 0);
 });
@@ -433,12 +431,15 @@ test("S4: config set and unset need the human's approval", async () => {
   assert.equal(unset.exitCode, 3);
   assert.deepEqual(parse(unset.stdout), { ok: false, error: { code: "not_approved", message: "config change not approved" } });
   assert.deepEqual(denied.config, { sheets: { webhookUrl: url } });
-  assert.deepEqual(denied.human.approvals[0], ["Stop mirroring the audit log to Google Sheets (unset sheets-webhook)?"]);
+  assert.deepEqual(denied.human.approvals[0], ["zks wants to stop sending a copy of its audit log to Google Sheets (setting sheets-webhook)."]);
 
   const set = await run(["config", "set", "sheets-webhook", "https://script.google.com/macros/s/xyz/exec"], denied.deps);
   assert.equal(set.exitCode, 3);
   assert.deepEqual(denied.config, { sheets: { webhookUrl: url } });
-  assert.deepEqual(denied.human.approvals[1], ["Mirror the audit log to https://script.google.com/macros/s/xyz/exec (set sheets-webhook)?"]);
+  assert.deepEqual(denied.human.approvals[1], [
+    "zks wants to send a copy of its audit log (names, places and times, never values) to this Google Sheets address: https://script.google.com/macros/s/xyz/exec",
+    'Approve only if that address is yours; otherwise choose "Deny".',
+  ]);
 
   const approved = harness();
   const ok = await run(["config", "set", "sheets-webhook", url], approved.deps);

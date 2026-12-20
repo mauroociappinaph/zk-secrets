@@ -1,6 +1,6 @@
 # zks — secrets for AI agents that never see them
 
-`zks` is a macOS CLI that writes secrets and env vars to Vercel, AWS SSM Parameter Store, AWS Secrets Manager, GitHub Actions, Railway, Supabase, Netlify, Docker Swarm, Compose secret files, local `.env` files and `.env` files of a cPanel hosting account **without the agent ever seeing a value**. The agent edits a policy file with names, targets and *sources* (1Password, Keychain, hidden dialog, generator, dotenv file). zks resolves each value itself, shows you one native approval dialog (or none, for a destination you already chose "Always allow" for), writes straight to the provider, and records metadata only in a hash-chained audit log. With `zks capture`, the agent also obtains web-issued tokens and API keys itself in ego-browser without seeing them: zks's own browser script moves the value between the page and the Keychain.
+`zks` is a macOS CLI that writes secrets and env vars to Vercel, AWS SSM Parameter Store, AWS Secrets Manager, GitHub Actions, Railway, Supabase, Netlify, Docker Swarm, Compose secret files, local `.env` files and `.env` files of a cPanel hosting account **without the agent ever seeing a value**. The agent edits a policy file with names, targets and *sources* (1Password, Keychain, hidden dialog, generator, dotenv file). zks resolves each value itself, shows you one native approval dialog (or none, for a place you already chose "Always approve here" for), writes straight to the provider, and records metadata only in a hash-chained audit log. With `zks capture`, the agent also obtains web-issued tokens and API keys itself in ego-browser without seeing them: zks's own browser script moves the value between the page and the Keychain.
 
 ## What is guaranteed, and what is not
 
@@ -8,7 +8,7 @@
 
 - Secret values never appear in zks argv, environment, stdout, stderr, temp files or the audit log. Output is JSON metadata; any echoed secret is scrubbed. File destinations (`compose`, `dotenv`) are written through a mode-600 file in the destination directory that is renamed into place: that file is the destination, and it is removed if the write fails.
 - zks rejects secret values on the command line (`--value`, `--secret`, `--token`, `--password`) and in the policy (`value` is only allowed when `sensitive: false`). Any `source` requires `sensitive: true`, so a resolved value can never go out as a readable plain variable.
-- Nothing is written to a new destination until you click **Approve once** or **Always allow** in a macOS dialog. The dialog lists every write with its real destination (Vercel project/team, AWS region/name/role/profile/KMS key, GitHub repo/environment, Railway ids, Supabase project, Netlify account/site/context, docker host and secret name, the absolute path of a Compose secret file, the absolute path of a dotenv file, the cPanel file path, server origin and account), marks writes to a destination you have not trusted yet with `[NEW destination]`, and is never truncated: at most 20 writes, 300 characters per line and 6000 in total per apply (`too_many_operations` / `dialog_too_long` otherwise). Denial, timeout or no GUI writes nothing and is audited as `denied`. See [Trusted destinations](#trusted-destinations).
+- Nothing is written to a new destination until you click **Approve this time** or **Always approve here** in a macOS dialog, written in plain words in the language of your Mac (see [What the approval dialogs say](#what-the-approval-dialogs-say)). The dialog lists every write with its real destination (Vercel project/team, AWS region/name/role/profile/encryption key, GitHub repo/environment, Railway ids, Supabase project, Netlify account/site/context, docker host and secret name, the absolute path of a Compose secret file, the absolute path of a dotenv file, the cPanel file path, server and account), marks writes to a place you have not trusted yet with `[NEW place]`, and is never truncated: at most 20 writes, 420 characters per line and 6000 in total per apply (`too_many_operations` / `dialog_too_long` otherwise). Denial, timeout or no GUI writes nothing and is audited as `denied`. See [Trusted destinations](#trusted-destinations).
 - zks ignores the caller's environment: the launcher runs node through `env -i` with only `HOME`, `USER`, `LOGNAME`, `LANG`, a fixed `PATH` and the agent label, and zks empties `process.env` again before loading anything else. Variables such as `AWS_ENDPOINT_URL`, `HTTPS_PROXY`, `NODE_EXTRA_CA_CERTS`, `GH_HOST` or `XDG_CONFIG_HOME` cannot redirect a write, and `endpoint_url` in `~/.aws/config` is ignored.
 - GitHub writes go from zks straight to `https://api.github.com` (secrets sealed with the repository's libsodium public key). The `gh` CLI is only asked for your login token (`gh auth token --hostname github.com`), so its config (hosts, `http_unix_socket`) cannot redirect a write.
 - Provider tokens live in the macOS Keychain; AWS uses your existing SSO or profile credentials.
@@ -28,7 +28,7 @@
 - After the write, the provider's own access rules apply. Vercel `sensitive` variables and GitHub secrets cannot be read back; SSM SecureString and Secrets Manager values can be read by any principal with decrypt/read permission; Railway variables stay readable by every member of the Railway project.
 - `zks capture` trusts the same-user agent to follow the skill: while a page shows a revealed token, or after a fill while the password field holds the value, the agent's own ego-browser session could read it. zks shrinks that window (it clicks the reveal itself, blanks the element, leaves the page on `about:blank` after every reveal click, and fills only password inputs), it cannot close it. The ego-browser runtime holds the value in memory while the script runs.
 - The first capture into a `zks/*` token (`zks/vercel`, `zks/railway`, `zks/supabase`, `zks/netlify`, `zks/sheets-hmac`, `zks/cpanel_<user>_<host>[_<port>]`) needs no approval: only replacing an existing one does. The pinned origin limits it to the provider's own site, so an agent can only store a token that site issued to your logged-in session; a same-user agent could still store a token of its choosing there (same-user limit). A cPanel token account names its own server, so the pin does not pick the server: it only ties the token to the server the `cpanel` sink later sends it to (captured from `https://<host>[:<port>]`, sent only to that origin).
-- File destinations (`compose`, `dotenv`) are plaintext files the same-user agent can read once written. Prefer **Approve once** over **Always allow** for them: a standing trust on a local `.env` would let a prompt-injected agent route any secret it can name into that file without a dialog and read it back.
+- File destinations (`compose`, `dotenv`) are plaintext files the same-user agent can read once written. Prefer **Approve this time** over **Always approve here** for them: a standing trust on a local `.env` would let a prompt-injected agent route any secret it can name into that file without a dialog and read it back.
 - `fill --from` decides "same origin, no dialog" from the local audit log, which a same-user process can rewrite (tamper-evident through `zks audit verify`, not tamper-proof).
 - `tools.json` pins each tool by path and sha256: after upgrading `gh`, `op`, `docker` or ego-browser, rerun `./install.sh`, or zks refuses the changed binary and reports the tool unavailable (`zks doctor`: `"changed"`). The hash is checked once per zks process before the first run of each tool; a binary swapped between that check and the run is not caught (same-user limit).
 - `zks run` hands the values to the command it starts: that process and everything it spawns can read, print or send them. See [Run](#run).
@@ -274,7 +274,7 @@ An option another format does not use is an `invalid_policy` issue (`variables.X
 }
 ```
 
-`clipboard` is read at `apply` (or `run`) time, after the approval dialog and never at `plan`; an empty clipboard is `source_missing` (`the clipboard is empty`) and nothing is written. An `apply` or `rotate` whose writes use a clipboard value, directly or through a `template` or `public-key`, always opens the approval dialog, even when every destination is trusted ("Always allow" never skips it); the dialog adds `Reads the clipboard: <names>`. The clipboard is cleared only if it still holds the value zks read: zks reads it again, compares in constant time and calls pbcopy only when it is unchanged, so something you copied in between is left alone. `apply` clears it only once every write succeeded and reports `clipboardCleared` (`false` after a failed write, so a retry still finds the value, or when the clipboard changed: clear it yourself if you give up); `run` clears it as soon as it is read. It works with every destination; for GitHub Actions the value is sealed with the repository public key like any other source:
+`clipboard` is read at `apply` (or `run`) time, after the approval dialog and never at `plan`; an empty clipboard is `source_missing` (`the clipboard is empty`) and nothing is written. An `apply` or `rotate` whose writes use a clipboard value, directly or through a `template` or `public-key`, always opens the approval dialog, even when every destination is trusted ("Always approve here" never skips it); the dialog adds `This reads the clipboard: <names>.` The clipboard is cleared only if it still holds the value zks read: zks reads it again, compares in constant time and calls pbcopy only when it is unchanged, so something you copied in between is left alone. `apply` clears it only once every write succeeded and reports `clipboardCleared` (`false` after a failed write, so a retry still finds the value, or when the clipboard changed: clear it yourself if you give up); `run` clears it as soon as it is read. It works with every destination; for GitHub Actions the value is sealed with the repository public key like any other source:
 
 ```json
 "targets":   { "gh": { "provider": "github", "repo": "acme/web" } },
@@ -295,9 +295,82 @@ Source rules:
 
 Each command refuses options it does not use (`option --X is not valid for <command>`, exit 2).
 
+## What the approval dialogs say
+
+Every dialog zks opens is written for someone who is not a developer. It says **what will happen**, **where** (which service, project, site or file), **with which secret name** (never a value), **what is risky**, and **what each button does**. The words follow the language of your Mac: Spanish when macOS prefers Spanish (System Settings > General > Language & Region), plain English otherwise. zks reads that preference once per run; if it cannot, it uses English.
+
+| English | Español | What it does |
+| --- | --- | --- |
+| **Deny** | **Rechazar** | Nothing happens. This is also what a timeout (3 minutes), the Esc key or a closed dialog mean. |
+| **Approve** | **Aprobar** | Do exactly what the dialog lists, this one time (runs, config changes, captures, audit import/restore, token deletion). |
+| **Approve this time** | **Aprobar solo esta vez** | Save the listed values now. The next write to the same place asks again. |
+| **Always approve here** | **Aprobar siempre aquí** | Save now, and stop asking for the places marked `[NEW place]` / `[LUGAR NUEVO]`. The dialog names what exactly is trusted, per kind of place: a Vercel team or personal account (all its projects), a GitHub owner (all its repositories), an AWS profile + role + region, a Railway or Supabase project, a Netlify account, a Docker Swarm host, the Compose folder, the `.env` file or the cPanel file. It applies in every project; rotations and clipboard reads still ask. Undo it with `zks trust list`, then `zks trust remove <key>`. |
+
+The hidden boxes (`zks auth set`, a `prompt` source) have **Cancel** / **Cancelar** and **Save** / **Guardar**: the value you type is hidden and the agent never sees it.
+
+What to choose: press **Approve** only if you asked for what the dialog says, and the places, names and sites are the ones you expect. If anything looks unfamiliar, press **Deny**; nothing is lost, the agent just reports `not_approved`. Prefer **Approve this time** for local files (`.env`, Compose secrets): a standing trust there lets any later request write into a plain-text file the agent can read.
+
+Saving secrets (`zks apply`), in English:
+
+```text
+zks: approve saving secrets
+
+zks wants to save 2 values for project "my-app". Values are never shown here. Approve only if you asked for this.
+
+- API_KEY (secret) -> Vercel project prj_abc (production); value: from the Keychain my-app/api [NEW place]
+- API_KEY (secret) -> GitHub acme/web, as secret; value: from the Keychain my-app/api [NEW place]
+
+"Always approve here" saves now and stops asking, in every project, for: Vercel team my-team (all its projects); GitHub owner acme (all its repositories). Rotations and clipboard reads still ask. Undo: zks trust list, then zks trust remove <key>.
+```
+
+The same dialog in Spanish:
+
+```text
+zks: aprobar el guardado de secretos
+
+zks quiere guardar 2 valores del proyecto "my-app". Aquí nunca se muestran los valores. Aprobar solo si fue usted quien lo pidió.
+
+- API_KEY (secreto) -> Vercel, proyecto prj_abc (production); valor: del Llavero my-app/api [LUGAR NUEVO]
+- API_KEY (secreto) -> GitHub acme/web, como secreto; valor: del Llavero my-app/api [LUGAR NUEVO]
+
+"Aprobar siempre aquí" guarda ahora y deja de preguntar, en todos los proyectos, por: el equipo my-team de Vercel (todos sus proyectos); el dueño acme de GitHub (todos sus repositorios). Las rotaciones y las lecturas del portapapeles siguen preguntando. Deshacer: zks trust list y luego zks trust remove <clave>.
+```
+
+Running a command (`zks run`):
+
+```text
+zks: approve running a command with secrets
+
+zks wants to run a command with 1 value from project "my-app".
+Command: /Users/me/my-app/node_modules/.bin/prisma
+Arguments:
+migrate deploy
+Folder: /Users/me/my-app
+Values it will receive:
+- DATABASE_URL (secret): read from the Keychain (saved as my-app/db)
+
+Risk: the command, and every program it starts, can read these values. zks asks every time. Approve only if you recognize the command; otherwise choose "Deny".
+```
+
+Other dialogs, in the same style (the text is the same in both languages, translated):
+
+| Command | What the dialog says (English) |
+| --- | --- |
+| `zks rotate NAME` | `zks wants to rotate NAME in project "my-app": a NEW value replaces the current one in 3 places.` The old value is not cancelled at the services. Always asks. |
+| `zks db-credential sweep NAME --all` | `zks wants to delete every temporary database login it created for NAME (...), even the ones that have not expired.` Apps that still use one lose access right now. |
+| `zks capture clipboard`, `capture file` | `zks wants to save what is on the clipboard in the Keychain as SERVICE/ACCOUNT.` (or the file and its size). With an existing item: `zks wants to REPLACE the secret saved ...`. |
+| `zks capture read`/`fill` over an existing item | `zks wants to REPLACE the secret saved in the Keychain as SERVICE/ACCOUNT.` and where the new value comes from. |
+| `zks capture fill --from` | `zks wants to type the secret saved as SERVICE/ACCOUNT into the website https://....`, where it was saved from. |
+| `zks capture login` | `zks wants to log in to https://....` with the page, user name, where the password comes from and the browser. |
+| `zks auth set`/`delete` | `Paste the vercel token. It is saved in the macOS Keychain and never shown again.` / `zks wants to delete the saved vercel token from the Keychain.` |
+| `zks audit import` / `restore` | `zks wants to add N records from a file to its audit log` / `zks wants to REPLACE its audit log, its list of always-approved places and its tamper check with the ones in a backup.` with WARNING lines first when the backup is older or differs. |
+| `zks config set`/`unset` | `zks wants to send a copy of its audit log (names, places and times, never values) to this Google Sheets address: ...`, or to use/stop using a separate browser profile for captures. |
+
+A dialog is never cut: at most 25 lines (20 writes plus 5 lines of header and notes), 420 characters per line and 6000 in total (`too_many_operations` / `dialog_too_long` otherwise). Control, direction and zero-width characters in names or paths are shown as `?`; the accented letters of Spanish, French, German and Portuguese (`á ñ ü ç ã œ`...), `¿` and `¡` are kept; look-alike letters from other alphabets (Cyrillic, Greek, `ǀ ı ſ`...) are also shown as `?`, and so are letters outside Latin-1 (for example Polish, Czech, Hungarian or Romanian `ł ő ș ž`): this is on purpose, as protection against look-alike characters. The language is looked up when the first dialog is about to be shown, never for commands that do not ask. An apply whose destinations are all already trusted shows no dialog, so these size limits do not apply to it.
+
 ## Trusted destinations
 
-The first write to a destination opens the dialog with three buttons: **Deny** (default), **Approve once** and **Always allow**. "Always allow" trusts each `[NEW destination]` of that apply, from any project, from then on; an apply whose destinations are all trusted opens no dialog and is audited with `approval: "trusted"`, unless it reads the clipboard (a clipboard value always asks).
+The first write to a destination opens the dialog with three buttons: **Deny** (default), **Approve this time** and **Always approve here** (in Spanish: **Rechazar**, **Aprobar solo esta vez** and **Aprobar siempre aquí**). "Always approve here" trusts each place marked `[NEW place]` of that apply, from any project, from then on; the dialog names what it trusts for each kind of place and how to undo it (`zks trust list`, then `zks trust remove <key>`); an apply whose destinations are all trusted opens no dialog and is audited with `approval: "trusted"`, unless it reads the clipboard (a clipboard value always asks).
 
 | Destination key | Trusts |
 |---|---|
@@ -316,7 +389,7 @@ Keys trusted before this format (`vercel:<teamId>`) no longer match any write; `
 
 ## Rotate
 
-`zks rotate NAME [--target t1,t2]` writes a NEW value of a variable with a `generate` source to every one of its targets (or the `--target` subset, which must be targets of NAME) and, in the same apply, rewrites the variables derived from it (`template` and `public-key` sources referencing it) with the new value. The approval dialog always opens, even when every destination is trusted (`approval: "dialog"`); it starts with `Rotate NAME: a NEW value replaces the current one...` and lists every write. Records are audited with `action: "rotate"`; a denial writes nothing and is audited `denied` (exit 3). The old value is not revoked at any provider.
+`zks rotate NAME [--target t1,t2]` writes a NEW value of a variable with a `generate` source to every one of its targets (or the `--target` subset, which must be targets of NAME) and, in the same apply, rewrites the variables derived from it (`template` and `public-key` sources referencing it) with the new value. The approval dialog always opens, even when every destination is trusted (`approval: "dialog"`); it starts with `zks wants to rotate NAME in project "...": a NEW value replaces the current one...`, says the old value is not cancelled at the services, and lists every write. Records are audited with `action: "rotate"`; a denial writes nothing and is audited `denied` (exit 3). The old value is not revoked at any provider.
 
 - A variable without a `generate` source (op, keychain, prompt, dotenv, template, public-key or a literal) is refused with `not_rotatable` (exit 2): nothing is resolved or written, and each of its targets is audited `failed` with that code.
 - A derived variable that also uses another generated value is refused the same way (`AB also uses B, another generated value; rotating A alone would replace it too`).
@@ -367,7 +440,7 @@ zks run --only DATABASE_URL,STRIPE_SECRET_KEY -- pnpm test
 ```
 
 - zks resolves the selected variables (every variable of the policy, or the `--only` names) with the same sources as `apply`, in memory, and starts the command with them as environment variables of that child process only. No value is written to disk, printed, passed as an argument or put in zks's own environment; zks zeroes its buffers once the child has started (the child's environment copy is the child's).
-- The approval dialog opens on **every** run, with **Deny** and **Approve** only: the command is chosen by the agent, so there is no trusted destination and no **Always allow** (same rule as `zks rotate`). It shows the absolute path of the executable, its arguments in full (more than 300 characters is refused with `arguments_too_long`, exit 2, before the dialog; nothing is cut), the working directory and each variable name with its source. Values are resolved only after approval: a denial, a timeout or no GUI reads no secret, runs nothing, exits 3 and is audited `denied`.
+- The approval dialog opens on **every** run, with **Deny** and **Approve** only: the command is chosen by the agent, so there is no trusted destination and no **Always approve here** (same rule as `zks rotate`). It shows the absolute path of the executable, its arguments in full (more than 300 characters is refused with `arguments_too_long`, exit 2, before the dialog; nothing is cut), the folder it runs in and each variable name with its source. Values are resolved only after approval: a denial, a timeout or no GUI reads no secret, runs nothing, exits 3 and is audited `denied`.
 - Generated variables are skipped unless named: without `--only` they are not injected, and a `generate` variable, or a `template`/`public-key` derived from one, named in `--only` is a usage error (exit 2) before the dialog: `run cannot inject generated values; they exist only at their destinations (NAME, ...)`. zks would otherwise create a new value that matches none of its destinations.
 - The child gets `HOME`, `USER`, `LOGNAME`, `LANG`, `PATH=<cwd>/node_modules/.bin:<the fixed system PATH>` and the injected variables, nothing else from your shell. A bare command name is looked up on that `PATH`, a relative path against the current directory; anything that is not an executable file is `command_not_found` (exit 1) before any dialog. stdin, stdout and stderr are the command's own.
 - On success zks prints nothing of its own on stdout and exits with the command's own exit code (`128 + N` when signal N killed it), so the exit code alone does not tell a denial apart: the command itself may exit 3. A denial is recognised by the `not_approved` JSON on stdout (exit 3). Other errors print the usual JSON error: `command_not_found`, a source error such as `source_missing`, or `run_failed` when the command cannot be started (exit 1); usage errors such as a missing `--`, `--target`, an unknown or generated `--only` name, or `arguments_too_long` (exit 2).
@@ -475,7 +548,7 @@ zks capture fill --space 7 --page p1 --selector "input[type=password]" --store h
 
 - zks builds the script itself (every input embedded only through `JSON.stringify`) and pipes it to `ego-browser nodejs`. The script checks the page origin (`--origin`), optionally clicks `--click` (any ego selector), waits up to 15 s for `--selector` (plain CSS, exactly one element) to hold a value, takes `value` (inputs, textareas) or the trimmed text, blanks the element (`""` or `[captured by zks]`), stores it with `/usr/bin/security -i` (on stdin, hex) and navigates the page to `about:blank`. Once a `--click` ran (or was attempted), the page goes to `about:blank` on every outcome, including `not_found`, `origin_mismatch`, `keychain_failed` and errors.
 - `fill` always needs `--origin`. `fill --generate BYTES` (16–128) makes a base64url password in zks, stores it, and the script reads it back inside ego (`security find-generic-password -w`, kept in memory). `fill --generate-password LENGTH` (12–128) makes a password with the policy `password` generator instead: at least one uppercase letter, one lowercase letter, one digit and one symbol, and nothing outside letters, digits and the symbol set. `--symbols CHARS` (only with `--generate-password`) is the set a site accepts, 1–32 distinct printable ASCII punctuation characters (for Hostinger's VPS root password, `"-().&@?'#,/;+"`); without it the set is ``!#$%&()*+,-./:;<=>?@[]^_{|}~``. The set is not secret and may appear in argv. `--generate`, `--generate-password` and `--from` exclude each other; the output, audit (`capture-generate`) and replace dialog are the same as for `--generate`. `fill --from SERVICE/ACCOUNT` fills an existing item, for example a confirmation field: on hPanel's root-password form (12–50 characters, symbols only from `-().&@?'#,/;+`, so `--generate-password 24 --symbols "-().&@?'#,/;+"`) fill the second field with `--from hostinger/<vps>-root --origin https://hpanel.hostinger.com` (same origin, no dialog). hPanel's «Generate a strong password» button reveals the field (`type=text`): toggle visibility back before any snapshot. The script then runs one `page.evaluate` in the page's main frame that re-checks `document.location.origin`, requires `--selector` to match exactly one `<input type="password">` (otherwise `not_password_field`, nothing filled), sets it with the native value setter and fires `input` and `change`. It never uses `page.fill`, so it never reaches into iframes. The value never appears in the script, argv or output.
-- `fill --from` runs without a dialog only into the origin the item was last captured or generated from (the latest applied `capture-read` or `capture-generate` audit record of that item). Any other origin, or an item with no such record, asks "Fill <service>/<account> into <origin>?"; denial exits 3, is audited `denied` and runs nothing. An approved fill does not make the next one silent.
+- `fill --from` runs without a dialog only into the origin the item was last captured or generated from (the latest applied `capture-read` or `capture-generate` audit record of that item). Any other origin, or an item with no such record, asks "zks wants to type the secret saved as <service>/<account> into the website <origin>."; denial exits 3, is audited `denied` and runs nothing. An approved fill does not make the next one silent.
 - The script prints one line, `ZKS_RESULT {"ok":true,"length":N}` or `{"ok":false,"code":...}`; zks reads only that line and never relays any other ego output.
 - Output: `{ok, command: "capture", mode: "read"|"fill", store, origin, length, auditId, mirror}`. Errors (exit 1): `origin_mismatch` (nothing stored or filled), `not_found`, `not_password_field`, `keychain_failed`, `browser_failed`, `restore_failed`. Usage errors exit 2 and never echo a value.
 - One-time codes that are not secrets worth keeping (an e-mail verification code) are not captured: the agent types them with normal ego actions.
@@ -488,7 +561,7 @@ zks capture fill --space 7 --page p1 --selector "input[type=password]" --store h
 zks capture clipboard --store stripe/api-key
 ```
 
-- Always asks before the clipboard is read: a new item opens `zks: store the clipboard` (`Store the clipboard in the Keychain item SERVICE/ACCOUNT?`), an existing item the replace dialog (one dialog either way). Denial exits 3 with `not_approved`, reads nothing and is audited `denied`.
+- Always asks before the clipboard is read: a new item opens `zks: approve saving the clipboard` (`zks wants to save what is on the clipboard in the Keychain as SERVICE/ACCOUNT.`), an existing item the replace dialog (one dialog either way). Denial exits 3 with `not_approved`, reads nothing and is audited `denied`.
 - Stores the macOS clipboard (`/usr/bin/pbpaste`, one trailing `\n` or `\r\n` dropped) in the Keychain item, then clears the clipboard with `/usr/bin/pbcopy` only if it still holds the value read (re-read and compared in constant time). The clipboard is cleared only after the item is stored, so a failed write leaves it there to retry.
 - Output: `{ok, command: "capture", mode: "clipboard", store, length, clipboardCleared, auditId, mirror}`, never the value. `clipboardCleared: false` means the clipboard changed since the read (left alone) or pbcopy failed: clear it yourself if needed.
 - A failed write to an existing item puts the old value back (`restored: true`).
@@ -504,11 +577,11 @@ zks capture file --store gcp/deploy-sa ~/Downloads/my-project-1234-abcd.json
 For keys a site hands over as a download (a Google service-account `.json`, an Apple `.p8`): zks stores the file in the Keychain without the agent opening it, and deletes it.
 
 - PATH (relative to the current directory or absolute) must be inside `~/Downloads` or the current directory, compared after resolving symlinks of its parent directory (so `..` or a symlinked directory cannot leave them). The current directory counts only when it is strictly inside your home directory (never `~` itself or `/`), and no directory between your home (or the root) and the file may start with `.` (`.ssh`, `.aws`, `.git`...), even when you run it from inside one, so the command cannot reach your dotfiles. A file with more than one hard link is refused too. The file itself must be a regular file, not a symlink, 1 to 65536 bytes. Anything else is `file_invalid` (exit 1) before any dialog, with nothing read or deleted; a missing file is `file_not_found`. Messages may name the path, never the contents.
-- Always asks before the file is read: a new item opens `zks: store a file` (`Store the file <path> (<size> bytes) in the Keychain item SERVICE/ACCOUNT?`, `zks deletes the file afterwards`), an existing item the replace dialog naming the same path and size (one dialog either way). Denial exits 3 with `not_approved`, reads nothing, keeps the file and is audited `denied`.
+- Always asks before the file is read: a new item opens `zks: approve saving a file` (`zks wants to save the contents of the file <path> (<size> bytes) in the Keychain as SERVICE/ACCOUNT.`, `zks deletes the file afterwards.`), an existing item the replace dialog naming the same path and size (one dialog either way). Denial exits 3 with `not_approved`, reads nothing, keeps the file and is audited `denied`.
 - The file is opened with `O_NOFOLLOW` and must still be the file the dialog named (same inode and size). Its bytes are stored exactly as read, trailing newline included; a file that is not UTF-8 text is `file_invalid` and kept (the Keychain write takes text). The read buffer is zeroed afterwards.
 - Only after the item is stored is the file deleted. A failed write keeps the file and puts an existing item's old value back (`restored: true`), or reports `restore_failed`.
 - Output: `{ok, command: "capture", mode: "file", store, length, fileDeleted, auditId, mirror}`, never the contents. `fileDeleted: false` (still exit 0) means the delete failed or the path changed after the read: delete the file yourself.
-- Errors (exit 1): `file_invalid`, `file_not_found`, `keychain_failed`, `restore_failed`. Service `zks` is refused (exit 2), and so is a path whose dialog line would exceed 300 characters (`dialog_too_long`, exit 2, before the dialog).
+- Errors (exit 1): `file_invalid`, `file_not_found`, `keychain_failed`, `restore_failed`. Service `zks` is refused (exit 2), and so is a path whose dialog line would exceed 420 characters (`dialog_too_long`, exit 2, before the dialog).
 - Audited as `sourceKind: "capture-file"`, `provider: "keychain"`, with no path and no origin, so a later `fill --from` of that item always asks.
 
 ### Isolated capture (`--isolated`)
@@ -529,7 +602,7 @@ zks capture read --isolated --url https://vercel.com/account/settings/tokens --c
 - `--isolated` replaces `--space`/`--page` (combining them is a usage error) and needs `--url` (http or https, at most 1000 printable ASCII characters) and `--origin`; the URL must be on that origin.
 - Inside the ego script, zks checks `profiles()`: the configured id must be listed (else `isolated_profile_missing`) and must not be the default profile (`isDefault` must be `false`, else `isolated_profile_not_isolated`). It then creates the space `zks-capture-<16 random hex>` with `taskSpace(name, { profileId })`, opens a page, goes to `--url` and requires the page to land on `--origin`; a redirect to a login page or anywhere else is `login_required` (log in once in that profile, then retry). Then the usual `read` or `fill` steps run, and the space is always closed with `task.finish({ keep: [] })` in a `finally`, on success and on every failure.
 - No profile configured (or an invalid id in `config.json`) is `isolated_profile_unset`, before any dialog, Keychain write or browser step. All four errors exit 1 and are audited `failed`; nothing is read or filled. A refused isolated `fill --generate` removes the item zks had just created for it; an existing item replaced after approval gets its old value back (`restored: true`).
-- Output adds `isolated: true`. A replacement dialog says `New value: read from <origin> (isolated ego-browser profile <id>)`.
+- Output adds `isolated: true`. A replacement dialog says `The new value is read from <website> (separate browser profile <id>).`
 - Honest limit: the agent never gets the space id and never drives that space, but it runs as the same macOS user. While the capture runs, a same-user agent can still list and claim the space by id through ego-browser, or edit `config.json` to point at another non-default profile. `--isolated` narrows the window; a hard boundary still needs a dedicated macOS user for the agent.
 
 ### Login (`capture login`)
@@ -545,7 +618,7 @@ zks capture login --origin https://app.example.com --url https://app.example.com
   --success-selector "[data-test=dashboard]" --from example/password --space 7 --page p1
 ```
 
-- The approval dialog opens on **every** login (no Always allow, no trust): it names the origin, the page, the username, the Keychain item and what happens ("typed into the password field, then the form is submitted"), where the item was captured from, and the browser (TaskSpace/page or the isolated profile). Denial exits 3, is audited `denied` and reads nothing. A dialog line over 300 characters is `dialog_too_long` (exit 2): shorten `--url`, `--user` or the `--from` item name.
+- The approval dialog opens on **every** login (no Always approve here, no trust): it names the website, the page, the user name, the Keychain entry and what happens ("zks types it into the password box and submits the form"), where the password was saved from, and the browser (window and page, or the separate profile). Denial exits 3, is audited `denied` and reads nothing. A dialog line over 420 characters is `dialog_too_long` (exit 2): shorten `--url`, `--user` or the `--from` item name.
 - The script (same guarantees as `fill --from`): goes to `--url` (on `--origin`; a pinned `zks` item is never used, any other origin is allowed because you approve it), checks the origin, sets the user field (exactly one non-password input) to the username, then fills the password field through fill's path (one `<input type="password">`, Keychain read inside ego, typed through the keyboard, never in the script, argv, env, output or audit), clicks `--submit-selector` and waits up to 15 s for the page to settle. A failure before the submit blanks the password field and leaves the page on `about:blank`. A pending result with the password field still on the page (the click did not submit, or the form came back) blanks that field before zks reports; the page itself stays.
 - Result, exit 0: `{ok: true, command: "capture", mode: "login", origin, from, loggedIn, finalOrigin, pending?, auditId, mirror}`. `loggedIn` is true when `--success-selector` is given and found (it wins over captcha and code-input detection), or, without it, when the password field is gone and no one-time-code input or captcha shows. A captcha frame or code input counts only if it appeared after the submit or the page changed (another URL, or the password field is gone); one already on the login page (an invisible reCAPTCHA, a phone field) does not. Otherwise `loggedIn: false` with `pending`: `captcha` (an iframe whose host contains `captcha`, or a `/recaptcha/` frame), `2fa` (an `input` of type `tel` or `number`, or `autocomplete="one-time-code"`) or `unknown` (the password field is still there on the same page after 15 s: wrong password, or the page did not react). Pending is not an error: the human finishes the 2FA or captcha in the browser. With `--isolated`, a pending login keeps its page open in the capture profile (`task.finish({ keep: [page] })`) and the output adds `space` (`zks-capture-<hex>`) and `page`, so the human finishes the challenge there; a logged-in or failed isolated login closes the space as before. Give `--success-selector` when the logged-in page has number or phone inputs, or they read as `2fa`.
 - Leaving `--origin` during the flow (a login wall on another origin, an SSO hop) is `login_redirected` (exit 1) with `finalOrigin` (the origin only, never the path). Other errors as `fill`: `not_found` (item, user field or submit), `not_password_field`, `keychain_failed`, `browser_failed`, `isolated_profile_*`.

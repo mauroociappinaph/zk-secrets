@@ -83,17 +83,17 @@ test("keychain returns null for a missing item (exit 44)", async () => {
 });
 
 test("approval dialog: only an explicit Approve passes; other platforms always deny", async () => {
-  const approve = fakeExec(() => ({ stdout: Buffer.from("Approve\n") }));
+  const approve = fakeExec(() => ({ stdout: Buffer.from("approve\n") }));
   assert.equal(await createMacDialogs(approve.exec, "darwin").approve("t", ['say "hi"']), true);
   assert.equal(approve.calls[0]?.command, "/usr/bin/osascript");
   assert.deepEqual(approve.calls[0]?.args, ["-"]);
   assert.ok(approve.calls[0]?.input.includes('say \\"hi\\"'));
 
-  for (const stdout of ["Deny\n", "timeout\n", ""]) {
+  for (const stdout of ["deny\n", "timeout\n", ""]) {
     assert.equal(await createMacDialogs(fakeExec(() => ({ stdout: Buffer.from(stdout) })).exec, "darwin").approve("t", []), false);
   }
   assert.equal(await createMacDialogs(fakeExec(() => ({ code: 1 })).exec, "darwin").approve("t", []), false);
-  const linux = fakeExec(() => ({ stdout: Buffer.from("Approve") }));
+  const linux = fakeExec(() => ({ stdout: Buffer.from("approve") }));
   assert.equal(await createMacDialogs(linux.exec, "linux").approve("t", []), false);
   assert.equal(linux.calls.length, 0);
 });

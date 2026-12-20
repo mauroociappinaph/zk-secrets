@@ -36,7 +36,7 @@ export interface TrustIo {
 }
 
 /**
- * The scope "Always allow" trusts: a GitHub owner, a Vercel team (or the personal account),
+ * The scope "Always approve here" trusts: a GitHub owner, a Vercel team (or the personal account),
  * an AWS profile + role + region, a Railway project or a Supabase project. Vercel keys are
  * "vercel:team:<teamId>" or "vercel:personal", so a team named "personal" is not the account.
  */
