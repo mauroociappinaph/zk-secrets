@@ -74,7 +74,7 @@ A policy using every provider lives in [`zks.policy.example.json`](./zks.policy.
 | Shell completions (1.0.0) | `zks completions <bash|zsh|fish>` prints a completion script to source in your shell | [Commands](#commands) |
 | `zks mcp` (2.0.0) | A stdio MCP server exposing zks as tools (`zks_version`, `zks_init`, `zks_validate`, `zks_plan`, `zks_inventory`, `zks_where`, `zks_auth_status`, `zks_audit_list`, `zks_audit_verify`, `zks_doctor`, `zks_capture_recipes`); `zks_apply`, `zks_rotate` and `zks capture` return `not_approved` because the server has no GUI dialog | [MCP](#mcp) |
 
-| What 2.1.0 to 3.0.0 add |
+| What 2.1.0 to 3.1.0 add |
 | --- |
 | **Version** | **Feature** | **Where to read** |
 | `cpanel` target (2.1.0) | Upsert `NAME="value"` in `.env*` files of cPanel hosting via UAPI Fileman; value travels in POST body, never in URL; token in Keychain `zks/cpanel_<user>_<host>[_<port>]` | [Targets / Providers](#providers) |
