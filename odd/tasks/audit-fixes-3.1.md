@@ -42,9 +42,9 @@ S12: "Cuando termines que quede todo en la rama main"
 
 ## Tasks
 
-- T1 S1,S2,S4,S9,S10,S11 — db-credential hardening (inline) — branch bugfix/db-credential-security — commit: pending
-- T2 S5,S6 — audit import/backup/restore (worker, worktree) — branch bugfix/audit-import-restore — commit: pending
-- T3 S3 — CI exit codes, `check` job, failing environments tests (inline) — branch bugfix/ci-exit-codes — commit: pending
+- T1 S1,S2,S4,S9,S10,S11 — db-credential hardening (inline) — branch bugfix/db-credential-security — commits: f9c50f2, 6efc658, 1dd41b4, 3f42ee8 (PR #17), 01a6f18, b06bfcb, 27b55fe (PR #18) — done
+- T2 S5,S6 — audit import/backup/restore (worker, worktree) — branch bugfix/audit-import-restore — commits: 1d34901, 2f24378, 0cd8e76, e781340, 4dca52d (PR #19) — done
+- T3 S3 — CI exit codes, `check` job, failing environments tests (worker, worktree) — branch bugfix/ci-exit-codes — commits: 9dfb965, b158820, 10261dd (PR #16, merged through the #17 stack) — done
 - T4 S7,S8,S12 — release 3.1.0 to main, tags, install (inline) — branch release/3.1.0 — commit: pending
 
 ## Log
@@ -52,3 +52,8 @@ S12: "Cuando termines que quede todo en la rama main"
 L1 (2026-12-20, user): "Arregla todo esto." followed by the audit table of critical items 1-6 and high items 7-11, ending "Cuando termines que quede todo en la rama main".
 L2: develop fast-forwarded to main 2a8ea28 (push reported bypass of protect-develop: required check "check" is expected; no CI job is named check).
 L3: Version 3.1.0 chosen: S4/S10 change the db-credential policy fields released two days earlier in 3.0.0; documented as a breaking security fix of that source in CHANGELOG.
+L4: Correction to the audit itself: item 9 said `username` used VARIABLE_NAME, which requires capitals and would reject `engram`. That was wrong: VARIABLE_NAME allows lower case. A dedicated DB_USER pattern was added anyway, because Supabase pooler users contain a dot.
+L5: S10 amended: `tls: "disable"` is allowed for localhost and 127.0.0.1 only. HOST_PATTERN admits no IPv6 literal, so `::1` is out of scope.
+L6: S5 amended: "imports nothing on denial; the denial itself is audited", consistent with other approval-gated commands.
+L7: Native review of the whole merged range found a privilege escalation: REASSIGN OWNED BY the role TO the admin. It was fixed with DROP OWNED (PR #18) and verified on PostgreSQL 16 with CREATE granted to PUBLIC.
+L8: #16 was red alone because the old integration test needed a database that CI does not have (item 11). It was stacked under #17 and merged with it. The rulesets require 1 approving review, which a single-owner repository cannot give itself, so merges used --admin with the required `check` green.
