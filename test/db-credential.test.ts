@@ -42,7 +42,7 @@ function pgSource(extra: Partial<DbCredentialSource> = {}): DbCredentialSource {
 }
 
 /** A fake SQL server: records every statement and answers the few SELECTs zks sends. */
-function fakeDb(options: { scheduler?: string; roles?: string[]; users?: string[]; events?: string[]; sessions?: number[]; failOn?: RegExp } = {}) {
+function fakeDb(options: { scheduler?: string; roles?: string[]; users?: string[]; events?: string[]; sessions?: number[]; processes?: Array<{ id: number; user: string }>; failOn?: RegExp } = {}) {
   const sql: string[] = [];
   const connects: DbConnectOptions[] = [];
   let ended = 0;
@@ -56,6 +56,7 @@ function fakeDb(options: { scheduler?: string; roles?: string[]; users?: string[
         if (q.includes("FROM pg_roles")) return (options.roles ?? []).map((rolname) => ({ rolname }));
         if (q.includes("FROM mysql.user")) return (options.users ?? []).map((user) => ({ user }));
         if (q.includes("information_schema.EVENTS")) return (options.events ?? []).map((name) => ({ name }));
+        if (q.includes("information_schema.PROCESSLIST") && q.includes("LEFT(USER")) return (options.processes ?? []).map((p) => ({ id: p.id, user: p.user }));
         if (q.includes("information_schema.PROCESSLIST")) return (options.sessions ?? []).map((id) => ({ id }));
         return [];
       },
@@ -272,7 +273,22 @@ describe("S2: MySQL", () => {
     const statements = db.sql.filter((q) => !q.startsWith("SELECT"));
     assert.equal(
       statements[0],
-      `CREATE EVENT \`app\`.\`zks_expire_${user}\` ON SCHEDULE AT CURRENT_TIMESTAMP + INTERVAL 7200 SECOND ON COMPLETION NOT PRESERVE DO DROP USER IF EXISTS '${user}'@'%'`,
+      [
+        `CREATE EVENT \`app\`.\`zks_expire_${user}\` ON SCHEDULE AT CURRENT_TIMESTAMP + INTERVAL 7200 SECOND ON COMPLETION NOT PRESERVE DO BEGIN`,
+        "DECLARE done INT DEFAULT 0;",
+        "DECLARE pid BIGINT UNSIGNED;",
+        `DECLARE sessions CURSOR FOR SELECT ID FROM information_schema.PROCESSLIST WHERE USER = '${user}';`,
+        "DECLARE CONTINUE HANDLER FOR NOT FOUND SET done = 1;",
+        `DROP USER IF EXISTS '${user}'@'%';`,
+        "OPEN sessions;",
+        "kill_loop: LOOP",
+        "FETCH sessions INTO pid;",
+        "IF done THEN LEAVE kill_loop; END IF;",
+        "KILL pid;",
+        "END LOOP;",
+        "CLOSE sessions;",
+        "END",
+      ].join(" "),
     );
     assert.match(statements[1]!, new RegExp(`^CREATE USER '${user}'@'%' IDENTIFIED BY '[A-Za-z0-9_-]{43}' REQUIRE SSL$`));
     assert.deepEqual(statements.slice(2), [`GRANT SELECT ON \`app\`.* TO '${user}'@'%'`]);
@@ -327,6 +343,38 @@ describe("S2: MySQL", () => {
     assert.ok(!db.sql.some((q) => q.startsWith("DROP") && q.includes(other)));
     assert.ok(db.sql.includes(`DROP USER IF EXISTS '${expired}'@'%'`));
     assert.ok(!db.sql.some((q) => q.includes(`DROP USER IF EXISTS '${live}'`)));
+  });
+});
+
+describe("S4: orphan MySQL sessions", () => {
+  const mysqlSource = () => pgSource({ engine: "mysql", username: "root" });
+  const live = `${VAR_APP}bbbbbbbbbbbb`;
+  const gone = `${VAR_APP}eeeeeeeeeeee`;
+  const otherVariable = `${userPrefix("app", "OTHER")}ffffffffffff`;
+  const processes = [
+    { id: 51, user: gone },
+    { id: 52, user: live },
+    { id: 53, user: otherVariable },
+    { id: 54, user: "root" },
+  ];
+
+  test("a sweep ends the sessions of this variable's zks users whose account no longer exists", async () => {
+    const db = fakeDb({ users: [live], events: [mysqlEventName(live)], processes });
+    const result = await sweepDbCredentials(mysqlSource(), { ...deps(db), scope: "DATABASE_URL" });
+    assert.deepEqual(result, { dropped: [], failed: [] });
+    assert.deepEqual(db.sql.filter((q) => q.startsWith("KILL")), ["KILL 51"]);
+  });
+
+  test("housekeeping inside resolve ends them too", async () => {
+    const db = fakeDb({ users: [live], events: [mysqlEventName(live)], processes });
+    await resolveDBCredential(mysqlSource(), { ...deps(db), scope: "DATABASE_URL" });
+    assert.deepEqual(db.sql.filter((q) => q.startsWith("KILL")), ["KILL 51"]);
+  });
+
+  test("a refused PROCESSLIST read does not fail the sweep", async () => {
+    const db = fakeDb({ users: [], failOn: /LEFT\(USER/ });
+    const result = await sweepDbCredentials(mysqlSource(), { ...deps(db), scope: "DATABASE_URL" });
+    assert.deepEqual(result, { dropped: [], failed: [] });
   });
 });
 
@@ -567,5 +615,35 @@ test("S11: MySQL integration (ZKS_TEST_MYSQL_URL)", { skip: !process.env.ZKS_TES
   } finally {
     const { dropped } = await sweepDbCredentials(source, { keychain }, true);
     assert.ok(dropped.includes(created.username));
+  }
+});
+
+test("S4: MySQL integration: a session of the delivered credential is closed after the TTL (ZKS_TEST_MYSQL_URL)", { skip: !process.env.ZKS_TEST_MYSQL_URL && "ZKS_TEST_MYSQL_URL not set" }, async () => {
+  const { source, keychain } = integrationSource("ZKS_TEST_MYSQL_URL", "mysql")!;
+  const created = await resolveDBCredential({ ...source, ttl: "3s" }, { keychain });
+  const mysql = await import("mysql2/promise");
+  const url = new URL(created.url);
+  const conn = await mysql.createConnection({
+    host: url.hostname,
+    port: Number(url.port),
+    user: decodeURIComponent(url.username),
+    password: decodeURIComponent(url.password),
+    database: url.pathname.slice(1),
+    allowPublicKeyRetrieval: true,
+  });
+  conn.on("error", () => undefined);
+  try {
+    await conn.query("SELECT 1");
+    // Poll with a bounded wait: the event fires on the server clock a few seconds after creation.
+    const deadline = Date.now() + 30_000;
+    let closed = false;
+    while (!closed && Date.now() < deadline) {
+      await new Promise((resolve) => setTimeout(resolve, 500));
+      closed = await conn.query("SELECT 1").then(() => false, () => true);
+    }
+    assert.ok(closed, "the open session was closed after the TTL");
+  } finally {
+    await conn.end().catch(() => undefined);
+    await sweepDbCredentials(source, { keychain }, true);
   }
 });
