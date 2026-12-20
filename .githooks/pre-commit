@@ -1,8 +1,17 @@
 #!/bin/sh
-# Runs CI's typecheck and test steps before each commit; a failure blocks the commit.
-# Enable once per clone: npm run hooks:install. Skip once: git commit --no-verify.
+# Runs CI's typecheck and test steps (the same npm scripts) before each commit; a failure blocks it.
+# It checks the working tree, not only what is staged. Enable once per clone: npm run hooks:install.
+# Skip once: git commit --no-verify.
 set -e
 echo "pre-commit: typecheck"
 npm run --silent typecheck
 echo "pre-commit: tests"
-node --disable-warning=ExperimentalWarning --test --test-reporter=dot 'test/**/*.test.ts'
+log="$(mktemp)"
+if ! npm test --silent >"$log" 2>&1; then
+  grep -E '^not ok|^# (tests|pass|fail)' "$log" || tail -40 "$log"
+  rm -f "$log"
+  echo "pre-commit: tests failed; the commit was blocked"
+  exit 1
+fi
+grep -E '^# (pass|fail)' "$log"
+rm -f "$log"
