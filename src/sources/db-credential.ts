@@ -1,4 +1,4 @@
-import { randomBytes } from "node:crypto";
+import { createHash, randomBytes } from "node:crypto";
 import type { Keychain } from "../platform/keychain.ts";
 import type { DbCredentialSource, DbEngine } from "../policy/types.ts";
 import { SourceError } from "./source-error.ts";
@@ -38,9 +38,9 @@ export interface DbCredentialDeps {
 }
 
 export const DEFAULT_TTL = "1h";
-/** MySQL user names are at most 32 characters; zks_<db>_<12 hex> keeps the database part to 15. */
-const DB_PART_MAX = 15;
-const ZKS_USER = /^zks_[a-z0-9_]{1,15}_[0-9a-f]{12}$/;
+/** MySQL user names are at most 32 characters: zks_ + 8 readable + 6 tag + _ + 12 random = 31. */
+const DB_PART_MAX = 8;
+const RANDOM_PART = /^[0-9a-f]{12}$/;
 
 /** Parses a TTL string like "1h", "30m", "1d", "90s" into milliseconds. */
 export function parseTTL(ttl: string): number {
@@ -52,9 +52,19 @@ export function parseTTL(ttl: string): number {
   return value;
 }
 
-/** The user name prefix zks uses for one database: zks_<database, lower case, at most 15 chars>_. */
+/**
+ * The user name prefix zks uses for exactly one database: up to 8 readable characters plus a tag
+ * hashed from the exact (case-sensitive) name, so app, app_x and names sharing a start never match.
+ */
 export function userPrefix(database: string): string {
-  return `zks_${database.toLowerCase().replace(/[^a-z0-9_]/g, "_").slice(0, DB_PART_MAX)}_`;
+  const readable = database.toLowerCase().replace(/[^a-z0-9]/g, "").slice(0, DB_PART_MAX);
+  return `zks_${readable}${createHash("sha256").update(database).digest("hex").slice(0, 6)}_`;
+}
+
+/** True only for a user zks created for this database: its prefix followed by exactly 12 hex. */
+export function isZksUserOf(database: string, user: string): boolean {
+  const prefix = userPrefix(database);
+  return user.startsWith(prefix) && RANDOM_PART.test(user.slice(prefix.length));
 }
 
 /** Generates a random database user name: zks_<database>_<12 hex>, at most 32 characters. */
@@ -107,10 +117,13 @@ export function postgresCreateSql(database: string, user: string, password: stri
   return sql;
 }
 
-/** The SQL that removes a zks PostgreSQL role: its objects go to the admin, then its privileges and the role. */
+/**
+ * The SQL that removes a zks PostgreSQL role: a non-superuser admin (Supabase, RDS) first takes
+ * membership, which REASSIGN/DROP OWNED need; its objects go to the admin, then the role.
+ */
 export function postgresDropSql(user: string): string[] {
   const role = pgIdent(user);
-  return [`REASSIGN OWNED BY ${role} TO CURRENT_USER`, `DROP OWNED BY ${role}`, `DROP ROLE IF EXISTS ${role}`];
+  return [`GRANT ${role} TO CURRENT_USER`, `REASSIGN OWNED BY ${role} TO CURRENT_USER`, `DROP OWNED BY ${role}`, `DROP ROLE IF EXISTS ${role}`];
 }
 
 /** MySQL DATETIME literal in UTC, for an event scheduled with time_zone '+00:00'. */
@@ -251,11 +264,11 @@ async function sweepable(client: DbClient, source: DbCredentialSource, all: bool
       `SELECT rolname FROM pg_roles WHERE starts_with(rolname, ${pgLiteral(prefix)})` +
         (all ? "" : " AND rolvaliduntil IS NOT NULL AND rolvaliduntil < now()"),
     );
-    return rows.map((r) => String(r.rolname)).filter((u) => ZKS_USER.test(u));
+    return rows.map((r) => String(r.rolname)).filter((u) => isZksUserOf(source.database, u));
   }
   const users = (await client.query(`SELECT User AS user FROM mysql.user WHERE Host = '%' AND LEFT(User, ${prefix.length}) = ${mysqlLiteral(prefix)}`))
     .map((r) => String(r.user))
-    .filter((u) => ZKS_USER.test(u));
+    .filter((u) => isZksUserOf(source.database, u));
   if (all) return users;
   // The expiry event drops itself after running; a zks user without its event outlived its TTL.
   const events = new Set(
@@ -266,8 +279,14 @@ async function sweepable(client: DbClient, source: DbCredentialSource, all: bool
   return users.filter((u) => !events.has(mysqlEventName(u)));
 }
 
-async function dropUsers(client: DbClient, source: DbCredentialSource, users: string[]): Promise<string[]> {
-  const dropped: string[] = [];
+export interface SweepResult {
+  dropped: string[];
+  /** Users found but not dropped, with the driver's error code (never its message). */
+  failed: Array<{ user: string; code: string }>;
+}
+
+async function dropUsers(client: DbClient, source: DbCredentialSource, users: string[]): Promise<SweepResult> {
+  const result: SweepResult = { dropped: [], failed: [] };
   for (const user of users) {
     try {
       if ((source.engine ?? "postgres") === "postgres") {
@@ -277,19 +296,20 @@ async function dropUsers(client: DbClient, source: DbCredentialSource, users: st
       } else {
         await runAll(client, mysqlDropSql(source.database, user));
       }
-      dropped.push(user);
-    } catch {
-      // Left in place; the next sweep tries again.
+      result.dropped.push(user);
+    } catch (error) {
+      const code = (error as { code?: unknown })?.code;
+      result.failed.push({ user, code: typeof code === "string" ? code : "drop_failed" });
     }
   }
-  return dropped;
+  return result;
 }
 
 /**
  * Drops the zks users of the source's database: expired ones, or with `all` every one (revoke).
- * Returns the dropped user names, never a password.
+ * Returns the dropped and the failed user names, never a password.
  */
-export async function sweepDbCredentials(source: DbCredentialSource, deps: DbCredentialDeps, all = false): Promise<string[]> {
+export async function sweepDbCredentials(source: DbCredentialSource, deps: DbCredentialDeps, all = false): Promise<SweepResult> {
   let client: DbClient | undefined;
   try {
     client = await connectAdmin(source, deps);

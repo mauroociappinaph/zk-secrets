@@ -1339,8 +1339,9 @@ async function dbCredential(deps: Deps, sub: string | undefined, name: string | 
     return json(EXIT_DENIED, { ok: false, error: { code: "not_approved", message: "denied or no answer in the approval dialog" } });
   }
   try {
-    const dropped = await sweepDbCredentials(source, { keychain: deps.keychain, connect: deps.dbConnect }, all);
-    return json(EXIT_OK, { ok: true, variable: name, engine, database: source.database, all, dropped });
+    const { dropped, failed } = await sweepDbCredentials(source, { keychain: deps.keychain, connect: deps.dbConnect }, all);
+    // A user left behind is not a success: with --all it can still log in.
+    return json(failed.length ? EXIT_FAILED : EXIT_OK, { ok: failed.length === 0, variable: name, engine, database: source.database, all, dropped, failed });
   } catch (error) {
     if (!(error instanceof SourceError)) throw error;
     return json(EXIT_FAILED, { ok: false, error: { code: error.code, message: error.message } });

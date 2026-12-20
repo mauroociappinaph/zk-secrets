@@ -6,7 +6,9 @@ import {
   connectionUrl,
   generateDbPassword,
   generateDbUser,
+  isZksUserOf,
   mysqlEventName,
+  userPrefix,
   parseTTL,
   resolveDBCredential,
   sweepDbCredentials,
@@ -20,6 +22,8 @@ import { fakeKeychain, harness, parse } from "./helpers.ts";
 
 const ADMIN_PASSWORD = "admin-pw-CANARY-7731";
 const NOW = Date.parse("2026-12-20T12:00:00.000Z");
+const APP = userPrefix("app");
+const OLD = `${APP}aaaaaaaaaaaa`;
 
 function pgSource(extra: Partial<DbCredentialSource> = {}): DbCredentialSource {
   return {
@@ -100,12 +104,21 @@ describe("parseTTL", () => {
 });
 
 describe("generated names", () => {
-  test("user names are zks_<db>_<12 hex>, at most 32 characters (MySQL limit)", () => {
-    assert.match(generateDbUser("myapp"), /^zks_myapp_[0-9a-f]{12}$/);
-    assert.match(generateDbUser(), /^zks_db_[0-9a-f]{12}$/);
+  test("user names are zks_<db, 8 chars><6 hex tag>_<12 hex>, at most 32 characters (MySQL limit)", () => {
+    assert.match(generateDbUser("myapp"), /^zks_myapp[0-9a-f]{6}_[0-9a-f]{12}$/);
+    assert.match(generateDbUser(), /^zks_db[0-9a-f]{6}_[0-9a-f]{12}$/);
     const long = generateDbUser("a_really_long_database_name_here");
     assert.ok(long.length <= 32, long);
     assert.notEqual(generateDbUser("x"), generateDbUser("x"));
+  });
+
+  test("S10: a database's users never match another database, even one sharing its start or differing in case", () => {
+    assert.notEqual(userPrefix("customer_portal_prod"), userPrefix("customer_portal_staging"));
+    assert.notEqual(userPrefix("App"), userPrefix("app"));
+    assert.ok(isZksUserOf("app", `${APP}0123456789ab`));
+    assert.ok(!isZksUserOf("app", `${userPrefix("app_x")}0123456789ab`));
+    assert.ok(!isZksUserOf("app", `${APP}x_0123456789ab`));
+    assert.ok(!isZksUserOf("app", `${APP}0123456789ab; DROP`));
   });
 
   test("passwords are base64url", () => {
@@ -173,7 +186,7 @@ describe("PostgreSQL", () => {
   test("creates a NOINHERIT login role valid until the TTL, with read grants and a verify-full URL", async () => {
     const db = fakeDb();
     const result = await resolveDBCredential(pgSource({ ttl: "30m" }), deps(db));
-    assert.match(result.username, /^zks_app_[0-9a-f]{12}$/);
+    assert.ok(isZksUserOf("app", result.username), result.username);
     assert.equal(result.ttlMs, 1_800_000);
     assert.equal(result.expiresAt.toISOString(), "2026-12-20T12:30:00.000Z");
     const role = `"${result.username}"`;
@@ -199,18 +212,19 @@ describe("PostgreSQL", () => {
   });
 
   test("S10: expired zks roles are dropped before the new one is created; other names are never touched", async () => {
-    const db = fakeDb({ roles: ["zks_app_aaaaaaaaaaaa", "zks_app_evil; DROP", "postgres"] });
+    const db = fakeDb({ roles: [OLD, `${userPrefix("app_x")}aaaaaaaaaaaa`, `${APP}evil; DROP`, "postgres"] });
     await resolveDBCredential(pgSource(), deps(db));
     const select = db.sql.find((q) => q.includes("FROM pg_roles"))!;
-    assert.equal(select, "SELECT rolname FROM pg_roles WHERE starts_with(rolname, 'zks_app_') AND rolvaliduntil IS NOT NULL AND rolvaliduntil < now()");
-    const drops = db.sql.filter((q) => /OWNED|DROP ROLE|terminate/.test(q));
+    assert.equal(select, `SELECT rolname FROM pg_roles WHERE starts_with(rolname, '${APP}') AND rolvaliduntil IS NOT NULL AND rolvaliduntil < now()`);
+    const drops = db.sql.filter((q) => /OWNED|DROP ROLE|terminate|TO CURRENT_USER/.test(q));
     assert.deepEqual(drops, [
-      "SELECT pg_terminate_backend(pid) FROM pg_stat_activity WHERE usename = 'zks_app_aaaaaaaaaaaa'",
-      'REASSIGN OWNED BY "zks_app_aaaaaaaaaaaa" TO CURRENT_USER',
-      'DROP OWNED BY "zks_app_aaaaaaaaaaaa"',
-      'DROP ROLE IF EXISTS "zks_app_aaaaaaaaaaaa"',
+      `SELECT pg_terminate_backend(pid) FROM pg_stat_activity WHERE usename = '${OLD}'`,
+      `GRANT "${OLD}" TO CURRENT_USER`,
+      `REASSIGN OWNED BY "${OLD}" TO CURRENT_USER`,
+      `DROP OWNED BY "${OLD}"`,
+      `DROP ROLE IF EXISTS "${OLD}"`,
     ]);
-    assert.ok(db.sql.indexOf(drops[3]!) < db.sql.findIndex((q) => q.startsWith("CREATE ROLE")));
+    assert.ok(db.sql.indexOf(drops[4]!) < db.sql.findIndex((q) => q.startsWith("CREATE ROLE")));
   });
 
   test("a failed grant drops the role it just created", async () => {
@@ -272,12 +286,13 @@ describe("S2: MySQL", () => {
     assert.ok(db.sql.includes(`GRANT SELECT, INSERT, UPDATE, DELETE ON \`app\`.* TO '${result.username}'@'%'`));
   });
 
-  test("S10: sweep drops only zks users whose expiry event is gone", async () => {
-    const live = "zks_app_bbbbbbbbbbbb";
-    const expired = "zks_app_aaaaaaaaaaaa";
-    const db = fakeDb({ users: [live, expired, "root"], events: [mysqlEventName(live)] });
-    const dropped = await sweepDbCredentials(mysqlSource(), deps(db));
-    assert.deepEqual(dropped, [expired]);
+  test("S10: sweep drops only this database's zks users whose expiry event is gone", async () => {
+    const live = `${APP}bbbbbbbbbbbb`;
+    const expired = OLD;
+    const other = `${userPrefix("app_x")}cccccccccccc`;
+    const db = fakeDb({ users: [live, expired, other, "root"], events: [mysqlEventName(live)] });
+    assert.deepEqual(await sweepDbCredentials(mysqlSource(), deps(db)), { dropped: [expired], failed: [] });
+    assert.ok(!db.sql.some((q) => q.startsWith("DROP") && q.includes(other)));
     assert.ok(db.sql.includes(`DROP USER IF EXISTS '${expired}'@'%'`));
     assert.ok(!db.sql.some((q) => q.includes(`DROP USER IF EXISTS '${live}'`)));
   });
@@ -346,11 +361,11 @@ describe("CLI", () => {
 
   test("S10: sweep drops expired roles and prints only their names", async () => {
     const h = harness({ policy: sweepPolicy, keychain: { "db-admin/app": ADMIN_PASSWORD } });
-    const db = fakeDb({ roles: ["zks_app_aaaaaaaaaaaa"] });
+    const db = fakeDb({ roles: [OLD] });
     h.deps.dbConnect = db.connect;
     const out = await run(["db-credential", "sweep", "DATABASE_URL"], h.deps);
     assert.equal(out.exitCode, 0, out.stdout);
-    assert.deepEqual(parse(out.stdout), { ok: true, variable: "DATABASE_URL", engine: "postgres", database: "app", all: false, dropped: ["zks_app_aaaaaaaaaaaa"] });
+    assert.deepEqual(parse(out.stdout), { ok: true, variable: "DATABASE_URL", engine: "postgres", database: "app", all: false, dropped: [OLD], failed: [] });
     assert.ok(!out.stdout.includes(ADMIN_PASSWORD));
     assert.equal(h.human.approvals.length, 0);
   });
@@ -368,12 +383,21 @@ describe("CLI", () => {
 
   test("S10: an approved sweep --all drops unexpired roles too", async () => {
     const h = harness({ policy: sweepPolicy, keychain: { "db-admin/app": ADMIN_PASSWORD } });
-    const db = fakeDb({ roles: ["zks_app_cccccccccccc"] });
+    const db = fakeDb({ roles: [`${APP}cccccccccccc`] });
     h.deps.dbConnect = db.connect;
     const out = await run(["db-credential", "sweep", "DATABASE_URL", "--all"], h.deps);
     assert.equal(out.exitCode, 0, out.stdout);
-    assert.deepEqual(parse(out.stdout).dropped, ["zks_app_cccccccccccc"]);
-    assert.equal(db.sql.find((q) => q.includes("FROM pg_roles")), "SELECT rolname FROM pg_roles WHERE starts_with(rolname, 'zks_app_')");
+    assert.deepEqual(parse(out.stdout).dropped, [`${APP}cccccccccccc`]);
+    assert.equal(db.sql.find((q) => q.includes("FROM pg_roles")), `SELECT rolname FROM pg_roles WHERE starts_with(rolname, '${APP}')`);
+  });
+
+  test("S10: a user that could not be dropped is reported and the sweep exits 1", async () => {
+    const h = harness({ policy: sweepPolicy, keychain: { "db-admin/app": ADMIN_PASSWORD } });
+    const db = fakeDb({ roles: [OLD], failOn: /^GRANT "/ });
+    h.deps.dbConnect = db.connect;
+    const out = await run(["db-credential", "sweep", "DATABASE_URL", "--all"], h.deps);
+    assert.equal(out.exitCode, 1, out.stdout);
+    assert.deepEqual(parse(out.stdout), { ok: false, variable: "DATABASE_URL", engine: "postgres", database: "app", all: true, dropped: [], failed: [{ user: OLD, code: "42501" }] });
   });
 
   test("sweep refuses a variable that is not a db-credential and bad usage", async () => {
@@ -398,7 +422,7 @@ describe("CLI", () => {
     assert.equal(out.exitCode, 0, out.stdout);
     const written = await readFile(envPath, "utf8");
     const url = /^DATABASE_URL=(.*)$/m.exec(written)![1]!.replace(/^"|"$/g, "");
-    assert.match(url, /^postgresql:\/\/zks_app_[0-9a-f]{12}:[A-Za-z0-9_-]{43}@db\.example\.com:5432\/app\?sslmode=verify-full$/);
+    assert.ok(url.startsWith(`postgresql://${APP}`) && url.endsWith("@db.example.com:5432/app?sslmode=verify-full"), url);
     const password = /:([A-Za-z0-9_-]{43})@/.exec(url)![1]!;
     assert.ok(!out.stdout.includes(password));
     assert.ok(!out.stdout.includes(ADMIN_PASSWORD));
@@ -442,7 +466,7 @@ test("S11: PostgreSQL integration (ZKS_TEST_PG_URL)", { skip: !process.env.ZKS_T
     await client.end();
     assert.equal(row.u, created.username);
   } finally {
-    const dropped = await sweepDbCredentials(source, { keychain }, true);
+    const { dropped } = await sweepDbCredentials(source, { keychain }, true);
     assert.ok(dropped.includes(created.username));
   }
 });
@@ -476,7 +500,7 @@ test("S11: MySQL integration (ZKS_TEST_MYSQL_URL)", { skip: !process.env.ZKS_TES
     await admin.end();
     assert.equal((events as unknown[]).length, 1, "the expiry event exists");
   } finally {
-    const dropped = await sweepDbCredentials(source, { keychain }, true);
+    const { dropped } = await sweepDbCredentials(source, { keychain }, true);
     assert.ok(dropped.includes(created.username));
   }
 });
