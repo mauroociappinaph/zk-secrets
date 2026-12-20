@@ -136,34 +136,73 @@ export function openAuditStore(dbPath: string): AuditStore {
       return value;
     });
 
-  return {
+  /** Inserts the records after `start`, checking each one; the caller owns the transaction. Returns the new head hash. */
+  const insertChain = (records: AuditRecord[], start: string): string => {
+    let prev = start;
+    for (const original of records) {
+      const record: AuditRecord = { ...original };
+      // A text that already looks compressed would be stored raw and then fail to read back forever.
+      for (const field of COMPRESSIBLE_FIELDS) {
+        const value = record[field as keyof AuditRecord];
+        if (typeof value !== "string") continue;
+        let roundTrips = false;
+        try {
+          roundTrips = decompressText(compressText(value)) === value;
+        } catch {
+          roundTrips = false;
+        }
+        if (!roundTrips) throw new Error(`audit record ${record.auditId} has a ${field} that cannot be stored safely`);
+      }
+      if (record.prevHash !== prev || computeHash(prev, withoutChainFields(record)) !== record.hash) {
+        throw new Error(`audit chain does not continue at ${record.auditId}`);
+      }
+      insert.run(...toParams(record));
+      prev = record.hash;
+    }
+    return prev;
+  };
+
+  const store: AuditStore = {
+    async replaceChain(records, options = {}) {
+      // BEGIN IMMEDIATE waits (busy_timeout) for other writers, then blocks them until COMMIT/ROLLBACK.
+      db.exec("BEGIN IMMEDIATE");
+      try {
+        const previousHead = store.head();
+        // True only when the live chain is intact and contains the caller's anchor (previousHead then extends it).
+        const anchorVerified = options.anchor ? store.verify(options.anchor).ok : false;
+        // Dropping the append-only triggers is safe only here: it happens in this same transaction,
+        // after the human approved the restore, and the canonical triggers are re-created before
+        // COMMIT. Any failure rolls the whole transaction back, which brings the triggers back with it.
+        for (const trigger of ["audit_no_delete", "audit_no_update", "audit_no_update_approval"]) db.exec(`DROP TRIGGER IF EXISTS ${trigger}`);
+        db.exec("DELETE FROM audit");
+        db.exec("DELETE FROM sqlite_sequence WHERE name = 'audit'");
+        insertChain(records, GENESIS_HASH);
+        db.exec(SCHEMA);
+        db.exec(APPROVAL_TRIGGER);
+        const head = store.head();
+        if (options.expectedHead && (head.count !== options.expectedHead.count || head.hash !== options.expectedHead.hash)) {
+          throw new Error("the replaced audit log does not match the expected head");
+        }
+        const verification = store.verify(head);
+        if (!verification.ok) throw new Error(`the replaced audit log does not verify (${verification.brokenAt ?? "broken"})`);
+        // Awaited with the lock still held (node:sqlite keeps the transaction open across awaits on
+        // this connection): the caller's other writes (Keychain, trust.json) happen before COMMIT, and if
+        // any of them throws, the ROLLBACK leaves rows, triggers and every concurrent writer's records untouched.
+        await options.beforeCommit?.({ previousHead, anchorVerified });
+        db.exec("COMMIT");
+      } catch (error) {
+        // An error SQLite already rolled back itself (e.g. SQLITE_FULL) leaves no transaction: do not mask the original error.
+        if (db.isTransaction) db.exec("ROLLBACK");
+        throw error;
+      }
+    },
     appendChain(records: AuditRecord[]): void {
       db.exec("BEGIN IMMEDIATE");
       try {
-        let prev = String((lastHash.get() as Row | undefined)?.hash ?? GENESIS_HASH);
-        for (const original of records) {
-          const record: AuditRecord = { ...original };
-          // A text that already looks compressed would be stored raw and then fail to read back forever.
-          for (const field of COMPRESSIBLE_FIELDS) {
-            const value = record[field as keyof AuditRecord];
-            if (typeof value !== "string") continue;
-            let roundTrips = false;
-            try {
-              roundTrips = decompressText(compressText(value)) === value;
-            } catch {
-              roundTrips = false;
-            }
-            if (!roundTrips) throw new Error(`audit record ${record.auditId} has a ${field} that cannot be stored safely`);
-          }
-          if (record.prevHash !== prev || computeHash(prev, withoutChainFields(record)) !== record.hash) {
-            throw new Error(`audit chain does not continue at ${record.auditId}`);
-          }
-          insert.run(...toParams(record));
-          prev = record.hash;
-        }
+        insertChain(records, String((lastHash.get() as Row | undefined)?.hash ?? GENESIS_HASH));
         db.exec("COMMIT");
       } catch (error) {
-        db.exec("ROLLBACK");
+        if (db.isTransaction) db.exec("ROLLBACK");
         throw error;
       }
     },
@@ -182,7 +221,7 @@ export function openAuditStore(dbPath: string): AuditStore {
         db.exec("COMMIT");
         return record;
       } catch (error) {
-        db.exec("ROLLBACK");
+        if (db.isTransaction) db.exec("ROLLBACK");
         throw error;
       }
     },
@@ -247,7 +286,7 @@ export function openAuditStore(dbPath: string): AuditStore {
         for (const id of auditIds) update.run(ts, id);
         db.exec("COMMIT");
       } catch (error) {
-        db.exec("ROLLBACK");
+        if (db.isTransaction) db.exec("ROLLBACK");
         throw error;
       }
     },
@@ -255,4 +294,5 @@ export function openAuditStore(dbPath: string): AuditStore {
       db.close();
     },
   };
+  return store;
 }
