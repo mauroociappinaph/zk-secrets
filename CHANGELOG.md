@@ -7,6 +7,21 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [3.2.1] - 2026-12-20
+
+The 3.2.1 rows of the Release plan in RELEASE_POLICY.md.
+
+### Fixed
+- The audit log is opened with `busy_timeout` set before the switch to WAL. zks processes that started at the same time could fail with "database is locked". This was found while chasing a flaky test and reproduced in 15 out of 15 rounds with 8 processes.
+- `zks audit restore` runs every O(n) check before taking the write lock; inside it only O(1) head checks and the writes remain. After the commit, the restored log is verified outside the lock, and a failure exits 1 with `restore_unverified` instead of passing silently.
+
+### Added
+- `db-credential` gets `client: "prisma"` for PostgreSQL. Prisma's Rust engine (the Prisma 6 app, and the Prisma CLI) treats `sslmode=verify-full` as `prefer` and checks nothing. With `client: "prisma"`, the delivered URL uses `sslmode=require&sslaccept=strict`, the only form Prisma verifies, and `verify-full` is refused for that source. Without it, `sslmode=require` stays refused, because libpq clients do not verify with it. The README explains the Prisma 7 path: keep `verify-full` for the app and rewrite the URL for the CLI in `prisma.config.ts`.
+- CI, `npm run check` and the pre-commit hook fail on any import cycle (`npm run cycles`, madge 8.0.0 pinned as a dev dependency).
+
+### Notes
+- A MySQL `db-credential` with an IP-literal host and TLS is still refused. mysql2 3.27.0, the latest release, cannot verify an IP before login (upstream PR sidorares/node-mysql2#2295 is still open).
+
 ## [3.2.0] - 2026-12-20
 
 The 3.2.0 rows of the Release plan in RELEASE_POLICY.md.

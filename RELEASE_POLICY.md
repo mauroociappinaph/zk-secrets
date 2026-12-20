@@ -79,10 +79,11 @@ Audit fixes for 3.0.0 (odd/tasks/audit-fixes-3.1.md): db-credential hardening, a
 ### 3.2.0 — released 2026-12-20
 `zks audit restore` runs inside one SQLite transaction, so concurrent writers keep their records. The capture commands exist once, with no import cycles.
 
-### 3.2.1 — next
-| Item | Why deferred | Cost while open |
-| --- | --- | --- |
-| `audit restore` verifies the whole chain while holding the write lock | Needs a design that verifies before `BEGIN` and only re-checks the head inside. | On a very large log a concurrent zks append fails loudly ("database is locked") instead of waiting; no record is lost silently. |
-| `db-credential` with Prisma on PostgreSQL | Prisma does not accept `sslmode=verify-full`, which the `urlParams` rule requires. It needs Prisma-specific TLS keys checked against a real Prisma client. | A Prisma PostgreSQL consumer cannot get a verified-TLS URL from `urlParams` today. |
-| MySQL with an IP-literal host and TLS | mysql2 cannot verify an IP before login; this needs a driver change upstream or a different driver. | Such policies are refused; use the DNS name in the certificate. |
-| A CI check that runs madge | Needs madge as a pinned dev dependency, so it is its own dependency change. | A new import cycle would only show up in review. |
+### 3.2.1 — released 2026-12-20
+- `audit restore` verifies outside the write lock (only O(1) checks inside), and checks the committed log afterwards. The audit log is opened with `busy_timeout` before the WAL switch: a real bug where zks processes starting together could fail with "database is locked", found while chasing a flaky test.
+- `db-credential`: verified TLS URLs for Prisma on PostgreSQL (`client: "prisma"`).
+- CI fails on any import cycle (madge).
+- MySQL with an IP-literal host and TLS stays refused. mysql2 3.27.0 (the latest, pinned) checks an IP host against "localhost" and ignores custom identity checks; the upstream override is still an open PR (sidorares/node-mysql2 #2295, related issue #2177). Revisit when a mysql2 release verifies IP hosts.
+
+### 3.3.0 — next
+Plain-language approval dialogs in the Mac's language (English or Spanish), with the README explaining what each dialog says and what to choose (odd/tasks/release-3.2.1-dialogs.md T6).

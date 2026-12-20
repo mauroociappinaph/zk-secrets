@@ -103,11 +103,20 @@ function withoutChainFields(record: AuditRecord): Omit<AuditRecord, "hash" | "mi
   return rest;
 }
 
+/** The live log was written to between its verification and the write lock; nothing was changed. */
+export class AuditChangedError extends Error {
+  constructor() {
+    super("the audit log changed while the restore was being prepared; nothing was changed");
+    this.name = "AuditChangedError";
+  }
+}
+
 export function openAuditStore(dbPath: string): AuditStore {
   mkdirSync(dirname(dbPath), { recursive: true, mode: 0o700 });
   const db = new DatabaseSync(dbPath);
   chmodSync(dbPath, 0o600);
-  db.exec("PRAGMA journal_mode=WAL; PRAGMA busy_timeout=5000;");
+  // The busy timeout comes first: switching to WAL takes locks, and processes opening the log at the same instant would otherwise fail with "database is locked".
+  db.exec("PRAGMA busy_timeout=5000; PRAGMA journal_mode=WAL;");
   db.exec(SCHEMA);
   const columns = (db.prepare("PRAGMA table_info(audit)").all() as Row[]).map((c) => String(c.name));
   if (!columns.includes("approval")) db.exec(APPROVAL_MIGRATION);
@@ -136,26 +145,31 @@ export function openAuditStore(dbPath: string): AuditStore {
       return value;
     });
 
+  /** Checks a record's text fields and its link and hash against `prev`; O(1) per record, touches no database. */
+  const checkRecord = (record: AuditRecord, prev: string): void => {
+    // A text that already looks compressed would be stored raw and then fail to read back forever.
+    for (const field of COMPRESSIBLE_FIELDS) {
+      const value = record[field as keyof AuditRecord];
+      if (typeof value !== "string") continue;
+      let roundTrips = false;
+      try {
+        roundTrips = decompressText(compressText(value)) === value;
+      } catch {
+        roundTrips = false;
+      }
+      if (!roundTrips) throw new Error(`audit record ${record.auditId} has a ${field} that cannot be stored safely`);
+    }
+    if (record.prevHash !== prev || computeHash(prev, withoutChainFields(record)) !== record.hash) {
+      throw new Error(`audit chain does not continue at ${record.auditId}`);
+    }
+  };
+
   /** Inserts the records after `start`, checking each one; the caller owns the transaction. Returns the new head hash. */
   const insertChain = (records: AuditRecord[], start: string): string => {
     let prev = start;
     for (const original of records) {
       const record: AuditRecord = { ...original };
-      // A text that already looks compressed would be stored raw and then fail to read back forever.
-      for (const field of COMPRESSIBLE_FIELDS) {
-        const value = record[field as keyof AuditRecord];
-        if (typeof value !== "string") continue;
-        let roundTrips = false;
-        try {
-          roundTrips = decompressText(compressText(value)) === value;
-        } catch {
-          roundTrips = false;
-        }
-        if (!roundTrips) throw new Error(`audit record ${record.auditId} has a ${field} that cannot be stored safely`);
-      }
-      if (record.prevHash !== prev || computeHash(prev, withoutChainFields(record)) !== record.hash) {
-        throw new Error(`audit chain does not continue at ${record.auditId}`);
-      }
+      checkRecord(record, prev);
       insert.run(...toParams(record));
       prev = record.hash;
     }
@@ -164,27 +178,38 @@ export function openAuditStore(dbPath: string): AuditStore {
 
   const store: AuditStore = {
     async replaceChain(records, options = {}) {
+      // Everything O(n) that only reads happens BEFORE the write lock, so a long log never makes a concurrent
+      // writer wait past busy_timeout: the live chain against the caller's anchor, and the new records in memory.
+      const previousHead = store.head();
+      // True only when the live chain is intact and contains the caller's anchor (previousHead then extends it).
+      const anchorVerified = options.anchor ? store.verify(options.anchor).ok : false;
+      let prev = GENESIS_HASH;
+      for (const record of records) {
+        checkRecord(record, prev);
+        prev = record.hash;
+      }
       // BEGIN IMMEDIATE waits (busy_timeout) for other writers, then blocks them until COMMIT/ROLLBACK.
       db.exec("BEGIN IMMEDIATE");
       try {
-        const previousHead = store.head();
-        // True only when the live chain is intact and contains the caller's anchor (previousHead then extends it).
-        const anchorVerified = options.anchor ? store.verify(options.anchor).ok : false;
+        // O(1): the log verified above must still be the one that is replaced.
+        const lockedHead = store.head();
+        if (lockedHead.count !== previousHead.count || lockedHead.hash !== previousHead.hash) throw new AuditChangedError();
         // Dropping the append-only triggers is safe only here: it happens in this same transaction,
         // after the human approved the restore, and the canonical triggers are re-created before
         // COMMIT. Any failure rolls the whole transaction back, which brings the triggers back with it.
         for (const trigger of ["audit_no_delete", "audit_no_update", "audit_no_update_approval"]) db.exec(`DROP TRIGGER IF EXISTS ${trigger}`);
         db.exec("DELETE FROM audit");
         db.exec("DELETE FROM sqlite_sequence WHERE name = 'audit'");
-        insertChain(records, GENESIS_HASH);
+        // The records were checked above (and the backup in a scratch database before the dialog): insert only.
+        for (const record of records) insert.run(...toParams({ ...record }));
         db.exec(SCHEMA);
         db.exec(APPROVAL_TRIGGER);
+        // O(1) guard: the rows now stored end exactly at the last verified record.
         const head = store.head();
+        if (head.count !== records.length || head.hash !== prev) throw new Error("the replaced audit log does not match the records given");
         if (options.expectedHead && (head.count !== options.expectedHead.count || head.hash !== options.expectedHead.hash)) {
           throw new Error("the replaced audit log does not match the expected head");
         }
-        const verification = store.verify(head);
-        if (!verification.ok) throw new Error(`the replaced audit log does not verify (${verification.brokenAt ?? "broken"})`);
         // Awaited with the lock still held (node:sqlite keeps the transaction open across awaits on
         // this connection): the caller's other writes (Keychain, trust.json) happen before COMMIT, and if
         // any of them throws, the ROLLBACK leaves rows, triggers and every concurrent writer's records untouched.
