@@ -168,6 +168,8 @@ export function openAuditStore(dbPath: string): AuditStore {
       db.exec("BEGIN IMMEDIATE");
       try {
         const previousHead = store.head();
+        // True only when the live chain is intact and contains the caller's anchor (previousHead then extends it).
+        const anchorVerified = options.anchor ? store.verify(options.anchor).ok : false;
         // Dropping the append-only triggers is safe only here: it happens in this same transaction,
         // after the human approved the restore, and the canonical triggers are re-created before
         // COMMIT. Any failure rolls the whole transaction back, which brings the triggers back with it.
@@ -186,7 +188,7 @@ export function openAuditStore(dbPath: string): AuditStore {
         // Awaited with the lock still held (node:sqlite keeps the transaction open across awaits on
         // this connection): the caller's other writes (Keychain, trust.json) happen before COMMIT, and if
         // any of them throws, the ROLLBACK leaves rows, triggers and every concurrent writer's records untouched.
-        await options.beforeCommit?.({ previousHead });
+        await options.beforeCommit?.({ previousHead, anchorVerified });
         db.exec("COMMIT");
       } catch (error) {
         // An error SQLite already rolled back itself (e.g. SQLITE_FULL) leaves no transaction: do not mask the original error.

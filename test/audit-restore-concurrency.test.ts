@@ -325,6 +325,30 @@ for (const what of ["trust", "anchor"] as const) {
   });
 }
 
+for (const what of ["trust", "anchor"] as const) {
+  test(`restore: a ${what} write failure with a rewritten live log keeps the old anchor, so verify still fails`, async () => {
+    const { h, paths } = setup();
+    await seedLocal(h, 3);
+    const anchorBefore = h.keychain.store.get(ANCHOR_KEY);
+    // The history is rewritten outside zks (append-only trigger dropped, last record replaced by another that
+    // chains validly): the log verifies by itself but no longer matches the anchor.
+    const raw = new DatabaseSync(paths.auditDb);
+    raw.exec("DROP TRIGGER audit_no_delete");
+    raw.exec("DELETE FROM audit WHERE seq = 3");
+    raw.close();
+    const rewriter = openAuditStore(paths.auditDb);
+    rewriter.append(entry("REWRITTEN"));
+    rewriter.close();
+    assert.equal((await run(["audit", "verify"], h.deps)).exitCode, 1);
+    const message = failOnce(h, what);
+    const out = await restoreFrom(h, makeArchive(2));
+    assert.equal(out.exitCode, 1);
+    assert.equal(out.body.error.message, message);
+    assert.equal(h.keychain.store.get(ANCHOR_KEY), anchorBefore);
+    assert.equal((await run(["audit", "verify"], h.deps)).exitCode, 1);
+  });
+}
+
 for (const prior of [false, true]) {
   test(`restore: a writeTrust that persists the backup's trust and then throws is rolled back (${prior ? "to the previous trust" : "to an empty trust"})`, async () => {
     const { h, paths } = setup();

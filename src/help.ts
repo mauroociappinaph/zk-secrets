@@ -108,8 +108,10 @@ Usage:
                                               transaction on the live audit.db, committed after the anchor and trust.json
                                               are written. A concurrent zks process waits up to 5 s; if the restore holds
                                               the lock longer (e.g. a Keychain prompt) its audit append fails with
-                                              "database is locked" and nothing is written to a lost file. A log that
-                                              changed after you approved, a failure or a denial leaves everything unchanged
+                                              "database is locked" and nothing is written to a lost file. A denial, or
+                                              a log that changed after you approved, changes nothing; a failing step puts
+                                              back the log and trust.json and returns the anchor to its old value (it
+                                              moves up to the log's head only if the log verified against it)
   zks db-credential sweep NAME [--all] [--policy FILE]
                                               Drop the expired database users zks created for the
                                               db-credential variable NAME; --all drops every one now

@@ -2103,13 +2103,16 @@ async function audit(deps: Deps, sub: string | undefined, flags: Map<string, str
           // triggers (and anything other processes appended meanwhile) stay exactly as they were, and only
           // the anchor/trust already written are put back.
           let previousHead: { count: number; hash: string } = current;
+          let anchorVerified = false;
           let anchorTouched = false;
           let trustTouched = false;
           try {
             await store.replaceChain(verified, {
               expectedHead: anchor,
+              anchor: previousAnchor ?? undefined,
               beforeCommit: async (info) => {
                 previousHead = info.previousHead;
+                anchorVerified = info.anchorVerified;
                 // The lock is held: what is replaced must be exactly what the human saw in the dialog.
                 if (previousHead.count !== current.count || previousHead.hash !== current.hash) {
                   throw new UsageError("restore: the audit log changed after you approved; nothing was changed, run restore again");
@@ -2138,8 +2141,13 @@ async function audit(deps: Deps, sub: string | undefined, flags: Map<string, str
             if (anchorTouched) {
               await step(
                 "Keychain anchor",
-                // The head read inside the transaction (still the live head after the rollback), not the possibly stale old anchor.
-                () => (previousAnchor ? writeAuditAnchor(deps.keychain, previousHead) : deps.keychain.remove(ZKS_KEYCHAIN_SERVICE, AUDIT_ANCHOR_ACCOUNT)),
+                // Back to the old anchor exactly. It advances to the live head only when the live chain verified against
+                // that anchor inside the transaction (records were appended after it): a log that had already diverged
+                // from its anchor is never re-anchored, which would erase the tamper evidence.
+                () =>
+                  previousAnchor
+                    ? writeAuditAnchor(deps.keychain, anchorVerified ? previousHead : previousAnchor)
+                    : deps.keychain.remove(ZKS_KEYCHAIN_SERVICE, AUDIT_ANCHOR_ACCOUNT),
               );
             }
             const message = error instanceof Error ? error.message : String(error);
