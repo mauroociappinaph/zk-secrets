@@ -25,6 +25,8 @@ export interface SourceDeps {
   realpath?: (path: string) => Promise<string>;
   /** Opens a database connection for db-credential; tests inject a fake. */
   dbConnect?: DbConnect;
+  /** Receives a non-fatal source warning (variable, code, message without values). */
+  warn?: (variable: string, code: string, message: string) => void;
   /** Leave the clipboard as is after reading it; the caller clears it (apply, once every write succeeded). */
   keepClipboard?: boolean;
 }
@@ -78,7 +80,7 @@ async function resolveSource(name: string, source: SourceSpec, deps: SourceDeps)
     case "db-credential": {
       // The URL is the secret; it goes to the targets and is never printed.
       const ca = source.ca ? await readCa(source.ca, name, deps) : undefined;
-      return SecretBuffer.fromString((await resolveDBCredential(source, { keychain: deps.keychain, connect: deps.dbConnect, scope: name, ca })).url);
+      return SecretBuffer.fromString((await resolveDBCredential(source, { keychain: deps.keychain, connect: deps.dbConnect, scope: name, ca, warn: (code, message) => deps.warn?.(name, code, message) })).url);
     }
   }
 }

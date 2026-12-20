@@ -42,6 +42,8 @@ export interface DbCredentialDeps {
   scope?: string;
   /** PEM contents of `source.ca`, read by the resolver (inside the project); never read from disk here. */
   ca?: string;
+  /** Receives a housekeeping failure (never blocks the credential): a stable code and a message without values. */
+  warn?: (code: "db_sweep_failed" | "db_drop_failed", message: string) => void;
 }
 
 export const DEFAULT_TTL = "1h";
@@ -441,9 +443,16 @@ export async function resolveDBCredential(source: DbCredentialSource, deps: DbCr
     }
     // Housekeeping: an admin allowed to create users but not to list them still gets its credential.
     await killOrphanSessions(client, source, deps.scope ?? "");
-    await sweepable(client, source, false, deps.scope)
-      .then((users) => dropUsers(client!, source, users))
-      .catch(() => undefined);
+    try {
+      const swept = await dropUsers(client, source, await sweepable(client, source, false, deps.scope));
+      for (const f of swept.failed) deps.warn?.("db_drop_failed", `db-credential for ${source.database}: dropping ${f.user} failed (${f.code})`);
+    } catch (error) {
+      const code = (error as { code?: unknown })?.code;
+      deps.warn?.(
+        "db_sweep_failed",
+        `db-credential for ${source.database}: listing expired users failed${typeof code === "string" ? ` (${code})` : ""}; expired users may pile up, run zks db-credential sweep`,
+      );
+    }
     if (engine === "postgres") {
       const [create, ...grantSql] = postgresCreateSql(source.database, user, password, expiresAt, grants);
       await client.query(create!);
