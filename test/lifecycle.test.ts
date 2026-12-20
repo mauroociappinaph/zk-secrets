@@ -43,7 +43,7 @@ test("S7: rotate writes a new value to every target plus its dependents, with th
   const out = await run(["rotate", "DB_PASSWORD"], h.deps);
   assert.equal(out.exitCode, 0, out.stdout);
   assert.equal(h.human.approvals.length, asked + 1, "rotate must always ask");
-  assert.match(h.human.approvals.at(-1)![0]!, /^Rotate DB_PASSWORD: /);
+  assert.match(h.human.approvals.at(-1)![0]!, /^zks wants to rotate DB_PASSWORD in project /);
   assert.deepEqual(writes(h).sort(), ["prj_1/DATABASE_URL", "prj_1/DB_PASSWORD", "prj_2/DB_PASSWORD"]);
   const body = parse(out.stdout);
   assert.equal(body.ok, true);

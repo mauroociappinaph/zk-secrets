@@ -13,7 +13,8 @@ import { zksPaths } from "../src/platform/paths.ts";
 import { TRUST_HMAC_ACCOUNT, saveTrust } from "../src/policy/trust.ts";
 import { MAX_LINES } from "../src/gate/dialog.ts";
 import { UsageError, run } from "../src/run.ts";
-import { harness, parse, tempDir, type ExecCall, type TestHarness } from "./helpers.ts";
+import { assertPlainDialog, harness, parse, tempDir, type ExecCall, type TestHarness } from "./helpers.ts";
+import type { Lang } from "../src/gate/messages.ts";
 
 const entry = (variableName: string): AuditEntryInput => ({
   ts: "2026-11-04T12:00:00.000Z",
@@ -171,7 +172,7 @@ test("import: approval appends the records verbatim, audits the import and updat
   assert.equal(out.exitCode, 0);
   assert.equal(out.body.imported, 3);
   assert.equal(out.body.newCount, 5);
-  assert.match(h.human.approvals[0]!.join("\n"), /3 audit record\(s\)[\s\S]*Projects: web/);
+  assert.match(h.human.approvals[0]!.join("\n"), /3 records[\s\S]*Projects: web/);
   const store = h.deps.openAudit();
   assert.deepEqual(store.verify({ count: 5, hash: out.body.newHash }), { ok: true, count: 5 });
   const records = store.list({ limit: 10 });
@@ -296,7 +297,7 @@ test("restore: approval replaces audit.db, trust.json and the anchor from a veri
   const out = await restoreFrom(h, makeArchive({ records: 3 }));
   assert.equal(out.exitCode, 0);
   assert.equal(out.body.restored, true);
-  assert.match(h.human.approvals[0]!.join("\n"), /Backup: 3 audit record\(s\), 1 trusted destination\(s\):\n {2}github:acme/);
+  assert.match(h.human.approvals[0]!.join("\n"), /Backup: 3 audit records and 1 always-approved place:\n {2}github:acme/);
   const store = h.deps.openAudit();
   const names = store.list({ limit: 10 }).map((r) => r.variableName);
   assert.deepEqual(names.slice(1).reverse(), ["B0", "B1", "B2"]);
@@ -545,10 +546,10 @@ test("import: the dialog shows actors, dates, actions and approvals with control
   for (const line of lines) assert.doesNotMatch(line, /[^\x20-\x7E]/);
   const text = lines.join("\n");
   assert.match(text, /web\?EVIL\?/);
-  assert.match(text, /Actors: someone\/pi:s1/);
-  assert.match(text, /From 2026-10-01T00:00:00.000Z to 2026-10-02T00:00:00.000Z/);
+  assert.match(text, /Done by: someone\/pi:s1/);
+  assert.match(text, /Period: from 2026-10-01T00:00:00.000Z to 2026-10-02T00:00:00.000Z/);
   assert.match(text, /Actions: set/);
-  assert.match(text, /Approval claimed: none/);
+  assert.match(text, /How the file says they were approved: none/);
 });
 
 test("restore: records keep their mirroredAt from the verified backup", async () => {
@@ -634,7 +635,7 @@ test("restore: a local log that is a strict prefix of a longer backup shows neit
   assert.equal(out.exitCode, 0);
   const text = h.human.approvals[0]!.join("\n");
   assert.doesNotMatch(text, /OLDER|differs/);
-  assert.match(text, /Backup: 3 audit record\(s\)/);
+  assert.match(text, /Backup: 3 audit records/);
 });
 
 test("restore: the divergence warning survives the dialog line cap with many destinations", async () => {
@@ -726,3 +727,24 @@ test("backup: a local chain that does not verify is refused and nothing is writt
   assert.equal(h.exec.calls.some((c) => c.command === "tar"), false);
 });
 
+
+for (const lang of ["en", "es"] as Lang[]) {
+  test(`${lang}: the import and restore dialogs use plain words within the limits`, async () => {
+    const imported = setup({ approve: false });
+    imported.h.deps.lang = lang;
+    const head = await seedLocal(imported.h, 1);
+    assert.equal((await importFile(imported.h, forge(head.hash, 2, "web\nEVIL\u202e"))).exitCode, 3);
+    assert.equal(imported.h.human.dialogs.length, 1);
+    assertPlainDialog(imported.h.human.dialogs[0]!, lang);
+
+    const restored = setup({ approve: false });
+    restored.h.deps.lang = lang;
+    await seedLocal(restored.h, 3);
+    assert.equal((await restoreFrom(restored.h, makeArchive({ records: 2, trustCount: 40 }))).exitCode, 3);
+    assert.equal(restored.h.human.dialogs.length, 1);
+    const dialog = restored.h.human.dialogs[0]!;
+    assertPlainDialog(dialog, lang);
+    assert.match(dialog.lines.join("\n"), lang === "es" ? /ADVERTENCIA[^\n]*\n[^\n]*ADVERTENCIA/ : /WARNING[^\n]*\n[^\n]*WARNING/);
+    assert.match(dialog.lines.join("\n"), lang === "es" ? /y 25 más/ : /and 25 more/);
+  });
+}

@@ -143,7 +143,7 @@ test("S5: denying the dialog writes nothing, audits denied and exits 3", async (
   assert.equal(h.aws.calls.length, 0);
   assert.equal(h.exec.calls.length, 0);
   assert.equal(h.human.approvals.length, 1);
-  assert.ok(h.human.approvals[0]!.some((l) => l === "- STRIPE_SECRET_KEY -> vercel project prj_1 team team_1 env production+preview [secret; Keychain hismia/stripe] (target vercel-prod) [NEW destination]"));
+  assert.ok(h.human.approvals[0]!.some((l) => l === "- STRIPE_SECRET_KEY (secret) -> Vercel project prj_1 (team team_1, production + preview); value: from the Keychain hismia/stripe [NEW place]"));
   const store = openAuditStore(h.auditDb);
   assert.deepEqual(store.list().map((r) => r.result), Array(6).fill("denied"));
   store.close();
@@ -176,7 +176,7 @@ test("S2: a prompt source asks the human once per variable and reuses the value 
   const out = await run(["apply"], h.deps);
 
   assert.equal(out.exitCode, 0, out.stdout);
-  assert.deepEqual(h.human.prompts, ["Value for API_KEY"]);
+  assert.deepEqual(h.human.prompts, ["Type the value for API_KEY. It is hidden and the agent never sees it."]);
   assert.equal(h.aws.calls.length, 2);
   assert.ok(!out.stdout.includes(CANARY));
 });

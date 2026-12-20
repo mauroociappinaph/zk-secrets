@@ -167,7 +167,7 @@ test("S1: --generate-password over an existing item asks first; denial keeps the
   const out = await run(PASSWORD, h.deps);
   assert.equal(out.exitCode, 3, out.stdout);
   assert.deepEqual(h.human.approvals, [
-    ["Replace the Keychain item app/root?", `New value: a random password zks generates, filled into ${ORIGIN} (TaskSpace 4, page p1)`],
+    ["zks wants to REPLACE the secret saved in the Keychain as app/root.", `The new value is a random password made by zks and typed into ${ORIGIN} (browser window 4, page p1).`],
   ]);
   assert.equal(h.keychain.store.get("app/root"), "old");
   assert.equal(egoCalls(h).length, 0);

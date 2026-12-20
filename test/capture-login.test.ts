@@ -59,18 +59,18 @@ function without(argv: string[], flag: string): string[] {
   return [...argv.slice(0, i), ...argv.slice(i + 2)];
 }
 
-function dialog(browser: string, provenance = "The item was captured from unknown."): string[] {
+function dialog(browser: string, provenance = "It was saved from an unknown place."): string[] {
   return [
-    `Log in to ${ORIGIN}?`,
+    `zks wants to log in to ${ORIGIN}.`,
     `Page: ${URL_}`,
-    `User: ${USER}`,
-    `Password: Keychain item ${ITEM}, typed into the password field, then the form is submitted (log in).`,
+    `User name: ${USER}`,
+    `Password: the one saved in the Keychain as ${ITEM}. zks types it into the password box and submits the form.`,
     provenance,
-    `Browser: ${browser}; the logged-in session then stays in that browser profile.`,
-    "zks asks on every login.",
+    `Browser: ${browser}. The login stays open there afterwards.`,
+    "zks asks every time.",
   ];
 }
-const AGENT_BROWSER = "TaskSpace 4, page p1";
+const AGENT_BROWSER = "browser window 4, page p1";
 
 async function refused(argv: string[], message: string) {
   const h = withItem();
@@ -201,8 +201,8 @@ test("S2: the dialog names where the item was captured, and a changed item", asy
   h.keychain.modified.set(ITEM, new Date("2026-11-04T11:30:00.000Z"));
   await run(LOGIN, h.deps);
   assert.deepEqual(h.human.approvals, [
-    dialog(AGENT_BROWSER, "The item was captured from https://portal.example."),
-    dialog(AGENT_BROWSER, "The item was captured from https://portal.example, but it changed after that capture."),
+    dialog(AGENT_BROWSER, "It was saved from https://portal.example."),
+    dialog(AGENT_BROWSER, "It was saved from https://portal.example, but it was changed after that."),
   ]);
 });
 
@@ -313,9 +313,9 @@ test("S2 (cPanel): capture login still refuses the service zks for a cPanel toke
   await refused(argv, "capture login cannot use the Keychain service zks");
 });
 
-test("S2: a dialog line over 300 characters is dialog_too_long; nothing is read", async () => {
+test("S2: a dialog line over 420 characters is dialog_too_long; nothing is read", async () => {
   const h = withItem();
-  const out = await run(replace(LOGIN, "--url", `${URL_}?${"a".repeat(400)}`), h.deps);
+  const out = await run(replace(LOGIN, "--url", `${URL_}?${"a".repeat(500)}`), h.deps);
   assert.equal(out.exitCode, 2, out.stdout);
   assert.deepEqual(parse(out.stdout), {
     ok: false,
@@ -324,10 +324,10 @@ test("S2: a dialog line over 300 characters is dialog_too_long; nothing is read"
   assert.equal(egoCalls(h).length + h.human.approvals.length, 0);
 });
 
-const TOO_LONG = "the approval text is too long for one dialog (a line over 300 characters: shorten --url, --user or the --from item name)";
+const TOO_LONG = "the approval text is too long for one dialog (a line over 420 characters: shorten --url, --user or the --from item name)";
 
 test("R3-003: dialog_too_long names every flag that can make a line long, including the --from item name", async () => {
-  for (const argv of [replace(LOGIN, "--from", `${"s".repeat(128)}/${"a".repeat(128)}`)]) {
+  for (const argv of [replace(replace(LOGIN, "--from", `${"s".repeat(128)}/${"a".repeat(128)}`), "--url", `${URL_}?${"a".repeat(500)}`)]) {
     const h = withItem({ keychain: { [argv[argv.indexOf("--from") + 1]!]: CANARY } });
     const out = await run(argv, h.deps);
     assert.equal(out.exitCode, 2, out.stdout);
@@ -355,7 +355,7 @@ test("S1: an isolated login runs in the capture profile; no profile is isolated_
   const out = await run(ISO_LOGIN, h.deps);
   assert.equal(out.exitCode, 0, out.stdout);
   assert.equal(parse(out.stdout).isolated, true);
-  assert.deepEqual(h.human.approvals, [dialog(`isolated ego-browser profile ${PROFILE}`)]);
+  assert.deepEqual(h.human.approvals, [dialog(`the separate browser profile ${PROFILE}`)]);
   const script = egoCalls(h)[0]!.input;
   assert.ok(script.includes(`"isolated":{"profileId":"${PROFILE}","url":"${URL_}","name":"zks-capture-0707070707070707"}`));
 
@@ -521,7 +521,7 @@ test("S4: --recipe fills the missing flags; explicit flags win", async () => {
   assert.ok(script.includes('"selector":"#password"'));
   assert.ok(script.includes('"origin":"https://www.hostgator.com"'));
   assert.ok(script.includes('"login":{"url":"https://www.hostgator.com/my-account/login","user":"admin@example.com","userSelector":"#userLoginName","submitSelector":"button[type=submit]","successSelector":null}'));
-  assert.equal(h.human.approvals[0]![0], "Log in to https://www.hostgator.com?");
+  assert.equal(h.human.approvals[0]![0], "zks wants to log in to https://www.hostgator.com.");
 
   const own = withItem({ exec: ego('ZKS_RESULT {"ok":true,"loggedIn":true,"finalOrigin":"https://www.hostgator.com"}') });
   await run([...base, "--submit-selector", "#go", "--success-selector", "#dashboard"], own.deps);
@@ -545,7 +545,7 @@ test("hostinger S2: --recipe hostinger logs in at auth.hostinger.com; landing on
   assert.ok(script.includes('"selector":"input[type=password]"'));
   assert.ok(script.includes('"origin":"https://auth.hostinger.com"'));
   assert.ok(script.includes('"login":{"url":"https://auth.hostinger.com/login","user":"admin@example.com","userSelector":"input[type=email]","submitSelector":"button[type=submit]","successSelector":null}'));
-  assert.equal(h.human.approvals[0]![0], "Log in to https://auth.hostinger.com?");
+  assert.equal(h.human.approvals[0]![0], "zks wants to log in to https://auth.hostinger.com.");
 
   // No allowed landing origin exists for recipes (odd/tasks/zks-hostinger.md L4).
   const away = withItem({ exec: ego('ZKS_RESULT {"ok":false,"code":"login_redirected","finalOrigin":"https://hpanel.hostinger.com"}') });

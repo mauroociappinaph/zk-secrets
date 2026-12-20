@@ -7,6 +7,7 @@
 import { randomBytes as nodeRandomBytes } from "node:crypto";
 import { join, basename, dirname, relative, resolve as resolvePath, sep, isAbsolute } from "node:path";
 import { isUtf8 } from "node:buffer";
+import { UNKNOWN_PLACE, resolveMessages } from "../gate/messages.ts";
 import { LOGIN_RECIPES, loginRecipe } from "../capture/recipes.ts";
 import { runCapture, runLogin } from "../capture/run.ts";
 import { CAPTURE_WAIT_MS, ISOLATED_PAGE, type CaptureErrorCode, type CaptureOutcome, type LoginPending } from "../capture/script.ts";
@@ -303,15 +304,9 @@ export async function captureClipboard(deps: Deps, flags: Map<string, string>, r
     let previous: SecretBuffer | null = null;
     const exists = await deps.keychain.has(service, account);
     approval = "dialog";
-    const approved = exists
-      ? await deps.human.approve("zks: replace Keychain item", [
-          `Replace the Keychain item ${store}?`,
-          "New value: read from the clipboard, which zks then clears",
-        ])
-      : await deps.human.approve("zks: store the clipboard", [
-          `Store the clipboard in the Keychain item ${store}?`,
-          "zks clears the clipboard afterwards",
-        ]);
+    const clipboardMessages = await resolveMessages(deps.lang);
+    const clipboardDialog = exists ? clipboardMessages.replaceFromClipboard(store) : clipboardMessages.storeClipboard(store);
+    const approved = await deps.human.approve(clipboardDialog.title, clipboardDialog.lines);
     if (!approved) {
       const message = exists ? undefined : "storing the clipboard was not approved; the clipboard was not read";
       return await finish("denied", { code: "not_approved", ...(message ? { message } : {}) });
@@ -475,19 +470,20 @@ export async function captureFile(deps: Deps, flags: Map<string, string>, path: 
     // Always one dialog before the file is read: the replace dialog for an existing item.
     let previous: SecretBuffer | null = null;
     const exists = await deps.keychain.has(service, account);
-    const lines = exists
-      ? [`Replace the Keychain item ${store}?`, `New value: the file ${file} (${info.size} bytes), which zks then deletes`]
-      : [`Store the file ${file} (${info.size} bytes) in the Keychain item ${store}?`, "zks deletes the file afterwards"];
+    const fileDialog = exists
+      ? (await resolveMessages(deps.lang)).replaceFromFile(store, file, info.size)
+      : (await resolveMessages(deps.lang)).storeFile(store, file, info.size);
+    const lines = fileDialog.lines;
     // The dialog shows the whole path or nothing: a cut line could hide where the file is.
     if (lines.some((line) => line.length > MAX_DIALOG_LINE)) {
       return json(EXIT_USAGE, {
         ok: false,
         ...base,
-        error: { code: "dialog_too_long", message: "the approval text is too long for one dialog (a line over 300 characters: shorten the path)" },
+        error: { code: "dialog_too_long", message: "the approval text is too long for one dialog (a line over 420 characters: shorten the path)" },
       });
     }
     approval = "dialog";
-    const approved = await deps.human.approve(exists ? "zks: replace Keychain item" : "zks: store a file", lines);
+    const approved = await deps.human.approve(fileDialog.title, lines);
     if (!approved) {
       const message = exists ? undefined : "storing the file was not approved; the file was not read";
       return await finish("denied", { code: "not_approved", ...(message ? { message } : {}) });
@@ -738,27 +734,24 @@ export async function capture(
       const unchanged = recorded !== null && modified !== null && recorded.itemModified !== "" && modified.toISOString() === recorded.itemModified;
       if (recorded === null || recorded.origin !== req.origin || !unchanged) {
         approval = "dialog";
-        const from = recorded?.origin || "unknown";
+        const from = recorded?.origin || UNKNOWN_PLACE;
         const changed = recorded !== null && recorded.origin === req.origin && !unchanged;
-        const lines = [
-          `Fill ${store} into ${req.origin}?`,
-          changed ? `It was captured from ${from}, but the item changed after that capture.` : `It was captured from ${from}.`,
-        ];
-        if (!(await deps.human.approve("zks: fill a stored secret", lines))) {
+        const fill = (await resolveMessages(deps.lang)).fillStored({ store, origin: req.origin ?? "", from, changed });
+        if (!(await deps.human.approve(fill.title, fill.lines))) {
           return await finish("denied", { code: "not_approved", message: "filling the stored item into this origin was not approved" });
         }
       }
     } else if (await deps.keychain.has(req.service, req.account)) {
       existed = true;
       approval = "dialog";
-      const where = req.isolated
-        ? `${req.origin} (isolated ego-browser profile ${profileId})`
-        : `${req.origin ?? "the current page, origin not checked"} (TaskSpace ${req.space}, page ${req.page})`;
-      const lines = [
-        `Replace the Keychain item ${store}?`,
-        req.mode === "read" ? `New value: read from ${where}` : `New value: a random password zks generates, filled into ${where}`,
-      ];
-      if (!(await deps.human.approve("zks: replace Keychain item", lines))) return await finish("denied", { code: "not_approved" });
+      const replace = (await resolveMessages(deps.lang)).replaceFromBrowser({
+        store,
+        mode: req.mode === "read" ? "read" : "generate",
+        where: req.isolated
+          ? { isolated: true, origin: req.origin, profile: profileId ?? "" }
+          : { isolated: false, origin: req.origin ?? null, space: String(req.space), page: String(req.page) },
+      });
+      if (!(await deps.human.approve(replace.title, replace.lines))) return await finish("denied", { code: "not_approved" });
     }
 
     // An approved replacement keeps the old value in memory only, to write it back if the capture
@@ -978,26 +971,26 @@ export async function captureLogin(deps: Deps, flags: Map<string, string>): Prom
     // Metadata only: where the item came from, and whether it changed since that capture.
     const recorded = audit.lastCapture(item);
     const modified = await deps.keychain.modifiedAt(req.service, req.account);
-    const from = recorded?.origin || "unknown";
+    const from = recorded?.origin || UNKNOWN_PLACE;
     const changed = recorded !== null && (recorded.itemModified === "" || modified === null || modified.toISOString() !== recorded.itemModified);
-    const browser = req.isolated ? `isolated ego-browser profile ${profileId}` : `TaskSpace ${req.space}, page ${req.page}`;
-    const lines = [
-      `Log in to ${req.origin}?`,
-      `Page: ${req.url}`,
-      `User: ${req.user}`,
-      `Password: Keychain item ${item}, typed into the password field, then the form is submitted (log in).`,
-      changed ? `The item was captured from ${from}, but it changed after that capture.` : `The item was captured from ${from}.`,
-      `Browser: ${browser}; the logged-in session then stays in that browser profile.`,
-      "zks asks on every login.",
-    ];
+    const loginDialog = (await resolveMessages(deps.lang)).login({
+      origin: req.origin,
+      url: req.url,
+      user: req.user,
+      item,
+      from,
+      changed,
+      browser: req.isolated ? { isolated: true, profile: profileId ?? "" } : { isolated: false, space: String(req.space), page: String(req.page) },
+    });
+    const lines = loginDialog.lines;
     if (lines.some((line) => line.length > MAX_DIALOG_LINE)) {
       return json(EXIT_USAGE, {
         ok: false,
-        error: { code: "dialog_too_long", message: "the approval text is too long for one dialog (a line over 300 characters: shorten --url, --user or the --from item name)" },
+        error: { code: "dialog_too_long", message: "the approval text is too long for one dialog (a line over 420 characters: shorten --url, --user or the --from item name)" },
       });
     }
     approval = "dialog";
-    if (!(await deps.human.approve("zks: log in to a website", lines))) {
+    if (!(await deps.human.approve(loginDialog.title, lines))) {
       return await finish("denied", { code: "not_approved", message: "the login was not approved; nothing was read" });
     }
 
