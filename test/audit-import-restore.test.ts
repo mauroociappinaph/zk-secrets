@@ -1,0 +1,344 @@
+import assert from "node:assert/strict";
+import { spawnSync } from "node:child_process";
+import { createHmac } from "node:crypto";
+import { existsSync, mkdirSync, statSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { dirname, join } from "node:path";
+import { DatabaseSync } from "node:sqlite";
+import { test } from "node:test";
+import { writeAuditAnchor } from "../src/audit/anchor.ts";
+import { GENESIS_HASH, canonicalJson, computeHash, openAuditStore } from "../src/audit/store.ts";
+import type { AuditEntryInput, AuditRecord } from "../src/audit/types.ts";
+import { zksPaths } from "../src/platform/paths.ts";
+import { TRUST_HMAC_ACCOUNT, saveTrust } from "../src/policy/trust.ts";
+import { run } from "../src/run.ts";
+import { harness, parse, tempDir, type ExecCall, type TestHarness } from "./helpers.ts";
+
+const entry = (variableName: string): AuditEntryInput => ({
+  ts: "2026-11-04T12:00:00.000Z",
+  actorHuman: "tester",
+  actorAgent: "pi:s1",
+  project: "web",
+  provider: "vercel",
+  target: "vercel-prod",
+  environment: "production",
+  variableName,
+  action: "set",
+  sensitive: true,
+  sourceKind: "op",
+  result: "applied",
+  providerVersion: "env_1",
+  errorCode: "",
+});
+
+/** Real tar, so backup/restore round-trip through an actual archive. */
+function realTar(call: ExecCall) {
+  if (call.command !== "tar") return {};
+  const r = spawnSync("tar", call.args);
+  return { code: r.status ?? 1, stdout: r.stdout, stderr: r.stderr };
+}
+
+const ANCHOR_KEY = "zks/audit-head";
+const HMAC_SEED = "a".repeat(64);
+
+function setup(options: { approve?: boolean; exec?: (call: ExecCall) => Record<string, unknown> } = {}) {
+  const h = harness({
+    approve: options.approve,
+    keychain: { [`zks/${TRUST_HMAC_ACCOUNT}`]: HMAC_SEED },
+    exec: (call) => options.exec?.(call) ?? realTar(call),
+  });
+  const paths = zksPaths(h.deps.home);
+  h.deps.openAudit = () => openAuditStore(paths.auditDb);
+  return { h, paths };
+}
+
+/** Appends n local records and stores the anchor, like any zks command would. */
+async function seedLocal(h: TestHarness, n: number) {
+  const store = h.deps.openAudit();
+  for (let i = 0; i < n; i++) store.append(entry(`L${i}`));
+  const head = store.head();
+  store.close();
+  await writeAuditAnchor(h.deps.keychain, head);
+  return head;
+}
+
+function snapshot(h: TestHarness) {
+  const store = h.deps.openAudit();
+  const head = store.head();
+  const ids = store.list({ limit: 1000 }).map((r) => r.auditId);
+  store.close();
+  return { head, ids, anchor: h.keychain.store.get(ANCHOR_KEY), trust: JSON.stringify(h.trust) };
+}
+
+type Unhashed = Omit<AuditRecord, "hash" | "mirroredAt">;
+
+function seal(base: Unhashed): AuditRecord {
+  return { ...base, hash: computeHash(base.prevHash, base), mirroredAt: "" };
+}
+
+/** A valid chain of n records continuing prevHash, oldest first. */
+function forge(prevHash: string, n: number, project = "web"): AuditRecord[] {
+  const out: AuditRecord[] = [];
+  let prev = prevHash;
+  for (let i = 0; i < n; i++) {
+    const record = seal({
+      ...entry(`I${i}`),
+      project,
+      ts: `2026-10-0${i + 1}T00:00:00.000Z`,
+      actorHuman: "someone",
+      approval: "",
+      auditId: `01FORGED${i}`.padEnd(26, "0"),
+      prevHash: prev,
+    });
+    out.push(record);
+    prev = record.hash;
+  }
+  return out;
+}
+
+async function importFile(h: TestHarness, records: unknown) {
+  h.files.set(join(h.dir, "in.json"), JSON.stringify(records));
+  const out = await run(["audit", "import", "--input", "in.json"], h.deps);
+  return { exitCode: out.exitCode, body: parse(out.stdout) };
+}
+
+test("import: a record with a tampered hash is refused and nothing changes", async () => {
+  const { h } = setup();
+  const head = await seedLocal(h, 2);
+  const before = snapshot(h);
+  const records = forge(head.hash, 3);
+  records[1] = { ...records[1]!, variableName: "EVIL" };
+  const { exitCode, body } = await importFile(h, records);
+  assert.equal(exitCode, 2);
+  assert.equal(body.ok, false);
+  assert.match(body.error.message, /record 2 has a hash that does not match its content/);
+  assert.deepEqual(snapshot(h), before);
+  assert.equal(h.human.approvals.length, 0);
+});
+
+test("import: a broken prevHash link is refused", async () => {
+  const { h } = setup();
+  const head = await seedLocal(h, 1);
+  const before = snapshot(h);
+  const [first] = forge(head.hash, 1);
+  // Properly hashed, but chained to a predecessor that is not the previous record.
+  const { hash: _h, mirroredAt: _m, ...rest } = first!;
+  const orphan = seal({ ...rest, auditId: "01ORPHAN".padEnd(26, "0"), prevHash: "1".repeat(64) });
+  const { exitCode, body } = await importFile(h, [first, orphan]);
+  assert.equal(exitCode, 2);
+  assert.match(body.error.message, /record 2 does not link to the previous record/);
+  assert.deepEqual(snapshot(h), before);
+});
+
+test("import: a chain that does not start at the local head is refused", async () => {
+  const { h } = setup();
+  await seedLocal(h, 2);
+  const before = snapshot(h);
+  const { exitCode, body } = await importFile(h, forge(GENESIS_HASH, 2));
+  assert.equal(exitCode, 2);
+  assert.match(body.error.message, /first record does not continue the local audit chain/);
+  assert.deepEqual(snapshot(h), before);
+});
+
+test("import: denial exits 3, imports nothing and audits the denial", async () => {
+  const { h } = setup({ approve: false });
+  const head = await seedLocal(h, 1);
+  const out = await importFile(h, forge(head.hash, 2));
+  assert.equal(out.exitCode, 3);
+  assert.equal(out.body.error.code, "not_approved");
+  assert.equal(h.human.approvals.length, 1);
+  const after = snapshot(h);
+  assert.equal(after.head.count, head.count + 1);
+  const store = h.deps.openAudit();
+  const [last] = store.list({ limit: 1 });
+  assert.deepEqual([last!.action, last!.result, last!.errorCode], ["import", "denied", "not_approved"]);
+  assert.ok(!store.list({ limit: 100 }).some((r) => r.variableName.startsWith("I")));
+  assert.deepEqual(store.verify(), { ok: true, count: 2 });
+  store.close();
+  assert.equal(h.keychain.store.get(ANCHOR_KEY), `${after.head.count}:${after.head.hash}`);
+});
+
+test("import: approval appends the records verbatim, audits the import and updates the anchor", async () => {
+  const { h } = setup();
+  const head = await seedLocal(h, 1);
+  const forged = forge(head.hash, 3);
+  // Newest first, as `audit export` writes them.
+  const out = await importFile(h, [...forged].reverse());
+  assert.equal(out.exitCode, 0);
+  assert.equal(out.body.imported, 3);
+  assert.equal(out.body.newCount, 5);
+  assert.match(h.human.approvals[0]!.join("\n"), /3 audit record\(s\)[\s\S]*Projects: web/);
+  const store = h.deps.openAudit();
+  assert.deepEqual(store.verify({ count: 5, hash: out.body.newHash }), { ok: true, count: 5 });
+  const records = store.list({ limit: 10 });
+  assert.deepEqual([records[0]!.action, records[0]!.result, records[0]!.provider], ["import", "applied", "audit"]);
+  const imported = records.find((r) => r.auditId === forged[0]!.auditId)!;
+  assert.equal(imported.ts, forged[0]!.ts);
+  assert.equal(imported.actorHuman, "someone");
+  assert.equal(imported.hash, forged[0]!.hash);
+  store.close();
+  assert.equal(h.keychain.store.get(ANCHOR_KEY), `${out.body.newCount}:${out.body.newHash}`);
+});
+
+// ---- backup / restore ----
+
+/** Builds an archive in a scratch dir: audit.db with n records, a signed trust.json and the anchor. */
+function makeArchive(options: { records: number; breakChain?: boolean; trustSeed?: string; anchorCount?: number }): string {
+  const dir = tempDir();
+  const content = join(dir, "content");
+  mkdirSync(content);
+  const store = openAuditStore(join(content, "audit.db"));
+  for (let i = 0; i < options.records; i++) store.append(entry(`B${i}`));
+  const head = store.head();
+  store.checkpoint();
+  store.close();
+  if (options.breakChain) {
+    const db = new DatabaseSync(join(content, "audit.db"));
+    db.exec("DROP TRIGGER audit_no_update");
+    db.exec("UPDATE audit SET variable_name = 'EVIL' WHERE seq = 1");
+    db.close();
+  }
+  const destinations = [{ addedAt: "2026-11-01T00:00:00.000Z", addedBy: "tester", key: "github:acme" }];
+  const mac = createHmac("sha256", options.trustSeed ?? HMAC_SEED)
+    .update(canonicalJson({ version: 1, destinations }))
+    .digest("hex");
+  writeFileSync(join(content, "trust.json"), JSON.stringify({ version: 1, destinations, mac }));
+  writeFileSync(join(content, "zks-audit-anchor.json"), JSON.stringify({ count: options.anchorCount ?? head.count, hash: head.hash }));
+  const archive = join(dir, "backup.tgz");
+  const r = spawnSync("tar", ["-czf", archive, "-C", content, "audit.db", "trust.json", "zks-audit-anchor.json"]);
+  assert.equal(r.status, 0);
+  return archive;
+}
+
+async function restoreFrom(h: TestHarness, archive: string) {
+  const out = await run(["audit", "restore", "--input", archive], h.deps);
+  return { exitCode: out.exitCode, body: parse(out.stdout) };
+}
+
+/** The scratch directory restore extracted into (the parent of the -C directory it gave tar). */
+function restoreWorkDir(h: TestHarness): string {
+  const call = h.exec.calls.find((c) => c.command === "tar" && c.args[0] === "-xzf")!;
+  return dirname(call.args[call.args.indexOf("-C") + 1]!);
+}
+
+async function seedLocalTrust(h: TestHarness) {
+  const io = { keychain: h.deps.keychain, readTrust: h.deps.readTrust, writeTrust: h.deps.writeTrust, randomBytes: h.deps.randomBytes };
+  await saveTrust(io, [{ key: "github:local", addedAt: "2026-10-01T00:00:00.000Z", addedBy: "tester" }]);
+}
+
+test("restore: a broken audit chain is refused and nothing changes", async () => {
+  const { h } = setup();
+  await seedLocal(h, 2);
+  await seedLocalTrust(h);
+  const before = snapshot(h);
+  const out = await restoreFrom(h, makeArchive({ records: 3, breakChain: true }));
+  assert.equal(out.exitCode, 2);
+  assert.match(out.body.error.message, /audit chain does not verify/);
+  assert.deepEqual(snapshot(h), before);
+  assert.equal(h.human.approvals.length, 0);
+  assert.equal(existsSync(restoreWorkDir(h)), false);
+});
+
+test("restore: an archive whose anchor is ahead of its records is refused", async () => {
+  const { h } = setup();
+  await seedLocal(h, 1);
+  const before = snapshot(h);
+  const out = await restoreFrom(h, makeArchive({ records: 2, anchorCount: 5 }));
+  assert.equal(out.exitCode, 2);
+  assert.deepEqual(snapshot(h), before);
+});
+
+test("restore: trust.json signed with another key is refused and trust stays", async () => {
+  const { h } = setup();
+  await seedLocal(h, 1);
+  await seedLocalTrust(h);
+  const before = snapshot(h);
+  const out = await restoreFrom(h, makeArchive({ records: 2, trustSeed: "b".repeat(64) }));
+  assert.equal(out.exitCode, 2);
+  assert.match(out.body.error.message, /trust\.json signature does not verify/);
+  assert.deepEqual(snapshot(h), before);
+  assert.equal(existsSync(restoreWorkDir(h)), false);
+});
+
+test("restore: denial exits 3 and leaves audit.db, trust.json and the anchor unchanged", async () => {
+  const { h } = setup({ approve: false });
+  await seedLocal(h, 2);
+  await seedLocalTrust(h);
+  const before = snapshot(h);
+  const out = await restoreFrom(h, makeArchive({ records: 3 }));
+  assert.equal(out.exitCode, 3);
+  assert.equal(out.body.error.code, "not_approved");
+  assert.equal(h.human.approvals.length, 1);
+  assert.deepEqual(snapshot(h), before);
+  assert.equal(existsSync(restoreWorkDir(h)), false);
+});
+
+test("restore: approval replaces audit.db, trust.json and the anchor from a verified backup", async () => {
+  const { h } = setup();
+  await seedLocal(h, 2);
+  await seedLocalTrust(h);
+  const out = await restoreFrom(h, makeArchive({ records: 3 }));
+  assert.equal(out.exitCode, 0);
+  assert.equal(out.body.restored, true);
+  assert.match(h.human.approvals[0]!.join("\n"), /Backup: 3 audit record\(s\), 1 trusted destination/);
+  const store = h.deps.openAudit();
+  const names = store.list({ limit: 10 }).map((r) => r.variableName);
+  assert.deepEqual(names.slice(1).reverse(), ["B0", "B1", "B2"]);
+  assert.equal(store.head().count, 4); // 3 restored + the restore itself
+  assert.deepEqual(store.verify(), { ok: true, count: 4 });
+  assert.equal(h.keychain.store.get(ANCHOR_KEY), `4:${store.head().hash}`);
+  store.close();
+  assert.deepEqual(h.trust?.destinations.map((d) => d["key"]), ["github:acme"]);
+  assert.equal(existsSync(restoreWorkDir(h)), false);
+});
+
+function writeLocalTrustFile(h: TestHarness, trustFile: string) {
+  mkdirSync(dirname(trustFile), { recursive: true });
+  writeFileSync(trustFile, JSON.stringify(h.trust ?? { version: 1, destinations: [], mac: "x" }));
+}
+
+test("backup: the anchor is staged in a private temp dir, not a fixed /tmp path, and the dir is removed", async () => {
+  let stagingMode = 0;
+  let anchorMode = 0;
+  const { h, paths } = setup({
+    exec: (call) => {
+      if (call.command === "tar") {
+        const staging = call.args[call.args.lastIndexOf("-C") + 1]!;
+        stagingMode = statSync(staging).mode & 0o777;
+        anchorMode = statSync(join(staging, call.args.at(-1)!)).mode & 0o777;
+      }
+      return realTar(call);
+    },
+  });
+  await seedLocal(h, 2);
+  writeLocalTrustFile(h, paths.trustFile);
+  const archive = join(tempDir(), "out.tgz");
+  const out = await run(["audit", "backup", "--output", archive], h.deps);
+  assert.equal(out.exitCode, 0);
+  const call = h.exec.calls.find((c) => c.command === "tar")!;
+  assert.ok(!call.args.some((a) => a.startsWith("/tmp/zks-audit-anchor")), "no fixed anchor path");
+  assert.ok(!call.args.includes("/tmp"), "no fixed /tmp directory");
+  const staging = call.args[call.args.lastIndexOf("-C") + 1]!;
+  assert.ok(staging.startsWith(tmpdir()) && staging.includes("zks-backup-"));
+  assert.equal(stagingMode, 0o700);
+  assert.equal(anchorMode, 0o600);
+  assert.equal(existsSync(staging), false);
+  const listing = spawnSync("tar", ["-tzf", archive]).stdout.toString();
+  assert.deepEqual(listing.trim().split("\n").sort(), ["audit.db", "trust.json", "zks-audit-anchor.json"]);
+});
+
+test("backup then restore round-trips after the local log moved on", async () => {
+  const { h, paths } = setup();
+  const head = await seedLocal(h, 2);
+  await seedLocalTrust(h);
+  writeLocalTrustFile(h, paths.trustFile);
+  const archive = join(tempDir(), "out.tgz");
+  assert.equal((await run(["audit", "backup", "--output", archive], h.deps)).exitCode, 0);
+  await seedLocal(h, 1);
+  const out = await restoreFrom(h, archive);
+  assert.equal(out.exitCode, 0);
+  const store = h.deps.openAudit();
+  assert.equal(store.head().count, head.count + 1);
+  assert.equal(store.verify().ok, true);
+  store.close();
+});

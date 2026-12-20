@@ -128,7 +128,36 @@ export function openAuditStore(dbPath: string): AuditStore {
       "GROUP BY provider, target, variable_name) g ON a.seq = g.seq ORDER BY a.variable_name, a.target, a.provider",
   );
 
+  const toParams = (record: AuditRecord) =>
+    COLUMNS.map(([field]) => {
+      const value = record[field];
+      if (typeof value === "boolean") return value ? 1 : 0;
+      if (typeof value === "string" && COMPRESSIBLE_FIELDS.has(field)) return compressText(value);
+      return value;
+    });
+
   return {
+    appendChain(records: AuditRecord[]): void {
+      db.exec("BEGIN IMMEDIATE");
+      try {
+        let prev = String((lastHash.get() as Row | undefined)?.hash ?? GENESIS_HASH);
+        for (const original of records) {
+          const record: AuditRecord = { ...original, mirroredAt: "" };
+          if (record.prevHash !== prev || computeHash(prev, withoutChainFields(record)) !== record.hash) {
+            throw new Error(`audit chain does not continue at ${record.auditId}`);
+          }
+          insert.run(...toParams(record));
+          prev = record.hash;
+        }
+        db.exec("COMMIT");
+      } catch (error) {
+        db.exec("ROLLBACK");
+        throw error;
+      }
+    },
+    checkpoint(): void {
+      db.exec("PRAGMA wal_checkpoint(TRUNCATE)");
+    },
     append(entry: AuditEntryInput): AuditRecord {
       // Outside the try: ROLLBACK only runs after a BEGIN that succeeded.
       db.exec("BEGIN IMMEDIATE");
@@ -136,14 +165,7 @@ export function openAuditStore(dbPath: string): AuditStore {
         const prevHash = String((lastHash.get() as Row | undefined)?.hash ?? GENESIS_HASH);
         const base = { ...entry, approval: entry.approval ?? ("" as const), auditId: newAuditId(), prevHash };
         const record: AuditRecord = { ...base, hash: computeHash(prevHash, base), mirroredAt: "" };
-        insert.run(
-          ...COLUMNS.map(([field]) => {
-            const value = record[field];
-            if (typeof value === "boolean") return value ? 1 : 0;
-            if (typeof value === "string" && COMPRESSIBLE_FIELDS.has(field)) return compressText(value);
-            return value;
-          }),
-        );
+        insert.run(...toParams(record));
         db.exec("COMMIT");
         return record;
       } catch (error) {
