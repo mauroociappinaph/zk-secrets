@@ -154,7 +154,7 @@ zks audit verify                            Check the audit hash chain
 zks audit sync                              Push pending audit records to Google Sheets
 zks audit import --input FILE               Append exported records that continue the local hash chain (asks first)
 zks audit backup --output FILE              Tarball of audit.db, trust.json and the Keychain anchor
-zks audit restore --input FILE              Restore a backup after verifying its chain and trust.json (asks first)
+zks audit restore --input FILE              Restore a backup after verifying its chain and trust.json (asks first); replaces the rows in one SQLite transaction, so a concurrent zks process loses no records
 zks trust list                              Show trusted destinations (writes there need no dialog)
 zks trust remove <key>                      Stop trusting a destination (no dialog needed)
 zks db-credential sweep NAME [--all]        Drop expired zks database users of NAME; --all revokes all (asks)

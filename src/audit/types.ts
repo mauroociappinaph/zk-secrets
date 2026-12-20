@@ -75,6 +75,15 @@ export interface AuditStore {
    * Throws, inserting nothing, unless they form a valid chain that starts at the current head.
    */
   appendChain(records: AuditRecord[]): void;
+  /**
+   * Replaces the whole log with `records` (a valid chain from genesis, mirroredAt kept) inside ONE
+   * write transaction on the live database: no file swap, so other connections keep writing to
+   * the same database and wait for the lock meanwhile. Drops and re-creates the append-only
+   * triggers in that transaction. Any error (or a head different from `expectedHead`) rolls
+   * everything back, triggers included. Returns the records that were replaced, read inside the transaction.
+   * `beforeCommit` runs with the lock held, just before COMMIT (a test hook).
+   */
+  replaceChain(records: AuditRecord[], options?: { expectedHead?: AuditAnchor; beforeCommit?: () => void }): AuditRecord[];
   /** Folds the write-ahead log into audit.db, so a copy of the file alone holds every record. False when a reader blocked it. */
   checkpoint(): boolean;
   list(options?: { limit?: number; project?: string }): AuditRecord[];

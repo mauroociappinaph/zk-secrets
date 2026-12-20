@@ -83,7 +83,7 @@ import {
 
 export { PINNED_CAPTURE_ORIGINS } from "./services/capture-service.ts";
 import { HELP_TEXT } from "./help.ts";
-import { chmodSync, copyFileSync, existsSync, lstatSync, mkdirSync, mkdtempSync, readFileSync, renameSync, rmSync, writeFileSync } from "node:fs";
+import { chmodSync, lstatSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { constants as osConstants, tmpdir } from "node:os";
 import { isUtf8 } from "node:buffer";
 import { basename, dirname, isAbsolute, join, relative, resolve as resolvePath, sep } from "node:path";
@@ -1878,8 +1878,6 @@ function auditMeta(deps: Deps, action: "import" | "restore", result: AuditResult
 
 async function audit(deps: Deps, sub: string | undefined, flags: Map<string, string>): Promise<RunOutput> {
   const store = deps.openAudit();
-  // restore closes the local store before it swaps audit.db underneath it.
-  let storeClosed = false;
   try {
     switch (sub) {
       case "list": {
@@ -2028,8 +2026,9 @@ async function audit(deps: Deps, sub: string | undefined, flags: Map<string, str
           })();
           let backupHead: { count: number; hash: string };
           let verified: AuditRecord[] = [];
-          // The archive's own schema is never trusted: its records are replayed into a database
-          // created here with the canonical schema and triggers, and that file is what gets installed.
+          // The archive's own schema is never trusted: its records are replayed into a scratch database
+          // created here, a dry run that refuses unstorable records before the dialog; the live log is
+          // then replaced from these verified records (never from the archive's file).
           const rebuiltPath = join(work, "rebuilt.db");
           try {
             const verification = extracted.verify(anchor);
@@ -2048,7 +2047,6 @@ async function audit(deps: Deps, sub: string | undefined, flags: Map<string, str
               if (rebuiltHead.count !== anchor.count || rebuiltHead.hash !== anchor.hash) {
                 throw new UsageError("restore: the rebuilt audit log does not match the backup anchor");
               }
-              if (!rebuilt.checkpoint()) throw new UsageError("restore: the rebuilt audit log could not be written");
             } finally {
               rebuilt.close();
             }
@@ -2096,34 +2094,27 @@ async function audit(deps: Deps, sub: string | undefined, flags: Map<string, str
             return json(EXIT_DENIED, { ok: false, error: { code: "not_approved", message: "restore not approved" } });
           }
 
-          // Stage replacements beside their targets, then swap; keep the old files to roll back on failure.
           const previousAnchor = await readAuditAnchor(deps.keychain);
           const previousTrust = await deps.readTrust();
-          // The rollback copy is of audit.db alone, so the WAL must be folded in first.
-          if (!store.checkpoint()) throw new UsageError("restore: the local audit log is busy; nothing was changed, try again");
-          store.close();
-          storeClosed = true;
-          mkdirSync(dirname(paths.auditDb), { recursive: true, mode: 0o700 });
-          const staged = `${paths.auditDb}.restore-${process.pid}`;
-          const saved = join(work, "previous-audit.db");
-          const hadDb = lstatSync(paths.auditDb, { throwIfNoEntry: false }) !== undefined;
-          const staleSidecars = [`${paths.auditDb}-wal`, `${paths.auditDb}-shm`];
-          let swapped = false;
+          // No file is swapped: the rows are replaced inside one write transaction on the live database, so
+          // another zks process with audit.db open keeps writing to the same database and waits for the lock.
+          // The transaction is also the rollback of this step: a failure leaves the old rows and triggers.
+          let previousRecords: AuditRecord[];
           try {
-            copyFileSync(rebuiltPath, staged);
-            chmodSync(staged, 0o600);
-            if (hadDb) copyFileSync(paths.auditDb, saved);
-            // Leftover WAL/SHM of the old database must not be replayed over the restored file.
-            for (const sidecar of staleSidecars) rmSync(sidecar, { force: true });
-            renameSync(staged, paths.auditDb);
-            swapped = true;
+            previousRecords = store.replaceChain(verified, { expectedHead: anchor });
+          } catch (error) {
+            const message = error instanceof Error ? error.message : String(error);
+            if (/locked|busy/i.test(message)) throw new UsageError("restore: the local audit log is busy; nothing was changed, try again");
+            throw error;
+          }
+          try {
             // trust.json goes last: it cannot be removed through deps, so nothing may fail after it is written.
             await writeAuditAnchor(deps.keychain, anchor);
             await deps.writeTrust(trustFile);
           } catch (error) {
-            rmSync(staged, { force: true });
-            if (!swapped) throw error;
             // Every rollback step runs on its own; the original error is kept and the leftovers are named.
+            // The previous rows are put back the same way they were replaced (one transaction). Records another
+            // process appended after the restore committed and before this rollback are discarded with them.
             const notRolledBack: string[] = [];
             const step = async (name: string, undo: () => void | Promise<unknown>) => {
               try {
@@ -2132,18 +2123,8 @@ async function audit(deps: Deps, sub: string | undefined, flags: Map<string, str
                 notRolledBack.push(name);
               }
             };
-            const rollbackCopy = `${paths.auditDb}.rollback-${process.pid}`;
-            // Set only once the copy completed: a copy that failed partway may be truncated.
-            let rollbackCopyComplete = false;
             await step("audit.db", () => {
-              for (const sidecar of staleSidecars) rmSync(sidecar, { force: true });
-              if (hadDb) {
-                copyFileSync(saved, rollbackCopy);
-                rollbackCopyComplete = true;
-                renameSync(rollbackCopy, paths.auditDb);
-              } else {
-                rmSync(paths.auditDb, { force: true });
-              }
+              store.replaceChain(previousRecords, { expectedHead: current });
             });
             if (previousTrust) await step("trust.json", () => deps.writeTrust(previousTrust));
             await step(
@@ -2151,37 +2132,18 @@ async function audit(deps: Deps, sub: string | undefined, flags: Map<string, str
               () => (previousAnchor ? writeAuditAnchor(deps.keychain, previousAnchor) : deps.keychain.remove(ZKS_KEYCHAIN_SERVICE, AUDIT_ANCHOR_ACCOUNT)),
             );
             // Everything rolled back: the original error (and its exit code) stands.
-            if (notRolledBack.length === 0) {
-              rmSync(rollbackCopy, { force: true });
-              throw error;
-            }
-            // A complete copy is the only intact old audit.db when its rename failed: keep it and say where it is.
-            // A partial copy is removed and never advertised.
-            const keepCopy = notRolledBack.includes("audit.db") && rollbackCopyComplete && existsSync(rollbackCopy);
-            const keptCopy = keepCopy ? ` (previous audit.db kept at ${rollbackCopy})` : "";
-            if (!keepCopy) {
-              try {
-                rmSync(rollbackCopy, { force: true });
-              } catch {
-                // Not a file we wrote (or not removable): leave it, it is never advertised.
-              }
-            }
+            if (notRolledBack.length === 0) throw error;
             const message = error instanceof Error ? error.message : String(error);
-            throw new Error(`${message}; could not be rolled back: ${notRolledBack.join(", ")}${keptCopy}`, { cause: error });
+            throw new Error(`${message}; could not be rolled back: ${notRolledBack.join(", ")}`, { cause: error });
           }
-          // The swap is committed: from here on problems are warnings, never a failed restore.
+          // The restore is committed: from here on problems are warnings, never a failed restore.
           let count = backupHead.count;
           let warning: string | undefined;
           let anchorError: { anchorError?: string } = {};
           try {
-            const restored = deps.openAudit();
-            try {
-              restored.append(auditMeta(deps, "restore", "applied", `${backupHead.count} records`, "", "dialog", `previous ${current.count}:${current.hash}`));
-              anchorError = await saveAnchor(deps, restored);
-              count = restored.head().count;
-            } finally {
-              restored.close();
-            }
+            store.append(auditMeta(deps, "restore", "applied", `${backupHead.count} records`, "", "dialog", `previous ${current.count}:${current.hash}`));
+            anchorError = await saveAnchor(deps, store);
+            count = store.head().count;
           } catch (error) {
             warning = "restored, but the restore record could not be written: " + (error instanceof Error ? error.message : String(error));
           }
@@ -2194,7 +2156,7 @@ async function audit(deps: Deps, sub: string | undefined, flags: Map<string, str
         throw new UsageError("usage: zks audit list [--limit N] [--project P] | zks audit verify | zks audit sync | zks audit export [--output FILE] [--format json|jsonl] [--project P] | zks audit import --input FILE [--project P] | zks audit backup --output FILE | zks audit restore --input FILE");
     }
   } finally {
-    if (!storeClosed) store.close();
+    store.close();
   }
 }
 

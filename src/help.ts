@@ -103,8 +103,9 @@ Usage:
                                               (the anchor is staged in a private temp dir, removed afterwards)
   zks audit restore --input FILE              Restore from a backup: verifies the audit chain against the backup's
                                               anchor and trust.json against this machine's Keychain key, then asks
-                                              first (lists the trusted destinations coming back); the log is rebuilt
-                                              with the canonical schema; any failure or denial leaves everything unchanged
+                                              first (lists the trusted destinations coming back); the log is replaced
+                                              inside one SQLite transaction on the live audit.db (other zks processes
+                                              wait for it, none loses records); any failure or denial leaves everything unchanged
   zks db-credential sweep NAME [--all] [--policy FILE]
                                               Drop the expired database users zks created for the
                                               db-credential variable NAME; --all drops every one now
