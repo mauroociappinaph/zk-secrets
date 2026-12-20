@@ -510,10 +510,15 @@ describe("S9: policy validation", () => {
     assert.deepEqual(await issues({ host: "localhost", tls: "disable", urlParams: { sslmode: "disable" } }), []);
   });
 
+  test("urlParams accepts Prisma's sslcert and MySQL timeouts next to verified TLS", async () => {
+    assert.deepEqual(await issues({ urlParams: { sslmode: "verify-full", sslcert: "./ca.pem" } }), []);
+    assert.deepEqual(await issues({ engine: "mysql", host: "db.example.com", urlParams: { sslaccept: "strict", sslcert: "./ca.pem", connect_timeout: "10", socket_timeout: "30" } }), []);
+  });
+
   test("urlParams is a closed allowlist of exact keys per engine", async () => {
     const list = {
-      postgres: "sslmode, sslrootcert, sslaccept, application_name, connect_timeout, pgbouncer, connection_limit, pool_timeout, schema, statement_cache_size",
-      mysql: "ssl-mode, sslaccept, ssl, connection_limit, pool_timeout, connectTimeout, charset, timezone",
+      postgres: "sslmode, sslrootcert, sslaccept, application_name, connect_timeout, pgbouncer, connection_limit, pool_timeout, schema, statement_cache_size, sslcert",
+      mysql: "ssl-mode, sslaccept, ssl, connection_limit, pool_timeout, connectTimeout, charset, timezone, sslcert, connect_timeout, socket_timeout",
     };
     const refuse = (engine: "postgres" | "mysql", key: string, hint = "") =>
       `${at}.urlParams.${key}: not an allowed parameter for ${engine}${hint}; allowed: ${list[engine]}`;

@@ -46,8 +46,8 @@ const DB_CA_PATH = /^(?=.{1,200}$)[A-Za-z0-9_][A-Za-z0-9_.-]*(?:\/[A-Za-z0-9_][A
  * cannot vet.
  */
 const URL_PARAM_ALLOWED: Record<"postgres" | "mysql", string[]> = {
-  postgres: ["sslmode", "sslrootcert", "sslaccept", "application_name", "connect_timeout", "pgbouncer", "connection_limit", "pool_timeout", "schema", "statement_cache_size"],
-  mysql: ["ssl-mode", "sslaccept", "ssl", "connection_limit", "pool_timeout", "connectTimeout", "charset", "timezone"],
+  postgres: ["sslmode", "sslrootcert", "sslaccept", "application_name", "connect_timeout", "pgbouncer", "connection_limit", "pool_timeout", "schema", "statement_cache_size", "sslcert"],
+  mysql: ["ssl-mode", "sslaccept", "ssl", "connection_limit", "pool_timeout", "connectTimeout", "charset", "timezone", "sslcert", "connect_timeout", "socket_timeout"],
 };
 const URL_PARAM_KEY = /^[A-Za-z][A-Za-z0-9_.-]{0,63}$/;
 /** Printable ASCII without space, `&` and `#`, so a value cannot add a parameter or a fragment. */
