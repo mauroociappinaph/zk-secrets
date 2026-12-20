@@ -93,9 +93,18 @@ Usage:
   zks audit sync                              Push pending audit records to Google Sheets
   zks audit export [--output FILE] [--format json|jsonl] [--project P]
                                               Export audit records to file or stdout (json or jsonl format)
-  zks audit import --input FILE [--project P]   Import audit records from file (continues hash chain)
-  zks audit backup --output FILE              Backup audit.db, trust.json, and keychain anchor to a tarball
-  zks audit restore --input FILE              Restore audit.db, trust.json, and keychain anchor from tarball
+  zks audit import --input FILE [--project P]   Append records exported by 'audit export' (oldest or newest first).
+                                              They must form a valid hash chain that continues the local head,
+                                              or nothing is written; always asks first. Records keep their
+                                              original ts, actors and hashes (they are appended verbatim, not
+                                              re-chained) and the import itself is audited; --project requires
+                                              every record to belong to that project
+  zks audit backup --output FILE              Backup audit.db, trust.json, and the Keychain anchor to a tarball
+                                              (the anchor is staged in a private temp dir, removed afterwards)
+  zks audit restore --input FILE              Restore from a backup: verifies the audit chain against the backup's
+                                              anchor and trust.json against this machine's Keychain key, then asks
+                                              first (lists the trusted destinations coming back); the log is rebuilt
+                                              with the canonical schema; any failure or denial leaves everything unchanged
   zks db-credential sweep NAME [--all] [--policy FILE]
                                               Drop the expired database users zks created for the
                                               db-credential variable NAME; --all drops every one now

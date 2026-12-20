@@ -88,7 +88,7 @@ A policy using every provider lives in [`zks.policy.example.json`](./zks.policy.
 | `mcp/types.ts` (2.3.0) | Shared types breaking circular dependency between `run.ts` and `mcp/deps.ts` | [Architecture](#architecture) |
 | `db-credential` source kind (3.0.0, hardened in 3.1.0) | Short-lived PostgreSQL/MySQL users with a TTL; admin password from the Keychain; `zks db-credential sweep` | [Sources](#sources) |
 
-Planned next (not built yet): more sinks (Cloudflare Workers, Fly.io, Render, Heroku, GCP Secret Manager), more sources (Bitwarden, AWS Secrets Manager), verifying the 8 capture recipes on real runs, a Playwright/Chrome capture backend, `zks audit export`, backup/restore and policy lint. Tracked in [`odd/tasks/zks-v2.md`](./odd/tasks/zks-v2.md).
+Planned next (not built yet): more sinks (Cloudflare Workers, Fly.io, Render, Heroku, GCP Secret Manager), more sources (Bitwarden, AWS Secrets Manager), verifying the 8 capture recipes on real runs, a Playwright/Chrome capture backend, `zks audit export` and policy lint. Tracked in [`odd/tasks/zks-v2.md`](./odd/tasks/zks-v2.md).
 
 ## Commands
 
@@ -152,6 +152,9 @@ zks capture recipes                         List login recipes (hostgator, cpane
 zks audit list [--limit N] [--project P]    Show audit records (metadata only)
 zks audit verify                            Check the audit hash chain
 zks audit sync                              Push pending audit records to Google Sheets
+zks audit import --input FILE               Append exported records that continue the local hash chain (asks first)
+zks audit backup --output FILE              Tarball of audit.db, trust.json and the Keychain anchor
+zks audit restore --input FILE              Restore a backup after verifying its chain and trust.json (asks first)
 zks trust list                              Show trusted destinations (writes there need no dialog)
 zks trust remove <key>                      Stop trusting a destination (no dialog needed)
 zks db-credential sweep NAME [--all]        Drop expired zks database users of NAME; --all revokes all (asks)
