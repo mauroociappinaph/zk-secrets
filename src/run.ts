@@ -61,7 +61,11 @@ import {
 } from "./core/types.ts";
 import { json, saveAnchor } from "./core/output.ts";
 import { HELP_TEXT } from "./help.ts";
+import { chmodSync, copyFileSync, existsSync, lstatSync, mkdirSync, mkdtempSync, readFileSync, renameSync, rmSync, writeFileSync } from "node:fs";
+import { constants as osConstants, tmpdir } from "node:os";
+import { basename, dirname, join, resolve as resolvePath } from "node:path";
 
+// run.ts re-exports the symbols that moved to core/types.ts to keep its public surface stable for existing importers.
 export {
   EXIT_OK,
   EXIT_FAILED,
@@ -77,9 +81,6 @@ export {
   type TokenAccount,
   type ZksConfig,
 };
-import { chmodSync, copyFileSync, existsSync, lstatSync, mkdirSync, mkdtempSync, readFileSync, renameSync, rmSync, writeFileSync } from "node:fs";
-import { constants as osConstants, tmpdir } from "node:os";
-import { basename, dirname, join, resolve as resolvePath } from "node:path";
 
 const NEW_DESTINATION = "[NEW destination]";
 const ALWAYS_ALLOW_NOTE =

@@ -651,7 +651,6 @@ export function parseCapture(sub: string | undefined, flags: Map<string, string>
   return { mode: "fill", sourceKind: "capture-generate", service, account, generate: { bytes }, ...common };
 }
 
-/** The configured isolated-capture profile, or null when unset or not a valid id (config.json is not trusted). */
 /**
  * Runs zks's own ego-browser script against the agent's TaskSpace page: the value goes from the
  * page to the Keychain (read) or from the Keychain to the page (fill) inside that script, and zks
