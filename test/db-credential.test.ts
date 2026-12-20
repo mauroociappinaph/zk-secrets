@@ -461,7 +461,7 @@ describe("S9: policy validation", () => {
   });
 
   test("S1: urlParams keys and values are validated", async () => {
-    assert.deepEqual(await issues({ urlParams: { sslmode: "verify-full", sslrootcert: "system", ssl: '{"rejectUnauthorized":true}' } }), []);
+    assert.deepEqual(await issues({ urlParams: { sslmode: "verify-full", sslrootcert: "system", pgbouncer: "true" } }), []);
     assert.deepEqual(await issues({ urlParams: { sslmode: "verify-full" } }), []);
     assert.deepEqual(await issues({ urlParams: "sslmode=x" }), [`${at}.urlParams: must be an object of string values`]);
     for (const key of ["1ssl", "ssl mode", "ssl=1", "", "a".repeat(65)]) {
@@ -470,8 +470,8 @@ describe("S9: policy validation", () => {
     const bad = ["a&b", "a#b", "a b", "a\nb", "caf\u00e9", "x".repeat(257), 5, null];
     for (const value of bad) {
       assert.deepEqual(
-        await issues({ urlParams: { k: value } }),
-        [`${at}.urlParams.k: must be printable ASCII without "&", "#" or spaces, at most 256 characters`],
+        await issues({ urlParams: { sslmode: "verify-full", application_name: value } }),
+        [`${at}.urlParams.application_name: must be printable ASCII without "&", "#" or spaces, at most 256 characters`],
         String(value),
       );
     }
@@ -489,7 +489,7 @@ describe("S9: policy validation", () => {
   test("A5: with tls require, every TLS key in urlParams must verify, and one must be present", async () => {
     const keep = (engine: "postgres" | "mysql") =>
       engine === "postgres"
-        ? `${at}.urlParams: must keep verified TLS: sslmode=verify-full`
+        ? `${at}.urlParams: must keep verified TLS: sslmode=verify-full (and sslaccept=strict if present)`
         : `${at}.urlParams: must keep verified TLS: ssl-mode=VERIFY_IDENTITY, sslaccept=strict, or ssl={"rejectUnauthorized":true,"verifyIdentity":true}`;
     for (const urlParams of [{}, { sslmode: "verify-ca" }, { sslmode: "no-verify" }, { sslmode: "require" }, { sslmode: "disable" }, { application_name: "x" }, { sslrootcert: "system" }]) {
       assert.deepEqual(await issues({ urlParams }), [keep("postgres")], JSON.stringify(urlParams));
@@ -510,25 +510,44 @@ describe("S9: policy validation", () => {
     assert.deepEqual(await issues({ host: "localhost", tls: "disable", urlParams: { sslmode: "disable" } }), []);
   });
 
-  test("R1-001: urlParams cannot override the connection identity, whatever the case", async () => {
-    for (const key of ["host", "hostaddr", "port", "user", "username", "password", "dbname", "database", "passfile", "service", "options", "HOST", "Password", "Options"]) {
-      assert.deepEqual(
-        await issues({ urlParams: { sslmode: "verify-full", [key]: "x" } }),
-        [`${at}.urlParams.${key}: would change the connection target or credentials; not allowed`],
-        key,
-      );
+  test("urlParams is a closed allowlist of exact keys per engine", async () => {
+    const list = {
+      postgres: "sslmode, sslrootcert, sslaccept, application_name, connect_timeout, pgbouncer, connection_limit, pool_timeout, schema, statement_cache_size",
+      mysql: "ssl-mode, sslaccept, ssl, connection_limit, pool_timeout, connectTimeout, charset, timezone",
+    };
+    const refuse = (engine: "postgres" | "mysql", key: string, hint = "") =>
+      `${at}.urlParams.${key}: not an allowed parameter for ${engine}${hint}; allowed: ${list[engine]}`;
+    const base = { postgres: { sslmode: "verify-full" }, mysql: { "ssl-mode": "VERIFY_IDENTITY" } };
+    const host = { engine: "mysql", host: "db.example.com" };
+    // Keys a client would turn into a different target, socket, credentials or server settings.
+    for (const key of ["socketPath", "socket", "host", "hostaddr", "port", "user", "username", "password", "dbname", "database", "passfile", "service", "options", "localAddress", "stream"]) {
+      assert.deepEqual(await issues({ urlParams: { ...base.postgres, [key]: "x" } }), [refuse("postgres", key)], `postgres ${key}`);
+      assert.deepEqual(await issues({ ...host, urlParams: { ...base.mysql, [key]: "x" } }), [refuse("mysql", key)], `mysql ${key}`);
     }
+    // A key of the other engine is not allowed either, and a case variant names the exact key.
+    assert.deepEqual(await issues({ urlParams: { ...base.postgres, ssl: "true" } }), [refuse("postgres", "ssl")]);
+    assert.deepEqual(await issues({ ...host, urlParams: { ...base.mysql, sslmode: "x" } }), [refuse("mysql", "sslmode")]);
+    assert.deepEqual(await issues({ urlParams: { ...base.postgres, SSLMODE: "verify-full" } }), [refuse("postgres", "SSLMODE", ' (did you mean "sslmode"?)')]);
+    assert.deepEqual(await issues({ urlParams: { ...base.postgres, Application_Name: "x" } }), [refuse("postgres", "Application_Name", ' (did you mean "application_name"?)')]);
+    assert.deepEqual(await issues({ ...host, urlParams: { ...base.mysql, ConnectTimeout: "5" } }), [refuse("mysql", "ConnectTimeout", ' (did you mean "connectTimeout"?)')]);
+    // The allowed extras pass next to the TLS key.
+    assert.deepEqual(
+      await issues({
+        urlParams: { sslmode: "verify-full", sslrootcert: "system", sslaccept: "strict", application_name: "app", connect_timeout: "5", pgbouncer: "true", connection_limit: "5", pool_timeout: "10", schema: "public", statement_cache_size: "0" },
+      }),
+      [],
+    );
+    assert.deepEqual(
+      await issues({ ...host, urlParams: { "ssl-mode": "VERIFY_IDENTITY", sslaccept: "strict", ssl: '{"rejectUnauthorized":true,"verifyIdentity":true}', connection_limit: "5", pool_timeout: "10", connectTimeout: "5000", charset: "utf8mb4", timezone: "Z" } }),
+      [],
+    );
   });
 
-  test("R1-002: TLS keys must use the exact lower-case name, and keys differing only in case are refused", async () => {
-    for (const [key, exact] of [["SSLMODE", "sslmode"], ["sslMode", "sslmode"], ["SSL", "ssl"], ["Ssl-Mode", "ssl-mode"], ["sslAccept", "sslaccept"]] as const) {
-      assert.deepEqual(
-        await issues({ urlParams: { sslmode: "verify-full", [key]: "x" } }),
-        [`${at}.urlParams.${key}: use the exact lower-case name "${exact}"`],
-        key,
-      );
-    }
-    assert.deepEqual(await issues({ urlParams: { sslmode: "verify-full", Foo: "1", foo: "2" } }), [`${at}.urlParams.foo: differs only in case from "Foo"; use one`]);
+  test("with tls require PostgreSQL also needs sslaccept, when present, to be strict", async () => {
+    const keep = `${at}.urlParams: must keep verified TLS: sslmode=verify-full (and sslaccept=strict if present)`;
+    assert.deepEqual(await issues({ urlParams: { sslmode: "verify-full", sslaccept: "accept_invalid_certs" } }), [keep]);
+    assert.deepEqual(await issues({ urlParams: { sslaccept: "strict" } }), [keep]);
+    assert.deepEqual(await issues({ urlParams: { sslmode: "verify-full", sslaccept: "strict" } }), []);
   });
 
   test("plan describes the source without connecting or reading the Keychain", async () => {

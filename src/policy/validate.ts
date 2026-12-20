@@ -40,10 +40,15 @@ const DB_USER = /^[A-Za-z0-9_][A-Za-z0-9_.@-]{0,62}$/;
 const DB_TTL = /^[1-9][0-9]{0,5}[smhd]$/;
 const DB_CREDENTIAL_FIELDS = ["kind", "engine", "database", "host", "port", "username", "admin", "ttl", "grants", "tls", "ca", "urlParams"];
 const DB_CA_PATH = /^(?=.{1,200}$)[A-Za-z0-9_][A-Za-z0-9_.-]*(?:\/[A-Za-z0-9_][A-Za-z0-9_.-]*)*$/;
-/** urlParams keys that would redirect the connection or carry credentials or server settings (any case). */
-const URL_PARAM_IDENTITY = ["host", "hostaddr", "port", "user", "username", "password", "dbname", "database", "passfile", "service", "options"];
-/** TLS keys clients read case-sensitively: only these exact lower-case spellings are meaningful. */
-const URL_PARAM_TLS = ["sslmode", "ssl-mode", "ssl", "sslaccept"];
+/**
+ * The only urlParams keys (exact, case-sensitive) per engine. Closed on purpose: clients copy unknown
+ * keys into their options (mysql2 `socketPath`, Prisma `socket`, libpq `host`, `options`), which zks
+ * cannot vet.
+ */
+const URL_PARAM_ALLOWED: Record<"postgres" | "mysql", string[]> = {
+  postgres: ["sslmode", "sslrootcert", "sslaccept", "application_name", "connect_timeout", "pgbouncer", "connection_limit", "pool_timeout", "schema", "statement_cache_size"],
+  mysql: ["ssl-mode", "sslaccept", "ssl", "connection_limit", "pool_timeout", "connectTimeout", "charset", "timezone"],
+};
 const URL_PARAM_KEY = /^[A-Za-z][A-Za-z0-9_.-]{0,63}$/;
 /** Printable ASCII without space, `&` and `#`, so a value cannot add a parameter or a fragment. */
 const URL_PARAM_VALUE = /^[\x21-\x7E]{0,256}$/;
@@ -502,23 +507,22 @@ function validateDbCredential(path: string, source: Json, issues: string[]): voi
       issues.push(`${path}.urlParams: must be an object of string values`);
     } else {
       const before = issues.length;
-      const seen = new Map<string, string>();
+      const engine = source.engine === "mysql" ? "mysql" : "postgres";
+      const allowed = URL_PARAM_ALLOWED[engine];
       for (const [key, value] of Object.entries(source.urlParams)) {
-        const lower = key.toLowerCase();
+        const exact = allowed.find((name) => name.toLowerCase() === key.toLowerCase());
         if (!URL_PARAM_KEY.test(key)) issues.push(`${path}.urlParams.${key}: name must match ${URL_PARAM_KEY}`);
-        else if (URL_PARAM_IDENTITY.includes(lower)) issues.push(`${path}.urlParams.${key}: would change the connection target or credentials; not allowed`);
-        else if (URL_PARAM_TLS.includes(lower) && !URL_PARAM_TLS.includes(key)) issues.push(`${path}.urlParams.${key}: use the exact lower-case name "${lower}"`);
-        else if (seen.has(lower)) issues.push(`${path}.urlParams.${key}: differs only in case from "${seen.get(lower)}"; use one`);
-        else if (typeof value !== "string" || !URL_PARAM_VALUE.test(value) || /[&#]/.test(value)) {
+        else if (!allowed.includes(key)) {
+          issues.push(`${path}.urlParams.${key}: not an allowed parameter for ${engine}${exact ? ` (did you mean "${exact}"?)` : ""}; allowed: ${allowed.join(", ")}`);
+        } else if (typeof value !== "string" || !URL_PARAM_VALUE.test(value) || /[&#]/.test(value)) {
           issues.push(`${path}.urlParams.${key}: must be printable ASCII without "&", "#" or spaces, at most 256 characters`);
         }
-        if (!seen.has(lower)) seen.set(lower, key);
       }
       if (issues.length === before && source.tls !== "disable" && !keepsVerifiedTls(source.engine === "mysql", source.urlParams as Record<string, string>)) {
         issues.push(
           source.engine === "mysql"
             ? `${path}.urlParams: must keep verified TLS: ssl-mode=VERIFY_IDENTITY, sslaccept=strict, or ssl={"rejectUnauthorized":true,"verifyIdentity":true}`
-            : `${path}.urlParams: must keep verified TLS: sslmode=verify-full`,
+            : `${path}.urlParams: must keep verified TLS: sslmode=verify-full (and sslaccept=strict if present)`,
         );
       }
     }
@@ -730,7 +734,7 @@ export function describeSource(source: SourceSpec | undefined, cwd: string): str
  * caller already refused case variants).
  */
 function keepsVerifiedTls(mysql: boolean, params: Record<string, string>): boolean {
-  if (!mysql) return params.sslmode === "verify-full";
+  if (!mysql) return params.sslmode === "verify-full" && (params.sslaccept === undefined || params.sslaccept === "strict");
   const ssl = (() => {
     try {
       const parsed: unknown = JSON.parse(params.ssl ?? "null");
