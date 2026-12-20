@@ -7,6 +7,21 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [3.2.0] - 2026-12-20
+
+The 3.2.0 rows of the Release plan in RELEASE_POLICY.md.
+
+### Fixed
+- `zks audit restore` no longer swaps the audit.db file. Before this release, another zks process holding audit.db open wrote to the unlinked file or lost its WAL, so its audit records vanished silently.
+  - The restore rewrites the live database in one SQLite transaction: it removes the rows, re-appends the verified backup chain, re-creates the append-only triggers and checks the head. It then writes the Keychain anchor and trust.json, and commits last.
+  - Any failure rolls everything back. A failed restore never leaves the backup's trusted destinations behind, and never re-anchors a head that does not extend the old anchor.
+  - If the log changed after you approved, nothing is changed and you run restore again.
+  - Concurrent zks processes wait up to the 5 s busy timeout. If the restore holds the lock longer (for example a Keychain prompt), their audit append fails loudly ("database is locked") instead of being lost.
+
+### Changed
+- The capture commands exist once, in `src/services/capture-service.ts`. 2.3.0 had copied them there without removing the live versions in `src/run.ts`. CLI behavior is unchanged: the kept code is identical to the live code, and an 80-case differential matched.
+- Shared types and constants live in `src/core/`, and `zks mcp` receives its server through dependency injection. `madge` reports no circular dependencies (it reported 3).
+
 ## [3.1.1] - 2026-12-20
 
 Follow-ups deferred from the 3.1.0 reviews (Release plan in RELEASE_POLICY.md).
