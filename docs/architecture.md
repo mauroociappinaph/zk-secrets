@@ -272,8 +272,8 @@ Este proyecto acepta intencionalmente algunos archivos de mayor tamaño cuando e
 
 | Archivo | Líneas | Rol | Justificación | Plan |
 |---|---|---|---|---|
-| `src/run.ts` | 2195 | Orchestrator principal | Despacho de comandos, apply/rotate/run, audit; los comandos `capture` viven en `src/services/capture-service.ts` | **Sprint 3**: Extraer el resto de la lógica a `src/services/` |
-| `src/services/capture-service.ts` | 1059 | Comandos `zks capture` | Única copia de `capture read/fill/login/clipboard/file` (antes duplicada en `run.ts`) | Sin plan: una sola copia |
+| `src/run.ts` | 2252 | Orchestrator principal | Despacho de comandos, apply/rotate/run, audit; los comandos `capture` viven en `src/services/capture-service.ts` | **Sprint 3**: Extraer el resto de la lógica a `src/services/` |
+| `src/services/capture-service.ts` | 1058 | Comandos `zks capture` | Única copia de `capture read/fill/login/clipboard/file` (antes duplicada en `run.ts`) | Sin plan: una sola copia |
 | `src/core/types.ts`, `src/core/output.ts` | 86, 17 | Módulo hoja | `Deps`, `RunOutput`, `ZksConfig`, códigos de salida, constantes del diálogo, `UsageError`, `json`, `saveAnchor`; no importa `run.ts`, `mcp/` ni `services/`, así que rompe los ciclos (`run.ts` los re-exporta) | Sin plan |
 | `src/policy/validate.ts` | 628 | Validador central | Validación compleja de structure, targets, environments y variables | **Sprint 3**: Extraer `rules.ts` y `errors.ts` |
 | `src/capture/script.ts` | 583 | Lógica de captura | Construcción y parseo de scripts de ego-browser | **Sprint 2**: Evaluar división por tipos de captura |

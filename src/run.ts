@@ -3,6 +3,7 @@ import { SHEETS_WEBHOOK_URL } from "./audit/mirror.ts";
 import { openAuditStore, computeHash } from "./audit/store.ts";
 import type {
   ApprovalMode,
+  AuditEntryInput,
   AuditRecord,
   AuditResult,
   AuditStore,
@@ -38,11 +39,10 @@ import { SinkError } from "./sinks/types.ts";
 import { checkRateLimit } from "./rate-limit/rate-limiter.ts";
 import { detectPolicy } from "./init/detect.ts";
 import { bashCompletion, zshCompletion, fishCompletion } from "./completions/index.ts";
-import { SourceError, clearClipboard, createResolver } from "./sources/resolve.ts";
+import { SourceError, clearClipboard, createResolver, readCa } from "./sources/resolve.ts";
 import { sweepDbCredentials } from "./sources/db-credential.ts";
 import { CAPTURE_PROFILE, capture } from "./services/capture-service.ts";
 
-export { PINNED_CAPTURE_ORIGINS } from "./services/capture-service.ts";
 import {
   EXIT_OK,
   EXIT_FAILED,
@@ -61,11 +61,12 @@ import {
 } from "./core/types.ts";
 import { json, saveAnchor } from "./core/output.ts";
 import { HELP_TEXT } from "./help.ts";
-import { chmodSync, copyFileSync, existsSync, lstatSync, mkdirSync, mkdtempSync, readFileSync, renameSync, rmSync, writeFileSync } from "node:fs";
+import { chmodSync, lstatSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { constants as osConstants, tmpdir } from "node:os";
 import { basename, dirname, join, resolve as resolvePath } from "node:path";
 
 // run.ts re-exports the symbols that moved to core/types.ts to keep its public surface stable for existing importers.
+export { PINNED_CAPTURE_ORIGINS } from "./services/capture-service.ts";
 export {
   EXIT_OK,
   EXIT_FAILED,
@@ -837,6 +838,7 @@ async function runCommand(
       return await finish(EXIT_DENIED, { code: "not_approved", message: "denied or no answer in the approval dialog" });
     }
 
+    const warnings: SourceWarning[] = [];
     const resolver = createResolver(
       policy.variables,
       {
@@ -848,6 +850,7 @@ async function runCommand(
         readFile: deps.readFile,
         dbConnect: deps.dbConnect,
         randomBytes: deps.randomBytes,
+        warn: (variable, code, message) => warnings.push({ variable, code, message }),
       },
       (_name, variable, value) => {
         if (variable.sensitive) redactor.register(value);
@@ -876,6 +879,8 @@ async function runCommand(
     } finally {
       resolver.dispose();
       for (const name of Object.keys(env)) delete env[name];
+      // The child owns stdout, so warnings go to stderr as one JSON line.
+      if (warnings.length > 0) process.stderr.write(`zks: ${redactor.scrub(JSON.stringify({ warnings }))}\n`);
     }
 
     const spawnError = await child.spawned;
@@ -1048,6 +1053,13 @@ async function syncAfterRun(deps: Deps, redactor: Redactor): Promise<void> {
     const line = redactor.scrub(problems.join("; ")).replace(/[\r\n]+/g, " ").slice(0, 300);
     process.stderr.write(`zks: audit anchor/mirror: ${line}\n`);
   }
+}
+
+/** A non-fatal problem a source reported while resolving a variable; never holds a value. */
+interface SourceWarning {
+  variable: string;
+  code: string;
+  message: string;
 }
 
 const DAY_MS = 86_400_000;
@@ -1253,6 +1265,25 @@ async function dbCredential(deps: Deps, sub: string | undefined, name: string | 
   if (source?.kind !== "db-credential") throw new UsageError(`${name} is not a db-credential variable in the policy`);
   const all = flags.has("--all");
   const engine = source.engine ?? "postgres";
+  // Metadata only: never a password or URL; the zks user name goes in providerVersion as user=<name>. Housekeeping sweeps inside apply are not audited.
+  const entry = (result: AuditResult, errorCode: string, user = ""): AuditEntryInput => ({
+    ts: deps.now().toISOString(),
+    actorHuman: deps.user,
+    actorAgent: deps.agentId,
+    project: policy.project,
+    provider: "database",
+    target: `${engine}:${source.database}@${source.host}`,
+    environment: all ? "all" : "expired",
+    variableName: name,
+    action: "revoke",
+    sensitive: false,
+    sourceKind: "db-credential",
+    result,
+    // The generated zks user name (not a secret) the record is about; "" for a denied dialog.
+    providerVersion: user ? `user=${user}` : "",
+    errorCode,
+    ...(all ? { approval: "dialog" as const } : {}),
+  });
   if (
     all &&
     !(await deps.human.approve("zks: revoke database credentials", [
@@ -1260,12 +1291,52 @@ async function dbCredential(deps: Deps, sub: string | undefined, name: string | 
       "Apps still using one of them lose access now.",
     ]))
   ) {
-    return json(EXIT_DENIED, { ok: false, error: { code: "not_approved", message: "denied or no answer in the approval dialog" } });
+    let anchorError: { anchorError?: string } = {};
+    let auditError: { code: string; message: string } | undefined;
+    let store: AuditStore | undefined;
+    try {
+      store = deps.openAudit();
+      store.append(entry("denied", "not_approved"));
+      anchorError = await saveAnchor(deps, store);
+    } catch {
+      auditError = { code: "audit_failed", message: "the denial's audit record could not be written" };
+    } finally {
+      store?.close();
+    }
+    return json(EXIT_DENIED, { ok: false, error: { code: "not_approved", message: "denied or no answer in the approval dialog" }, ...(auditError ? { auditError } : {}), ...anchorError });
   }
   try {
-    const { dropped, failed } = await sweepDbCredentials(source, { keychain: deps.keychain, connect: deps.dbConnect, scope: name }, all);
+    // Same CA as apply: a database behind a private CA must be reachable to be swept or revoked.
+    const ca = source.ca ? await readCa(source.ca, name, { cwd: deps.cwd, readFile: deps.readFile }) : undefined;
+    const { dropped, failed } = await sweepDbCredentials(source, { keychain: deps.keychain, connect: deps.dbConnect, scope: name, ca }, all);
+    let auditError: { code: string; message: string } | undefined;
+    let anchorError: { anchorError?: string } = {};
+    if (dropped.length + failed.length > 0) {
+      let store: AuditStore | undefined;
+      try {
+        store = deps.openAudit();
+        for (const user of dropped) store.append(entry("applied", "", user));
+        for (const f of failed) store.append(entry("failed", f.code, f.user));
+        anchorError = await saveAnchor(deps, store);
+      } catch {
+        auditError = { code: "audit_failed", message: "the sweep ran but its audit records could not be written" };
+      } finally {
+        store?.close();
+      }
+    }
     // A user left behind is not a success: with --all it can still log in.
-    return json(failed.length ? EXIT_FAILED : EXIT_OK, { ok: failed.length === 0, variable: name, engine, database: source.database, all, dropped, failed });
+    const ok = failed.length === 0 && !auditError;
+    return json(ok ? EXIT_OK : EXIT_FAILED, {
+      ok,
+      variable: name,
+      engine,
+      database: source.database,
+      all,
+      dropped,
+      failed,
+      ...(auditError ? { error: auditError } : {}),
+      ...anchorError,
+    });
   } catch (error) {
     if (!(error instanceof SourceError)) throw error;
     return json(EXIT_FAILED, { ok: false, error: { code: error.code, message: error.message } });
@@ -1432,6 +1503,8 @@ async function writeOperations(
     // the clipboard still holds it (see below). The reference is the resolver's: zeroed by dispose().
     let clipboardValue: SecretBuffer | null = null;
     let clipboard: { clipboardCleared?: boolean } = {};
+    const warnings: SourceWarning[] = [];
+    const warned = (): { warnings?: SourceWarning[] } => (warnings.length > 0 ? { warnings } : {});
     const resolver = createResolver(
       policy.variables,
       {
@@ -1443,6 +1516,7 @@ async function writeOperations(
         readFile: deps.readFile,
         dbConnect: deps.dbConnect,
         randomBytes: deps.randomBytes,
+        warn: (variable, code, message) => warnings.push({ variable, code, message }),
         keepClipboard: true,
       },
       (_name, spec, value) => {
@@ -1506,7 +1580,7 @@ async function writeOperations(
       if (!(error instanceof AuditWriteError)) throw error;
       // Stop: further writes would go unaudited.
       await saveAnchor(deps, store);
-      return json(EXIT_FAILED, { ok: false, error: { code: "audit_failed", message: error.message }, ...extra, approval, results, ...trustChange });
+      return json(EXIT_FAILED, { ok: false, error: { code: "audit_failed", message: error.message }, ...extra, approval, results, ...warned(), ...trustChange });
     } finally {
       resolver.dispose();
     }
@@ -1520,6 +1594,7 @@ async function writeOperations(
       ...extra,
       approval,
       results,
+      ...warned(),
       ...clipboard,
       mirror,
       ...trustChange,
@@ -1791,8 +1866,6 @@ function auditMeta(deps: Deps, action: "import" | "restore", result: AuditResult
 
 async function audit(deps: Deps, sub: string | undefined, flags: Map<string, string>): Promise<RunOutput> {
   const store = deps.openAudit();
-  // restore closes the local store before it swaps audit.db underneath it.
-  let storeClosed = false;
   try {
     switch (sub) {
       case "list": {
@@ -1941,8 +2014,9 @@ async function audit(deps: Deps, sub: string | undefined, flags: Map<string, str
           })();
           let backupHead: { count: number; hash: string };
           let verified: AuditRecord[] = [];
-          // The archive's own schema is never trusted: its records are replayed into a database
-          // created here with the canonical schema and triggers, and that file is what gets installed.
+          // The archive's own schema is never trusted: its records are replayed into a scratch database
+          // created here, a dry run that refuses unstorable records before the dialog; the live log is
+          // then replaced from these verified records (never from the archive's file).
           const rebuiltPath = join(work, "rebuilt.db");
           try {
             const verification = extracted.verify(anchor);
@@ -1961,7 +2035,6 @@ async function audit(deps: Deps, sub: string | undefined, flags: Map<string, str
               if (rebuiltHead.count !== anchor.count || rebuiltHead.hash !== anchor.hash) {
                 throw new UsageError("restore: the rebuilt audit log does not match the backup anchor");
               }
-              if (!rebuilt.checkpoint()) throw new UsageError("restore: the rebuilt audit log could not be written");
             } finally {
               rebuilt.close();
             }
@@ -2009,33 +2082,38 @@ async function audit(deps: Deps, sub: string | undefined, flags: Map<string, str
             return json(EXIT_DENIED, { ok: false, error: { code: "not_approved", message: "restore not approved" } });
           }
 
-          // Stage replacements beside their targets, then swap; keep the old files to roll back on failure.
           const previousAnchor = await readAuditAnchor(deps.keychain);
           const previousTrust = await deps.readTrust();
-          // The rollback copy is of audit.db alone, so the WAL must be folded in first.
-          if (!store.checkpoint()) throw new UsageError("restore: the local audit log is busy; nothing was changed, try again");
-          store.close();
-          storeClosed = true;
-          mkdirSync(dirname(paths.auditDb), { recursive: true, mode: 0o700 });
-          const staged = `${paths.auditDb}.restore-${process.pid}`;
-          const saved = join(work, "previous-audit.db");
-          const hadDb = lstatSync(paths.auditDb, { throwIfNoEntry: false }) !== undefined;
-          const staleSidecars = [`${paths.auditDb}-wal`, `${paths.auditDb}-shm`];
-          let swapped = false;
+          // No file is swapped: the rows are replaced inside one write transaction on the live database, so
+          // another zks process with audit.db open keeps writing to the same database and waits for the lock.
+          // The Keychain anchor and trust.json are written while that transaction is still open and COMMIT
+          // comes last: if either write (or the COMMIT) fails, the transaction rolls back, the old rows and
+          // triggers (and anything other processes appended meanwhile) stay exactly as they were, and only
+          // the anchor/trust already written are put back.
+          let previousHead: { count: number; hash: string } = current;
+          let anchorVerified = false;
+          let anchorTouched = false;
+          let trustTouched = false;
           try {
-            copyFileSync(rebuiltPath, staged);
-            chmodSync(staged, 0o600);
-            if (hadDb) copyFileSync(paths.auditDb, saved);
-            // Leftover WAL/SHM of the old database must not be replayed over the restored file.
-            for (const sidecar of staleSidecars) rmSync(sidecar, { force: true });
-            renameSync(staged, paths.auditDb);
-            swapped = true;
-            // trust.json goes last: it cannot be removed through deps, so nothing may fail after it is written.
-            await writeAuditAnchor(deps.keychain, anchor);
-            await deps.writeTrust(trustFile);
+            await store.replaceChain(verified, {
+              expectedHead: anchor,
+              anchor: previousAnchor ?? undefined,
+              beforeCommit: async (info) => {
+                previousHead = info.previousHead;
+                anchorVerified = info.anchorVerified;
+                // The lock is held: what is replaced must be exactly what the human saw in the dialog.
+                if (previousHead.count !== current.count || previousHead.hash !== current.hash) {
+                  throw new UsageError("restore: the audit log changed after you approved; nothing was changed, run restore again");
+                }
+                // The flags are set before each write: a write that persisted and then threw is still rolled back.
+                // trust.json goes last: it cannot be removed through deps, so nothing may fail after it is written.
+                anchorTouched = true;
+                await writeAuditAnchor(deps.keychain, anchor);
+                trustTouched = true;
+                await deps.writeTrust(trustFile);
+              },
+            });
           } catch (error) {
-            rmSync(staged, { force: true });
-            if (!swapped) throw error;
             // Every rollback step runs on its own; the original error is kept and the leftovers are named.
             const notRolledBack: string[] = [];
             const step = async (name: string, undo: () => void | Promise<unknown>) => {
@@ -2045,56 +2123,34 @@ async function audit(deps: Deps, sub: string | undefined, flags: Map<string, str
                 notRolledBack.push(name);
               }
             };
-            const rollbackCopy = `${paths.auditDb}.rollback-${process.pid}`;
-            // Set only once the copy completed: a copy that failed partway may be truncated.
-            let rollbackCopyComplete = false;
-            await step("audit.db", () => {
-              for (const sidecar of staleSidecars) rmSync(sidecar, { force: true });
-              if (hadDb) {
-                copyFileSync(saved, rollbackCopy);
-                rollbackCopyComplete = true;
-                renameSync(rollbackCopy, paths.auditDb);
-              } else {
-                rmSync(paths.auditDb, { force: true });
-              }
-            });
-            if (previousTrust) await step("trust.json", () => deps.writeTrust(previousTrust));
-            await step(
-              "Keychain anchor",
-              () => (previousAnchor ? writeAuditAnchor(deps.keychain, previousAnchor) : deps.keychain.remove(ZKS_KEYCHAIN_SERVICE, AUDIT_ANCHOR_ACCOUNT)),
-            );
-            // Everything rolled back: the original error (and its exit code) stands.
-            if (notRolledBack.length === 0) {
-              rmSync(rollbackCopy, { force: true });
-              throw error;
-            }
-            // A complete copy is the only intact old audit.db when its rename failed: keep it and say where it is.
-            // A partial copy is removed and never advertised.
-            const keepCopy = notRolledBack.includes("audit.db") && rollbackCopyComplete && existsSync(rollbackCopy);
-            const keptCopy = keepCopy ? ` (previous audit.db kept at ${rollbackCopy})` : "";
-            if (!keepCopy) {
-              try {
-                rmSync(rollbackCopy, { force: true });
-              } catch {
-                // Not a file we wrote (or not removable): leave it, it is never advertised.
-              }
+            // With no previous trust.json there is nothing to put back and deps cannot remove the file: write a
+            // validly signed empty one instead, so the backup's destinations are never left trusted.
+            if (trustTouched) await step("trust.json", () => (previousTrust ? deps.writeTrust(previousTrust) : saveTrust(trustIo(deps), [])));
+            if (anchorTouched) {
+              await step(
+                "Keychain anchor",
+                // Back to the old anchor exactly. It advances to the live head only when the live chain verified against
+                // that anchor inside the transaction (records were appended after it): a log that had already diverged
+                // from its anchor is never re-anchored, which would erase the tamper evidence.
+                () =>
+                  previousAnchor
+                    ? writeAuditAnchor(deps.keychain, anchorVerified ? previousHead : previousAnchor)
+                    : deps.keychain.remove(ZKS_KEYCHAIN_SERVICE, AUDIT_ANCHOR_ACCOUNT),
+              );
             }
             const message = error instanceof Error ? error.message : String(error);
-            throw new Error(`${message}; could not be rolled back: ${notRolledBack.join(", ")}${keptCopy}`, { cause: error });
+            if (notRolledBack.length > 0) throw new Error(`${message}; could not be rolled back: ${notRolledBack.join(", ")}`, { cause: error });
+            if (!anchorTouched && /locked|busy/i.test(message)) throw new UsageError("restore: the local audit log is busy; nothing was changed, try again");
+            throw error;
           }
-          // The swap is committed: from here on problems are warnings, never a failed restore.
+          // The restore is committed: from here on problems are warnings, never a failed restore.
           let count = backupHead.count;
           let warning: string | undefined;
           let anchorError: { anchorError?: string } = {};
           try {
-            const restored = deps.openAudit();
-            try {
-              restored.append(auditMeta(deps, "restore", "applied", `${backupHead.count} records`, "", "dialog", `previous ${current.count}:${current.hash}`));
-              anchorError = await saveAnchor(deps, restored);
-              count = restored.head().count;
-            } finally {
-              restored.close();
-            }
+            store.append(auditMeta(deps, "restore", "applied", `${backupHead.count} records`, "", "dialog", `previous ${previousHead.count}:${previousHead.hash}`));
+            anchorError = await saveAnchor(deps, store);
+            count = store.head().count;
           } catch (error) {
             warning = "restored, but the restore record could not be written: " + (error instanceof Error ? error.message : String(error));
           }
@@ -2107,7 +2163,7 @@ async function audit(deps: Deps, sub: string | undefined, flags: Map<string, str
         throw new UsageError("usage: zks audit list [--limit N] [--project P] | zks audit verify | zks audit sync | zks audit export [--output FILE] [--format json|jsonl] [--project P] | zks audit import --input FILE [--project P] | zks audit backup --output FILE | zks audit restore --input FILE");
     }
   } finally {
-    if (!storeClosed) store.close();
+    store.close();
   }
 }
 

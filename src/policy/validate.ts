@@ -1,3 +1,4 @@
+import { isIP } from "node:net";
 import { resolve as resolvePath } from "node:path";
 import { MAX_TEMPLATE_LENGTH, TemplateSyntaxError, parseTemplate, templateRefs } from "./template.ts";
 import {
@@ -37,7 +38,20 @@ const HOST_PATTERN = /^[A-Za-z0-9][A-Za-z0-9.-]{1,253}$/;
 /** Admin user of a database: Supabase pooler users carry the project ref after a dot (postgres.<ref>). */
 const DB_USER = /^[A-Za-z0-9_][A-Za-z0-9_.@-]{0,62}$/;
 const DB_TTL = /^[1-9][0-9]{0,5}[smhd]$/;
-const DB_CREDENTIAL_FIELDS = ["kind", "engine", "database", "host", "port", "username", "admin", "ttl", "grants", "tls"];
+const DB_CREDENTIAL_FIELDS = ["kind", "engine", "database", "host", "port", "username", "admin", "ttl", "grants", "tls", "ca", "urlParams"];
+const DB_CA_PATH = /^(?=.{1,200}$)[A-Za-z0-9_][A-Za-z0-9_.-]*(?:\/[A-Za-z0-9_][A-Za-z0-9_.-]*)*$/;
+/**
+ * The only urlParams keys (exact, case-sensitive) per engine. Closed on purpose: clients copy unknown
+ * keys into their options (mysql2 `socketPath`, Prisma `socket`, libpq `host`, `options`), which zks
+ * cannot vet.
+ */
+const URL_PARAM_ALLOWED: Record<"postgres" | "mysql", string[]> = {
+  postgres: ["sslmode", "sslrootcert", "sslaccept", "application_name", "connect_timeout", "pgbouncer", "connection_limit", "pool_timeout", "schema", "statement_cache_size", "sslcert"],
+  mysql: ["ssl-mode", "sslaccept", "ssl", "connection_limit", "pool_timeout", "connectTimeout", "charset", "timezone", "sslcert", "connect_timeout", "socket_timeout"],
+};
+const URL_PARAM_KEY = /^[A-Za-z][A-Za-z0-9_.-]{0,63}$/;
+/** Printable ASCII without space, `&` and `#`, so a value cannot add a parameter or a fragment. */
+const URL_PARAM_VALUE = /^[\x21-\x7E]{0,256}$/;
 const LOCAL_HOSTS = ["localhost", "127.0.0.1"];
 /**
  * `https://host[:port]` with a lower-case DNS name or IPv4 host, no path; at most 96 characters so
@@ -478,6 +492,41 @@ function validateDbCredential(path: string, source: Json, issues: string[]): voi
   } else if (source.tls === "disable" && !LOCAL_HOSTS.includes(String(source.host))) {
     issues.push(`${path}.tls: "disable" is only allowed for ${LOCAL_HOSTS.join(" or ")}`);
   }
+  if ((source.engine ?? "postgres") === "mysql" && source.tls !== "disable" && typeof source.host === "string" && isIP(source.host.replace(/^\[|\]$/g, ""))) {
+    issues.push(`${path}.host: MySQL TLS cannot verify an IP address before login (mysql2 compares it with "localhost"); use the DNS name in the server certificate`);
+  }
+  if (source.ca !== undefined) {
+    if (typeof source.ca !== "string" || !DB_CA_PATH.test(source.ca) || source.ca.split("/").some((part) => part === "." || part === "..")) {
+      issues.push(`${path}.ca: must be a relative path to a PEM file inside the project`);
+    } else if (source.tls === "disable") {
+      issues.push(`${path}.ca: is only valid with tls "require"`);
+    }
+  }
+  if (source.urlParams !== undefined) {
+    if (!isObject(source.urlParams)) {
+      issues.push(`${path}.urlParams: must be an object of string values`);
+    } else {
+      const before = issues.length;
+      const engine = source.engine === "mysql" ? "mysql" : "postgres";
+      const allowed = URL_PARAM_ALLOWED[engine];
+      for (const [key, value] of Object.entries(source.urlParams)) {
+        const exact = allowed.find((name) => name.toLowerCase() === key.toLowerCase());
+        if (!URL_PARAM_KEY.test(key)) issues.push(`${path}.urlParams.${key}: name must match ${URL_PARAM_KEY}`);
+        else if (!allowed.includes(key)) {
+          issues.push(`${path}.urlParams.${key}: not an allowed parameter for ${engine}${exact ? ` (did you mean "${exact}"?)` : ""}; allowed: ${allowed.join(", ")}`);
+        } else if (typeof value !== "string" || !URL_PARAM_VALUE.test(value) || /[&#]/.test(value)) {
+          issues.push(`${path}.urlParams.${key}: must be printable ASCII without "&", "#" or spaces, at most 256 characters`);
+        }
+      }
+      if (issues.length === before && source.tls !== "disable" && !keepsVerifiedTls(source.engine === "mysql", source.urlParams as Record<string, string>)) {
+        issues.push(
+          source.engine === "mysql"
+            ? `${path}.urlParams: must keep verified TLS: ssl-mode=VERIFY_IDENTITY, sslaccept=strict, or ssl={"rejectUnauthorized":true,"verifyIdentity":true}`
+            : `${path}.urlParams: must keep verified TLS: sslmode=verify-full (and sslaccept=strict if present)`,
+        );
+      }
+    }
+  }
 }
 
 function validateVariable(name: string, spec: unknown, targets: Json, variables: Json, issues: string[]): void {
@@ -677,4 +726,28 @@ export function describeSource(source: SourceSpec | undefined, cwd: string): str
     case "template":
       return `template(${dependenciesOf(source).join(", ")})`;
   }
+}
+
+/**
+ * With tls "require", the delivered URL must ask its client for verified TLS (certificate and host
+ * name): every TLS key present must verify, and at least one must be present. Keys are exact (the
+ * caller already refused case variants).
+ */
+function keepsVerifiedTls(mysql: boolean, params: Record<string, string>): boolean {
+  if (!mysql) return params.sslmode === "verify-full" && (params.sslaccept === undefined || params.sslaccept === "strict");
+  const ssl = (() => {
+    try {
+      const parsed: unknown = JSON.parse(params.ssl ?? "null");
+      return isObject(parsed) && parsed.rejectUnauthorized === true && parsed.verifyIdentity === true;
+    } catch {
+      return false;
+    }
+  })();
+  const checks: Array<[string, boolean]> = [
+    ["ssl-mode", params["ssl-mode"]?.toUpperCase() === "VERIFY_IDENTITY"],
+    ["sslaccept", params.sslaccept === "strict"],
+    ["ssl", ssl],
+  ];
+  const present = checks.filter(([key]) => Object.hasOwn(params, key));
+  return present.length > 0 && present.every(([, ok]) => ok);
 }

@@ -103,12 +103,21 @@ Usage:
                                               (the anchor is staged in a private temp dir, removed afterwards)
   zks audit restore --input FILE              Restore from a backup: verifies the audit chain against the backup's
                                               anchor and trust.json against this machine's Keychain key, then asks
-                                              first (lists the trusted destinations coming back); the log is rebuilt
-                                              with the canonical schema; any failure or denial leaves everything unchanged
+                                              first (lists the trusted destinations coming back). The backup is verified
+                                              before anything is touched; the log is then replaced in one SQLite
+                                              transaction on the live audit.db, committed after the anchor and trust.json
+                                              are written. A concurrent zks process waits up to 5 s; if the restore holds
+                                              the lock longer (e.g. a Keychain prompt) its audit append fails with
+                                              "database is locked" and nothing is written to a lost file. A denial, or
+                                              a log that changed after you approved, changes nothing; a failing step puts
+                                              back the log and trust.json and returns the anchor to its old value (it
+                                              moves up to the log's head only if the log verified against it)
   zks db-credential sweep NAME [--all] [--policy FILE]
                                               Drop the expired database users zks created for the
                                               db-credential variable NAME; --all drops every one now
-                                              (revoke, asks first). Prints user names only
+                                              (revoke, asks first). Prints user names only; audited
+                                              (action revoke, user=<name> per record, no passwords). The
+                                              housekeeping sweep inside apply is not audited
   zks trust list                              Show trusted destinations (writes there need no dialog)
   zks trust remove <key>                      Stop trusting a destination (no dialog needed)
   zks config show

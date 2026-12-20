@@ -22,13 +22,15 @@ export interface AuditEntryInput {
    * "run" for `zks run`, whose target is the absolute path of the executable (never its arguments).
    * "capture" for `zks capture login`, whose target is the origin and variableName the item "<service>/<account>"
    * (never the username).
+   * "database" for `zks db-credential sweep`, whose target is "<engine>:<database>@<host>", variableName the policy
+   * variable and environment "all" or "expired", providerVersion "user=<generated zks user>" (never a password or URL).
    */
-  provider: Provider | "keychain" | "run" | "capture" | "audit";
+  provider: Provider | "keychain" | "run" | "capture" | "audit" | "database";
   target: string;
   environment: string;
   variableName: string;
-  /** "rotate": a write made by `zks rotate`; "run": a value injected into a `zks run` command. */
-  action: "set" | "rotate" | "capture" | "run" | "import" | "restore";
+  /** "rotate": a write made by `zks rotate`; "run": a value injected into a `zks run` command; "revoke": a database user dropped by `zks db-credential sweep`. */
+  action: "set" | "rotate" | "capture" | "run" | "import" | "restore" | "revoke";
   sensitive: boolean;
   sourceKind: SourceKind | CaptureSourceKind;
   result: AuditResult;
@@ -75,6 +77,24 @@ export interface AuditStore {
    * Throws, inserting nothing, unless they form a valid chain that starts at the current head.
    */
   appendChain(records: AuditRecord[]): void;
+  /**
+   * Replaces the whole log with `records` (a valid chain from genesis, mirroredAt kept) inside ONE
+   * write transaction on the live database: no file swap, so other connections keep writing to
+   * the same database and wait for the lock meanwhile. Drops and re-creates the append-only
+   * triggers in that transaction. `beforeCommit` is awaited with the lock held, after the new log
+   * verified and right before COMMIT; it receives the head that is being replaced and whether that chain verified against `options.anchor` (both read inside the
+   * transaction). Any error (a head different from `expectedHead`, a throwing `beforeCommit`, a failed
+   * COMMIT) rolls everything back, triggers included, and rejects with that error.
+   */
+  replaceChain(
+    records: AuditRecord[],
+    options?: {
+      expectedHead?: AuditAnchor;
+      /** The caller's current anchor: `anchorVerified` tells whether the replaced chain verified against it. */
+      anchor?: AuditAnchor;
+      beforeCommit?: (info: { previousHead: AuditAnchor; anchorVerified: boolean }) => void | Promise<void>;
+    },
+  ): Promise<void>;
   /** Folds the write-ahead log into audit.db, so a copy of the file alone holds every record. False when a reader blocked it. */
   checkpoint(): boolean;
   list(options?: { limit?: number; project?: string }): AuditRecord[];

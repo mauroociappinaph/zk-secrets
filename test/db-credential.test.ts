@@ -1,4 +1,7 @@
 import assert from "node:assert/strict";
+import { spawnSync } from "node:child_process";
+import { mkdtempSync, realpathSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { readFile } from "node:fs/promises";
 import { test, describe } from "node:test";
@@ -18,9 +21,9 @@ import {
   type DbConnectOptions,
   type DbCredentialSource,
 } from "../src/sources/db-credential.ts";
-import { SourceError } from "../src/sources/resolve.ts";
+import { SourceError, resolveValue } from "../src/sources/resolve.ts";
 import { run } from "../src/run.ts";
-import { fakeKeychain, harness, parse } from "./helpers.ts";
+import { TEST_TOOLS, auditBytes, fakeExec, fakeHuman, fakeKeychain, harness, parse } from "./helpers.ts";
 
 const ADMIN_PASSWORD = "admin-pw-CANARY-7731";
 const NOW = Date.parse("2026-12-20T12:00:00.000Z");
@@ -42,7 +45,7 @@ function pgSource(extra: Partial<DbCredentialSource> = {}): DbCredentialSource {
 }
 
 /** A fake SQL server: records every statement and answers the few SELECTs zks sends. */
-function fakeDb(options: { scheduler?: string; roles?: string[]; users?: string[]; events?: string[]; sessions?: number[]; failOn?: RegExp } = {}) {
+function fakeDb(options: { scheduler?: string; roles?: string[]; users?: string[]; events?: string[]; sessions?: number[]; processes?: Array<{ id: number; user: string }>; failOn?: RegExp } = {}) {
   const sql: string[] = [];
   const connects: DbConnectOptions[] = [];
   let ended = 0;
@@ -56,6 +59,7 @@ function fakeDb(options: { scheduler?: string; roles?: string[]; users?: string[
         if (q.includes("FROM pg_roles")) return (options.roles ?? []).map((rolname) => ({ rolname }));
         if (q.includes("FROM mysql.user")) return (options.users ?? []).map((user) => ({ user }));
         if (q.includes("information_schema.EVENTS")) return (options.events ?? []).map((name) => ({ name }));
+        if (q.includes("information_schema.PROCESSLIST") && q.includes("LEFT(USER")) return (options.processes ?? []).map((p) => ({ id: p.id, user: p.user }));
         if (q.includes("information_schema.PROCESSLIST")) return (options.sessions ?? []).map((id) => ({ id }));
         return [];
       },
@@ -272,7 +276,22 @@ describe("S2: MySQL", () => {
     const statements = db.sql.filter((q) => !q.startsWith("SELECT"));
     assert.equal(
       statements[0],
-      `CREATE EVENT \`app\`.\`zks_expire_${user}\` ON SCHEDULE AT CURRENT_TIMESTAMP + INTERVAL 7200 SECOND ON COMPLETION NOT PRESERVE DO DROP USER IF EXISTS '${user}'@'%'`,
+      [
+        `CREATE EVENT \`app\`.\`zks_expire_${user}\` ON SCHEDULE AT CURRENT_TIMESTAMP + INTERVAL 7200 SECOND ON COMPLETION NOT PRESERVE DO BEGIN`,
+        "DECLARE done INT DEFAULT 0;",
+        "DECLARE pid BIGINT UNSIGNED;",
+        `DECLARE sessions CURSOR FOR SELECT ID FROM information_schema.PROCESSLIST WHERE USER = '${user}';`,
+        "DECLARE CONTINUE HANDLER FOR NOT FOUND SET done = 1;",
+        `DROP USER IF EXISTS '${user}'@'%';`,
+        "OPEN sessions;",
+        "kill_loop: LOOP",
+        "FETCH sessions INTO pid;",
+        "IF done THEN LEAVE kill_loop; END IF;",
+        "BEGIN DECLARE CONTINUE HANDLER FOR SQLEXCEPTION BEGIN END; KILL pid; END;",
+        "END LOOP;",
+        "CLOSE sessions;",
+        "END",
+      ].join(" "),
     );
     assert.match(statements[1]!, new RegExp(`^CREATE USER '${user}'@'%' IDENTIFIED BY '[A-Za-z0-9_-]{43}' REQUIRE SSL$`));
     assert.deepEqual(statements.slice(2), [`GRANT SELECT ON \`app\`.* TO '${user}'@'%'`]);
@@ -327,6 +346,47 @@ describe("S2: MySQL", () => {
     assert.ok(!db.sql.some((q) => q.startsWith("DROP") && q.includes(other)));
     assert.ok(db.sql.includes(`DROP USER IF EXISTS '${expired}'@'%'`));
     assert.ok(!db.sql.some((q) => q.includes(`DROP USER IF EXISTS '${live}'`)));
+  });
+});
+
+describe("S4: orphan MySQL sessions", () => {
+  const mysqlSource = () => pgSource({ engine: "mysql", username: "root" });
+  const live = `${VAR_APP}bbbbbbbbbbbb`;
+  const gone = `${VAR_APP}eeeeeeeeeeee`;
+  const otherVariable = `${userPrefix("app", "OTHER")}ffffffffffff`;
+  const processes = [
+    { id: 51, user: gone },
+    { id: 52, user: live },
+    { id: 53, user: otherVariable },
+    { id: 54, user: "root" },
+  ];
+
+  test("a sweep ends the sessions of this variable's zks users whose account no longer exists", async () => {
+    const db = fakeDb({ users: [live], events: [mysqlEventName(live)], processes });
+    const result = await sweepDbCredentials(mysqlSource(), { ...deps(db), scope: "DATABASE_URL" });
+    assert.deepEqual(result, { dropped: [], failed: [] });
+    assert.deepEqual(db.sql.filter((q) => q.startsWith("KILL")), ["KILL 51"]);
+  });
+
+  test("reads the process list before the account list, so a user created in between is never killed", async () => {
+    const db = fakeDb({ users: [live], events: [mysqlEventName(live)], processes });
+    await sweepDbCredentials(mysqlSource(), { ...deps(db), scope: "DATABASE_URL" });
+    const list = db.sql.findIndex((q) => q.includes("information_schema.PROCESSLIST") && q.includes("LEFT(USER"));
+    const accounts = db.sql.findIndex((q) => q.includes("FROM mysql.user"));
+    assert.ok(list >= 0 && accounts > list, `process list (${list}) before mysql.user (${accounts})`);
+    assert.ok(!db.sql.includes("KILL 52"), "a session whose user exists in the later read is not killed");
+  });
+
+  test("housekeeping inside resolve ends them too", async () => {
+    const db = fakeDb({ users: [live], events: [mysqlEventName(live)], processes });
+    await resolveDBCredential(mysqlSource(), { ...deps(db), scope: "DATABASE_URL" });
+    assert.deepEqual(db.sql.filter((q) => q.startsWith("KILL")), ["KILL 51"]);
+  });
+
+  test("a refused PROCESSLIST read does not fail the sweep", async () => {
+    const db = fakeDb({ users: [], failOn: /LEFT\(USER/ });
+    const result = await sweepDbCredentials(mysqlSource(), { ...deps(db), scope: "DATABASE_URL" });
+    assert.deepEqual(result, { dropped: [], failed: [] });
   });
 });
 
@@ -389,6 +449,110 @@ describe("S9: policy validation", () => {
     assert.deepEqual(await issues({ admin: undefined }), [`${at}.admin: must be the Keychain item with the admin password: { "service", "account" }`]);
     assert.deepEqual(await issues({ admin: { service: "zks", account: "a" } }), [`${at}.admin.service: "zks" is reserved for zks provider tokens`]);
     assert.deepEqual(await issues({ admin: { service: "s", account: "a", password: "x" } }), [`${at}.admin.password: unknown field`]);
+  });
+
+  test("S1: ca is a relative path inside the project and needs tls require", async () => {
+    assert.deepEqual(await issues({ ca: "certs/prod-ca.pem" }), []);
+    assert.deepEqual(await issues({ ca: "certs/ca.pem", tls: "require" }), []);
+    assert.deepEqual(await issues({ host: "localhost", tls: "disable", ca: "ca.pem" }), [`${at}.ca: is only valid with tls "require"`]);
+    for (const ca of ["../ca.pem", "/etc/ssl/ca.pem", "a/../../ca.pem", "~/ca.pem", "a b.pem", "", "./ca.pem", 5]) {
+      assert.deepEqual(await issues({ ca }), [`${at}.ca: must be a relative path to a PEM file inside the project`], String(ca));
+    }
+  });
+
+  test("S1: urlParams keys and values are validated", async () => {
+    assert.deepEqual(await issues({ urlParams: { sslmode: "verify-full", sslrootcert: "system", pgbouncer: "true" } }), []);
+    assert.deepEqual(await issues({ urlParams: { sslmode: "verify-full" } }), []);
+    assert.deepEqual(await issues({ urlParams: "sslmode=x" }), [`${at}.urlParams: must be an object of string values`]);
+    for (const key of ["1ssl", "ssl mode", "ssl=1", "", "a".repeat(65)]) {
+      assert.deepEqual(await issues({ urlParams: { [key]: "x" } }), [`${at}.urlParams.${key}: name must match /^[A-Za-z][A-Za-z0-9_.-]{0,63}$/`], key);
+    }
+    const bad = ["a&b", "a#b", "a b", "a\nb", "caf\u00e9", "x".repeat(257), 5, null];
+    for (const value of bad) {
+      assert.deepEqual(
+        await issues({ urlParams: { sslmode: "verify-full", application_name: value } }),
+        [`${at}.urlParams.application_name: must be printable ASCII without "&", "#" or spaces, at most 256 characters`],
+        String(value),
+      );
+    }
+  });
+
+  test("A1: MySQL with TLS needs a DNS host name; mysql2 cannot verify an IP address before login", async () => {
+    const message = `${at}.host: MySQL TLS cannot verify an IP address before login (mysql2 compares it with "localhost"); use the DNS name in the server certificate`;
+    assert.deepEqual(await issues({ engine: "mysql", host: "10.0.0.5" }), [message]);
+    assert.deepEqual(await issues({ engine: "mysql", host: "10.0.0.5", tls: "require" }), [message]);
+    assert.deepEqual(await issues({ engine: "mysql", host: "db.example.com" }), []);
+    assert.deepEqual(await issues({ engine: "mysql", host: "127.0.0.1", tls: "disable" }), []);
+    assert.deepEqual(await issues({ engine: "postgres", host: "10.0.0.5" }), []);
+  });
+
+  test("A5: with tls require, every TLS key in urlParams must verify, and one must be present", async () => {
+    const keep = (engine: "postgres" | "mysql") =>
+      engine === "postgres"
+        ? `${at}.urlParams: must keep verified TLS: sslmode=verify-full (and sslaccept=strict if present)`
+        : `${at}.urlParams: must keep verified TLS: ssl-mode=VERIFY_IDENTITY, sslaccept=strict, or ssl={"rejectUnauthorized":true,"verifyIdentity":true}`;
+    for (const urlParams of [{}, { sslmode: "verify-ca" }, { sslmode: "no-verify" }, { sslmode: "require" }, { sslmode: "disable" }, { application_name: "x" }, { sslrootcert: "system" }]) {
+      assert.deepEqual(await issues({ urlParams }), [keep("postgres")], JSON.stringify(urlParams));
+    }
+    const verified = { "ssl-mode": "VERIFY_IDENTITY", sslaccept: "strict", ssl: '{"rejectUnauthorized":true,"verifyIdentity":true}' };
+    for (const urlParams of [{}, { "ssl-mode": "REQUIRED" }, { "ssl-mode": "PREFERRED" }, { sslaccept: "accept_invalid_certs" }, { ssl: "false" }, { ssl: '{"rejectUnauthorized":true}' },
+      { ssl: '{"rejectUnauthorized":true,"verifyIdentity":false}' }, { connection_limit: "5" },
+      // One verifying key does not excuse a conflicting one.
+      { "ssl-mode": "VERIFY_IDENTITY", ssl: "false" }, { sslaccept: "strict", "ssl-mode": "DISABLED" }, { ...verified, sslaccept: "accept_invalid_certs" }, { ...verified, ssl: "{}" }]) {
+      assert.deepEqual(await issues({ engine: "mysql", host: "db.example.com", urlParams }), [keep("mysql")], JSON.stringify(urlParams));
+    }
+    // Other keys are fine next to the TLS one.
+    assert.deepEqual(await issues({ urlParams: { sslmode: "verify-full", sslrootcert: "system", pgbouncer: "true", application_name: "app" } }), []);
+    for (const urlParams of [{ "ssl-mode": "VERIFY_IDENTITY" }, { sslaccept: "strict", connection_limit: "5" }, { ssl: '{"rejectUnauthorized":true,"verifyIdentity":true}' }, verified]) {
+      assert.deepEqual(await issues({ engine: "mysql", host: "db.example.com", urlParams }), [], JSON.stringify(urlParams));
+    }
+    // tls disable (localhost only) is the operator's explicit choice.
+    assert.deepEqual(await issues({ host: "localhost", tls: "disable", urlParams: { sslmode: "disable" } }), []);
+  });
+
+  test("urlParams accepts Prisma's sslcert and MySQL timeouts next to verified TLS", async () => {
+    assert.deepEqual(await issues({ urlParams: { sslmode: "verify-full", sslcert: "./ca.pem" } }), []);
+    assert.deepEqual(await issues({ engine: "mysql", host: "db.example.com", urlParams: { sslaccept: "strict", sslcert: "./ca.pem", connect_timeout: "10", socket_timeout: "30" } }), []);
+  });
+
+  test("urlParams is a closed allowlist of exact keys per engine", async () => {
+    const list = {
+      postgres: "sslmode, sslrootcert, sslaccept, application_name, connect_timeout, pgbouncer, connection_limit, pool_timeout, schema, statement_cache_size, sslcert",
+      mysql: "ssl-mode, sslaccept, ssl, connection_limit, pool_timeout, connectTimeout, charset, timezone, sslcert, connect_timeout, socket_timeout",
+    };
+    const refuse = (engine: "postgres" | "mysql", key: string, hint = "") =>
+      `${at}.urlParams.${key}: not an allowed parameter for ${engine}${hint}; allowed: ${list[engine]}`;
+    const base = { postgres: { sslmode: "verify-full" }, mysql: { "ssl-mode": "VERIFY_IDENTITY" } };
+    const host = { engine: "mysql", host: "db.example.com" };
+    // Keys a client would turn into a different target, socket, credentials or server settings.
+    for (const key of ["socketPath", "socket", "host", "hostaddr", "port", "user", "username", "password", "dbname", "database", "passfile", "service", "options", "localAddress", "stream"]) {
+      assert.deepEqual(await issues({ urlParams: { ...base.postgres, [key]: "x" } }), [refuse("postgres", key)], `postgres ${key}`);
+      assert.deepEqual(await issues({ ...host, urlParams: { ...base.mysql, [key]: "x" } }), [refuse("mysql", key)], `mysql ${key}`);
+    }
+    // A key of the other engine is not allowed either, and a case variant names the exact key.
+    assert.deepEqual(await issues({ urlParams: { ...base.postgres, ssl: "true" } }), [refuse("postgres", "ssl")]);
+    assert.deepEqual(await issues({ ...host, urlParams: { ...base.mysql, sslmode: "x" } }), [refuse("mysql", "sslmode")]);
+    assert.deepEqual(await issues({ urlParams: { ...base.postgres, SSLMODE: "verify-full" } }), [refuse("postgres", "SSLMODE", ' (did you mean "sslmode"?)')]);
+    assert.deepEqual(await issues({ urlParams: { ...base.postgres, Application_Name: "x" } }), [refuse("postgres", "Application_Name", ' (did you mean "application_name"?)')]);
+    assert.deepEqual(await issues({ ...host, urlParams: { ...base.mysql, ConnectTimeout: "5" } }), [refuse("mysql", "ConnectTimeout", ' (did you mean "connectTimeout"?)')]);
+    // The allowed extras pass next to the TLS key.
+    assert.deepEqual(
+      await issues({
+        urlParams: { sslmode: "verify-full", sslrootcert: "system", sslaccept: "strict", application_name: "app", connect_timeout: "5", pgbouncer: "true", connection_limit: "5", pool_timeout: "10", schema: "public", statement_cache_size: "0" },
+      }),
+      [],
+    );
+    assert.deepEqual(
+      await issues({ ...host, urlParams: { "ssl-mode": "VERIFY_IDENTITY", sslaccept: "strict", ssl: '{"rejectUnauthorized":true,"verifyIdentity":true}', connection_limit: "5", pool_timeout: "10", connectTimeout: "5000", charset: "utf8mb4", timezone: "Z" } }),
+      [],
+    );
+  });
+
+  test("with tls require PostgreSQL also needs sslaccept, when present, to be strict", async () => {
+    const keep = `${at}.urlParams: must keep verified TLS: sslmode=verify-full (and sslaccept=strict if present)`;
+    assert.deepEqual(await issues({ urlParams: { sslmode: "verify-full", sslaccept: "accept_invalid_certs" } }), [keep]);
+    assert.deepEqual(await issues({ urlParams: { sslaccept: "strict" } }), [keep]);
+    assert.deepEqual(await issues({ urlParams: { sslmode: "verify-full", sslaccept: "strict" } }), []);
   });
 
   test("plan describes the source without connecting or reading the Keychain", async () => {
@@ -465,6 +629,128 @@ describe("CLI", () => {
     assert.deepEqual(parse(out.stdout), { ok: false, variable: "DATABASE_URL", engine: "postgres", database: "app", all: true, dropped: [], failed: [{ user: VAR_OLD, code: "42501" }] });
   });
 
+  describe("S5: audit records", () => {
+    const TARGET = "postgres:app@db.example.com";
+    const audited = (h: ReturnType<typeof harness>) => {
+      const store = h.deps.openAudit();
+      try {
+        return store.list({ limit: 50 });
+      } finally {
+        store.close();
+      }
+    };
+    const anchorOk = async (h: ReturnType<typeof harness>) => {
+      const verify = parse((await run(["audit", "verify"], h.deps)).stdout);
+      assert.equal(verify.ok, true, JSON.stringify(verify));
+      assert.equal(verify.anchored, true, "the anchor was updated");
+    };
+
+    test("one applied record per dropped user and one failed record per failed user, metadata only", async () => {
+      const h = harness({ policy: sweepPolicy, keychain: { "db-admin/app": ADMIN_PASSWORD } });
+      const other = `${VAR_APP}cccccccccccc`;
+      const db = fakeDb({ roles: [VAR_OLD, other], failOn: new RegExp(`^GRANT "${other}"`) });
+      h.deps.dbConnect = db.connect;
+      const out = await run(["db-credential", "sweep", "DATABASE_URL", "--all"], h.deps);
+      assert.equal(out.exitCode, 1, out.stdout);
+      const records = audited(h).filter((r) => r.action === "revoke");
+      assert.equal(records.length, 2);
+      for (const r of records) {
+        assert.equal(r.project, "demo");
+        assert.equal(r.provider, "database");
+        assert.equal(r.target, TARGET);
+        assert.equal(r.variableName, "DATABASE_URL");
+        assert.equal(r.environment, "all");
+        assert.equal(r.sourceKind, "db-credential");
+        assert.equal(r.actorHuman, "tester");
+        assert.equal(r.actorAgent, "pi:test-session");
+      }
+      assert.deepEqual(records.map((r) => [r.result, r.errorCode, r.providerVersion]).sort(), [["applied", "", `user=${VAR_OLD}`], ["failed", "42501", `user=${other}`]]);
+      await anchorOk(h);
+      assert.ok(h.keychain.store.has("zks/audit-head"));
+      const bytes = await auditBytes(h.auditDb);
+      for (const user of [VAR_OLD, other]) assert.ok(bytes.includes(user), "the user name is in the audit bytes");
+      assert.ok(!bytes.includes(ADMIN_PASSWORD), "no admin password in the audit bytes");
+      assert.ok(!/postgres(ql)?:\/\/|mysql:\/\//.test(bytes), "no connection URL in the audit bytes");
+    });
+
+    test("an expired-only sweep records environment expired and needs no dialog", async () => {
+      const h = harness({ policy: sweepPolicy, keychain: { "db-admin/app": ADMIN_PASSWORD } });
+      h.deps.dbConnect = fakeDb({ roles: [VAR_OLD] }).connect;
+      const out = await run(["db-credential", "sweep", "DATABASE_URL"], h.deps);
+      assert.equal(out.exitCode, 0, out.stdout);
+      const records = audited(h);
+      assert.equal(records.length, 1);
+      assert.equal(records[0]!.environment, "expired");
+      assert.equal(records[0]!.result, "applied");
+      assert.equal(records[0]!.providerVersion, `user=${VAR_OLD}`);
+      await anchorOk(h);
+    });
+
+    test("a denied --all dialog writes one denied record", async () => {
+      const h = harness({ policy: sweepPolicy, keychain: { "db-admin/app": ADMIN_PASSWORD }, approve: false });
+      const db = fakeDb();
+      h.deps.dbConnect = db.connect;
+      const out = await run(["db-credential", "sweep", "DATABASE_URL", "--all"], h.deps);
+      assert.equal(out.exitCode, 3, out.stdout);
+      assert.equal(parse(out.stdout).error.code, "not_approved");
+      assert.equal(db.connects.length, 0);
+      const records = audited(h);
+      assert.equal(records.length, 1);
+      assert.deepEqual([records[0]!.action, records[0]!.result, records[0]!.errorCode, records[0]!.environment, records[0]!.target, records[0]!.providerVersion], ["revoke", "denied", "not_approved", "all", TARGET, ""]);
+      await anchorOk(h);
+    });
+
+    test("an audit write failing after the sweep: ok false, audit_failed, exit 1, the drops are still reported", async () => {
+      const h = harness({ policy: sweepPolicy, keychain: { "db-admin/app": ADMIN_PASSWORD } });
+      h.deps.dbConnect = fakeDb({ roles: [VAR_OLD] }).connect;
+      h.deps.openAudit = () => {
+        throw new Error("disk full");
+      };
+      const out = await run(["db-credential", "sweep", "DATABASE_URL"], h.deps);
+      assert.equal(out.exitCode, 1, out.stdout);
+      const body = parse(out.stdout);
+      assert.equal(body.ok, false);
+      assert.equal(body.error.code, "audit_failed");
+      assert.deepEqual(body.dropped, [VAR_OLD]);
+      assert.ok(!out.stdout.includes("disk full"));
+    });
+
+    test("an audit failure on the denied --all path still returns not_approved and exit 3, with an audit_failed note", async () => {
+      const h = harness({ policy: sweepPolicy, keychain: { "db-admin/app": ADMIN_PASSWORD }, approve: false });
+      const db = fakeDb();
+      h.deps.dbConnect = db.connect;
+      h.deps.openAudit = () => {
+        throw new Error("disk full");
+      };
+      const out = await run(["db-credential", "sweep", "DATABASE_URL", "--all"], h.deps);
+      assert.equal(out.exitCode, 3, out.stdout);
+      const body = parse(out.stdout);
+      assert.equal(body.ok, false);
+      assert.equal(body.error.code, "not_approved");
+      assert.equal(body.auditError.code, "audit_failed");
+      assert.equal(db.connects.length, 0);
+      assert.ok(!out.stdout.includes("disk full"));
+    });
+
+    test("apply's housekeeping sweep drops an expired user without a revoke record", async () => {
+      const h = harness({ policy: sweepPolicy, keychain: { "db-admin/app": ADMIN_PASSWORD } });
+      const db = fakeDb({ roles: [VAR_OLD] });
+      h.deps.dbConnect = db.connect;
+      const out = await run(["apply", "--policy", "zks.policy.json"], h.deps);
+      assert.ok(db.sql.includes(`DROP ROLE IF EXISTS "${VAR_OLD}"`), `housekeeping dropped the user: ${out.stdout}`);
+      const records = audited(h);
+      assert.ok(records.length > 0, "apply wrote its own records");
+      assert.ok(!records.some((r) => r.action === "revoke"));
+    });
+
+    test("a sweep that finds nothing, and housekeeping inside resolve, write no record", async () => {
+      const h = harness({ policy: sweepPolicy, keychain: { "db-admin/app": ADMIN_PASSWORD } });
+      h.deps.dbConnect = fakeDb().connect;
+      assert.equal((await run(["db-credential", "sweep", "DATABASE_URL"], h.deps)).exitCode, 0);
+      assert.equal(audited(h).length, 0);
+    });
+  });
+
   test("sweep refuses a variable that is not a db-credential and bad usage", async () => {
     const h = harness({ policy: sweepPolicy });
     const other = await run(["db-credential", "sweep", "OTHER"], h.deps);
@@ -491,6 +777,79 @@ describe("CLI", () => {
     const password = /:([A-Za-z0-9_-]{43})@/.exec(url)![1]!;
     assert.ok(!out.stdout.includes(password));
     assert.ok(!out.stdout.includes(ADMIN_PASSWORD));
+  });
+
+  describe("S2: housekeeping failures are reported as warnings", () => {
+    /** Captures only stderr: the test runner reports over stdout. */
+    async function stderrOf<T>(fn: () => Promise<T>): Promise<{ result: T; output: string }> {
+      const chunks: string[] = [];
+      const write = process.stderr.write.bind(process.stderr);
+      process.stderr.write = ((chunk: unknown) => (chunks.push(String(chunk)), true)) as typeof process.stderr.write;
+      try {
+        return { result: await fn(), output: chunks.join("") };
+      } finally {
+        process.stderr.write = write;
+      }
+    }
+
+    function single() {
+      const h = harness({ keychain: { "db-admin/app": ADMIN_PASSWORD } });
+      const envPath = join(h.dir, ".env.local");
+      const policy = structuredClone(sweepPolicy) as typeof sweepPolicy;
+      policy.targets.dev.path = envPath;
+      h.files.set(join(h.dir, "zks.policy.json"), JSON.stringify({ ...policy, variables: { DATABASE_URL: policy.variables.DATABASE_URL } }));
+      return { h, envPath };
+    }
+
+    test("a failed listing: apply still exits 0, writes the credential and warns with db_sweep_failed", async () => {
+      const { h, envPath } = single();
+      h.deps.dbConnect = fakeDb({ failOn: /FROM pg_roles/ }).connect;
+      const out = await run(["apply"], h.deps);
+      assert.equal(out.exitCode, 0, out.stdout);
+      assert.match(await readFile(envPath, "utf8"), /^DATABASE_URL=/m);
+      const body = parse(out.stdout);
+      assert.equal(body.ok, true);
+      assert.deepEqual(body.warnings, [{ variable: "DATABASE_URL", code: "db_sweep_failed", message: "db-credential for app: listing expired users failed (42501); expired users may pile up, run zks db-credential sweep" }]);
+      assert.ok(!out.stdout.includes(ADMIN_PASSWORD));
+      assert.ok(!out.stdout.includes("db.example.com"));
+      assert.ok(!out.stdout.includes("driver says"));
+    });
+
+    test("a failed drop: db_drop_failed names the user and the code; the credential is still written", async () => {
+      const { h } = single();
+      h.deps.dbConnect = fakeDb({ roles: [VAR_OLD], failOn: /^DROP OWNED/ }).connect;
+      const out = await run(["apply"], h.deps);
+      assert.equal(out.exitCode, 0, out.stdout);
+      assert.deepEqual(parse(out.stdout).warnings, [{ variable: "DATABASE_URL", code: "db_drop_failed", message: `db-credential for app: dropping ${VAR_OLD} failed (42501)` }]);
+      assert.ok(!out.stdout.includes(ADMIN_PASSWORD));
+    });
+
+    test("no housekeeping failure: the output has no warnings key", async () => {
+      const { h } = single();
+      h.deps.dbConnect = fakeDb({ roles: [VAR_OLD] }).connect;
+      const out = await run(["apply"], h.deps);
+      assert.equal(out.exitCode, 0, out.stdout);
+      assert.ok(!("warnings" in parse(out.stdout)));
+      assert.ok(!out.stdout.includes("warnings"));
+    });
+
+    test("run prints one `zks: ` JSON line on stderr and keeps the child's stdout and exit code", async () => {
+      const { h } = single();
+      h.deps.dbConnect = fakeDb({ failOn: /FROM pg_roles/ }).connect;
+      const captured = await stderrOf(() => run(["run", "--only", "DATABASE_URL", "--", "/usr/bin/true"], h.deps));
+      assert.equal(captured.result.exitCode, 0, captured.output);
+      const lines = captured.output.split("\n").filter((l) => l.startsWith("zks: {"));
+      assert.equal(lines.length, 1, captured.output);
+      assert.deepEqual(JSON.parse(lines[0]!.slice(5)).warnings.map((w: { code: string }) => w.code), ["db_sweep_failed"]);
+      assert.ok(!captured.output.includes(ADMIN_PASSWORD));
+    });
+
+    test("run with no failure prints no warning line", async () => {
+      const { h } = single();
+      h.deps.dbConnect = fakeDb().connect;
+      const captured = await stderrOf(() => run(["run", "--only", "DATABASE_URL", "--", "/usr/bin/true"], h.deps));
+      assert.ok(!captured.output.includes("zks: {"), captured.output);
+    });
   });
 });
 
@@ -568,4 +927,205 @@ test("S11: MySQL integration (ZKS_TEST_MYSQL_URL)", { skip: !process.env.ZKS_TES
     const { dropped } = await sweepDbCredentials(source, { keychain }, true);
     assert.ok(dropped.includes(created.username));
   }
+});
+
+test("S4: MySQL integration: a session of the delivered credential is closed after the TTL (ZKS_TEST_MYSQL_URL)", { skip: !process.env.ZKS_TEST_MYSQL_URL && "ZKS_TEST_MYSQL_URL not set" }, async () => {
+  const { source, keychain } = integrationSource("ZKS_TEST_MYSQL_URL", "mysql")!;
+  const created = await resolveDBCredential({ ...source, ttl: "3s" }, { keychain });
+  const mysql = await import("mysql2/promise");
+  const url = new URL(created.url);
+  const conn = await mysql.createConnection({
+    host: url.hostname,
+    port: Number(url.port),
+    user: decodeURIComponent(url.username),
+    password: decodeURIComponent(url.password),
+    database: url.pathname.slice(1),
+    allowPublicKeyRetrieval: true,
+  });
+  conn.on("error", () => undefined);
+  try {
+    await conn.query("SELECT 1");
+    // Poll with a bounded wait: the event fires on the server clock a few seconds after creation.
+    const deadline = Date.now() + 30_000;
+    let closed = false;
+    while (!closed && Date.now() < deadline) {
+      await new Promise((resolve) => setTimeout(resolve, 500));
+      closed = await conn.query("SELECT 1").then(() => false, () => true);
+    }
+    assert.ok(closed, "the open session was closed after the TTL");
+  } finally {
+    await conn.end().catch(() => undefined);
+    await sweepDbCredentials(source, { keychain }, true);
+  }
+});
+
+test("S1: urlParams replace the default TLS parameters and are percent-encoded", () => {
+  assert.equal(
+    connectionUrl("postgres", "db.example.com", 5432, "app", "u", "p", "require", { sslmode: "verify-full", sslrootcert: "system" }),
+    "postgresql://u:p@db.example.com:5432/app?sslmode=verify-full&sslrootcert=system",
+  );
+  assert.equal(
+    connectionUrl("mysql", "db.example.com", 3306, "app", "u", "p", "require", { sslaccept: "strict" }),
+    "mysql://u:p@db.example.com:3306/app?sslaccept=strict",
+  );
+  assert.equal(connectionUrl("mysql", "h", 3306, "app", "u", "p", "require", { ssl: '{"a":1}' }), "mysql://u:p@h:3306/app?ssl=%7B%22a%22%3A1%7D");
+  assert.equal(connectionUrl("postgres", "h", 5432, "app", "u", "p", "require", {}), "postgresql://u:p@h:5432/app");
+  // Without urlParams the defaults are unchanged.
+  assert.equal(connectionUrl("postgres", "h", 5432, "app", "u", "p", "require"), "postgresql://u:p@h:5432/app?sslmode=verify-full");
+  assert.equal(connectionUrl("mysql", "h", 3306, "app", "u", "p", "require"), "mysql://u:p@h:3306/app?ssl-mode=VERIFY_IDENTITY");
+});
+
+test("S1: the ca reaches the driver options and only the delivered URL carries urlParams", () => {
+  assert.deepEqual(pgTlsOptions("db.example.com", "require", "PEM"), { ssl: { rejectUnauthorized: true, servername: "db.example.com", ca: "PEM" } });
+  assert.deepEqual(pgTlsOptions("10.0.0.5", "require", "PEM"), { ssl: { rejectUnauthorized: true, ca: "PEM" } });
+  assert.deepEqual(mysqlTlsOptions("require", "PEM"), { ssl: { rejectUnauthorized: true, verifyIdentity: true, ca: "PEM" } });
+});
+
+test("S1: resolveDBCredential passes the ca to the admin connection and urlParams to the URL", async () => {
+  const db = fakeDb();
+  const source = pgSource({ urlParams: { sslmode: "verify-full", sslrootcert: "system" } });
+  const result = await resolveDBCredential(source, { ...deps(db), ca: "PEM-TEXT" });
+  assert.equal(db.connects[0]!.ca, "PEM-TEXT");
+  assert.match(result.url, /\?sslmode=verify-full&sslrootcert=system$/);
+  const plain = fakeDb();
+  await resolveDBCredential(pgSource(), deps(plain));
+  assert.equal("ca" in plain.connects[0]!, false);
+});
+
+describe("S1: the resolver reads the ca like a dotenv path", () => {
+  const PEM = "-----BEGIN CERTIFICATE-----\nQUJD\n-----END CERTIFICATE-----\n";
+  const base = (over: Record<string, unknown> = {}) => ({
+    exec: fakeExec().exec,
+    tools: TEST_TOOLS,
+    keychain: fakeKeychain({ "db-admin/app": ADMIN_PASSWORD }).keychain,
+    human: fakeHuman().human,
+    cwd: "/w/project",
+    ...over,
+  });
+  const spec = (ca: string) => ({ sensitive: true, targets: [], source: pgSource({ ca }) });
+
+  test("a ca inside the project is read and handed to the admin connection", async () => {
+    const db = fakeDb();
+    const reads: string[] = [];
+    const deps = base({
+      dbConnect: db.connect,
+      realpath: async (p: string) => p,
+      readFile: async (p: string) => {
+        reads.push(p);
+        return Buffer.from(PEM);
+      },
+    });
+    (await resolveValue("DATABASE_URL", spec("certs/ca.pem"), deps)).dispose();
+    assert.deepEqual(reads, ["/w/project/certs/ca.pem"]);
+    assert.equal(db.connects[0]!.ca, PEM);
+  });
+
+  test("a ca outside the project, through a link, missing or not a certificate is a SourceError that never quotes the file", async () => {
+    const reject = async (path: string, over: Record<string, unknown>, code: string, message: string) => {
+      await assert.rejects(resolveValue("DATABASE_URL", spec(path), base({ dbConnect: fakeDb().connect, ...over })), (error: unknown) => {
+        assert.ok(error instanceof SourceError);
+        assert.equal(error.code, code);
+        assert.equal(error.message, message);
+        return true;
+      });
+    };
+    await reject("../other/ca.pem", { readFile: async () => Buffer.from(PEM) }, "source_invalid", "db-credential ca path for DATABASE_URL must stay inside the project");
+    await reject(
+      "ca.pem",
+      { realpath: async (p: string) => (p.endsWith("ca.pem") ? "/etc/ssl/ca.pem" : p), readFile: async () => Buffer.from(PEM) },
+      "source_invalid",
+      "db-credential ca path for DATABASE_URL must stay inside the project",
+    );
+    await reject("ca.pem", { readFile: async () => { throw new Error("ENOENT SECRET-CONTENT"); } }, "source_missing", "db-credential ca file ca.pem not readable");
+    await reject("ca.pem", { readFile: async () => Buffer.from("TOP-SECRET-NOT-A-CERT") }, "source_invalid", "db-credential ca file ca.pem for DATABASE_URL holds no PEM certificate");
+  });
+});
+
+describe("B1: sweep trusts the source ca", () => {
+  const PEM = "-----BEGIN CERTIFICATE-----\nQUJD\n-----END CERTIFICATE-----\n";
+  const policy = (extra: Record<string, unknown>) => ({
+    version: 1,
+    project: "demo",
+    targets: { dev: { provider: "dotenv", path: ".env.local" } },
+    variables: { DATABASE_URL: { sensitive: true, source: pgSource(extra), targets: ["dev"] } },
+  });
+
+  test("the CA is read like apply does and passed to the admin connection", async () => {
+    const h = harness({ policy: policy({ ca: "certs/ca.pem" }), keychain: { "db-admin/app": ADMIN_PASSWORD } });
+    // The resolver reads the real path (macOS temp dirs sit behind a /var symlink).
+    h.files.set(join(realpathSync(h.dir), "certs", "ca.pem"), PEM);
+    const db = fakeDb({ roles: [VAR_OLD] });
+    h.deps.dbConnect = db.connect;
+    const out = await run(["db-credential", "sweep", "DATABASE_URL"], h.deps);
+    assert.equal(out.exitCode, 0, out.stdout);
+    assert.equal(db.connects[0]!.ca, PEM);
+  });
+
+  test("an unreadable CA fails the sweep with a SourceError message and connects to nothing", async () => {
+    const h = harness({ policy: policy({ ca: "certs/missing.pem" }), keychain: { "db-admin/app": ADMIN_PASSWORD } });
+    const db = fakeDb();
+    h.deps.dbConnect = db.connect;
+    const out = await run(["db-credential", "sweep", "DATABASE_URL"], h.deps);
+    assert.equal(out.exitCode, 1, out.stdout);
+    assert.deepEqual(parse(out.stdout).error, { code: "source_missing", message: "db-credential ca file certs/missing.pem not readable" });
+    assert.equal(db.connects.length, 0);
+  });
+
+  test("without a ca nothing changes", async () => {
+    const h = harness({ policy: policy({}), keychain: { "db-admin/app": ADMIN_PASSWORD } });
+    const db = fakeDb();
+    h.deps.dbConnect = db.connect;
+    assert.equal((await run(["db-credential", "sweep", "DATABASE_URL"], h.deps)).exitCode, 0);
+    assert.equal("ca" in db.connects[0]!, false);
+  });
+});
+
+describe("A2/A3: project files are read as bounded regular files", () => {
+  const real = (cwd: string) => ({
+    exec: fakeExec().exec,
+    tools: TEST_TOOLS,
+    keychain: fakeKeychain({ "db-admin/app": ADMIN_PASSWORD }).keychain,
+    human: fakeHuman().human,
+    cwd,
+    dbConnect: fakeDb().connect,
+  });
+  const caSpec = { sensitive: true, targets: [], source: pgSource({ ca: "ca.pem" }) };
+  const dir = () => mkdtempSync(join(tmpdir(), "zks-ca-"));
+
+  test("a FIFO as ca is refused instead of blocking", { timeout: 10_000 }, async (t) => {
+    const d = dir();
+    try {
+      if (spawnSync("mkfifo", [join(d, "ca.pem")]).status !== 0) return t.skip("mkfifo is not available");
+      await assert.rejects(resolveValue("DATABASE_URL", caSpec, real(d)), (e: unknown) => e instanceof SourceError && e.message === "db-credential ca file ca.pem is not a regular file");
+    } finally {
+      rmSync(d, { recursive: true, force: true });
+    }
+  });
+
+  test("a ca larger than 1 MiB is refused", async () => {
+    const d = dir();
+    try {
+      writeFileSync(join(d, "ca.pem"), Buffer.alloc(1024 * 1024 + 1, 65));
+      await assert.rejects(resolveValue("DATABASE_URL", caSpec, real(d)), (e: unknown) => e instanceof SourceError && e.message === "db-credential ca file ca.pem is larger than 1 MiB");
+    } finally {
+      rmSync(d, { recursive: true, force: true });
+    }
+  });
+
+  test("a regular ca file is still read", async () => {
+    const d = dir();
+    try {
+      writeFileSync(join(d, "ca.pem"), "-----BEGIN CERTIFICATE-----\nQUJD\n-----END CERTIFICATE-----\n");
+      (await resolveValue("DATABASE_URL", caSpec, real(d))).dispose();
+    } finally {
+      rmSync(d, { recursive: true, force: true });
+    }
+  });
+
+  test("an injected reader that returns more than 1 MiB is refused too", async () => {
+    await assert.rejects(
+      resolveValue("DATABASE_URL", caSpec, { ...real("/w/project"), readFile: async () => Buffer.alloc(1024 * 1024 + 1, 65), realpath: async (p: string) => p }),
+      (e: unknown) => e instanceof SourceError && e.message === "db-credential ca file ca.pem is larger than 1 MiB",
+    );
+  });
 });
