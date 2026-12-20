@@ -16,7 +16,8 @@
     "test": "node --disable-warning=ExperimentalWarning --test 'test/**/*.test.ts'",
     "check": "npm run typecheck && npm test",
     "deps:check": "node --disable-warning=ExperimentalWarning scripts/deps-check.ts",
-    "sbom": "npm sbom --sbom-format cyclonedx --omit dev --package-lock-only"
+    "sbom": "npm sbom --sbom-format cyclonedx --omit dev --package-lock-only",
+    "hooks:install": "git config core.hooksPath .githooks"
   },
   "dependencies": {
     "@aws-sdk/client-secrets-manager": "3.1161.0",
