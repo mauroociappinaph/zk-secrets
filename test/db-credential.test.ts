@@ -532,6 +532,8 @@ describe("S9: policy validation", () => {
   test("S2 (3.2.1): client \"prisma\" without urlParams delivers Prisma's verifying form", async () => {
     const result = await resolveDBCredential(pgSource({ client: "prisma" }), deps(fakeDb()));
     assert.ok(result.url.endsWith("@db.example.com:5432/app?sslmode=require&sslaccept=strict"), result.url);
+    const explicit = await resolveDBCredential(pgSource({ client: "prisma", urlParams: { sslmode: "require", sslaccept: "strict", connection_limit: "5" } }), deps(fakeDb()));
+    assert.ok(explicit.url.endsWith("?sslmode=require&sslaccept=strict&connection_limit=5"), explicit.url);
     const plain = await resolveDBCredential(pgSource(), deps(fakeDb()));
     assert.ok(plain.url.endsWith("?sslmode=verify-full"), plain.url);
   });
