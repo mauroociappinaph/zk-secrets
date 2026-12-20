@@ -92,7 +92,7 @@ async function resolveSource(name: string, source: SourceSpec, deps: SourceDeps)
     }
     case "db-credential": {
       // The URL is the secret; it goes to the targets and is never printed.
-      return SecretBuffer.fromString((await resolveDBCredential(source, { keychain: deps.keychain, connect: deps.dbConnect })).url);
+      return SecretBuffer.fromString((await resolveDBCredential(source, { keychain: deps.keychain, connect: deps.dbConnect, scope: name })).url);
     }
   }
 }

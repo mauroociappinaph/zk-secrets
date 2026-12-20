@@ -36,6 +36,8 @@ export interface DbCredentialDeps {
   keychain: Keychain;
   connect?: DbConnect;
   now?: () => number;
+  /** The policy variable the credential belongs to: sweeps never touch another variable's users. */
+  scope?: string;
 }
 
 export const DEFAULT_TTL = "1h";
@@ -54,23 +56,33 @@ export function parseTTL(ttl: string): number {
 }
 
 /**
- * The user name prefix zks uses for exactly one database: up to 8 readable characters plus a tag
- * hashed from the exact (case-sensitive) name, so app, app_x and names sharing a start never match.
+ * The user name prefix zks uses for exactly one database and variable: up to 8 readable characters
+ * plus a tag hashed from the exact (case-sensitive) database name and the variable, so app, app_x,
+ * names sharing a start and two variables on the same database never match each other.
  */
-export function userPrefix(database: string): string {
+export function userPrefix(database: string, scope = ""): string {
   const readable = database.toLowerCase().replace(/[^a-z0-9]/g, "").slice(0, DB_PART_MAX);
-  return `zks_${readable}${createHash("sha256").update(database).digest("hex").slice(0, 6)}_`;
+  return `zks_${readable}${createHash("sha256").update(`${database}\0${scope}`).digest("hex").slice(0, 6)}_`;
 }
 
-/** True only for a user zks created for this database: its prefix followed by exactly 12 hex. */
-export function isZksUserOf(database: string, user: string): boolean {
-  const prefix = userPrefix(database);
+/** True only for a user zks created for this database and variable: its prefix followed by exactly 12 hex. */
+export function isZksUserOf(database: string, user: string, scope = ""): boolean {
+  const prefix = userPrefix(database, scope);
   return user.startsWith(prefix) && RANDOM_PART.test(user.slice(prefix.length));
 }
 
-/** Generates a random database user name: zks_<database>_<12 hex>, at most 32 characters. */
-export function generateDbUser(database = "db"): string {
-  return userPrefix(database) + randomBytes(6).toString("hex");
+/** Generates a random database user name: zks_<database><tag>_<12 hex>, at most 32 characters. */
+export function generateDbUser(database = "db", scope = ""): string {
+  return userPrefix(database, scope) + randomBytes(6).toString("hex");
+}
+
+/**
+ * The name the new user logs in with. Supabase's pooler (Supavisor) routes logins by `user.<ref>`,
+ * which the admin user already carries; a direct connection uses the bare name.
+ */
+export function loginName(source: DbCredentialSource, user: string): string {
+  const dot = source.username.indexOf(".");
+  return source.host.endsWith(".pooler.supabase.com") && dot > 0 ? user + source.username.slice(dot) : user;
 }
 
 /** Generates a random database password (base64url, so it never needs quoting). */
@@ -268,18 +280,18 @@ async function dropQuietly(client: DbClient, sql: string[]): Promise<void> {
 }
 
 /** The zks users of `database` that `sweep` removes: expired ones, or every one with `all`. */
-async function sweepable(client: DbClient, source: DbCredentialSource, all: boolean): Promise<string[]> {
-  const prefix = userPrefix(source.database);
+async function sweepable(client: DbClient, source: DbCredentialSource, all: boolean, scope = ""): Promise<string[]> {
+  const prefix = userPrefix(source.database, scope);
   if ((source.engine ?? "postgres") === "postgres") {
     const rows = await client.query(
       `SELECT rolname FROM pg_roles WHERE starts_with(rolname, ${pgLiteral(prefix)})` +
         (all ? "" : " AND rolvaliduntil IS NOT NULL AND rolvaliduntil < now()"),
     );
-    return rows.map((r) => String(r.rolname)).filter((u) => isZksUserOf(source.database, u));
+    return rows.map((r) => String(r.rolname)).filter((u) => isZksUserOf(source.database, u, scope));
   }
   const users = (await client.query(`SELECT User AS user FROM mysql.user WHERE Host = '%' AND LEFT(User, ${prefix.length}) = ${mysqlLiteral(prefix)}`))
     .map((r) => String(r.user))
-    .filter((u) => isZksUserOf(source.database, u));
+    .filter((u) => isZksUserOf(source.database, u, scope));
   if (all) return users;
   // The expiry event drops itself after running; a zks user without its event outlived its TTL.
   const events = new Set(
@@ -327,7 +339,7 @@ export async function sweepDbCredentials(source: DbCredentialSource, deps: DbCre
   let client: DbClient | undefined;
   try {
     client = await connectAdmin(source, deps);
-    return await dropUsers(client, source, await sweepable(client, source, all));
+    return await dropUsers(client, source, await sweepable(client, source, all, deps.scope));
   } catch (error) {
     throw safeFailure(source.database, "sweep", error);
   } finally {
@@ -347,7 +359,7 @@ export async function resolveDBCredential(source: DbCredentialSource, deps: DbCr
   const grants = source.grants ?? "read";
   const ttlMs = parseTTL(source.ttl ?? DEFAULT_TTL);
   const expiresAt = new Date((deps.now ?? Date.now)() + ttlMs);
-  const user = generateDbUser(source.database);
+  const user = generateDbUser(source.database, deps.scope);
   const password = generateDbPassword();
   let client: DbClient | undefined;
   let created = false;
@@ -363,7 +375,7 @@ export async function resolveDBCredential(source: DbCredentialSource, deps: DbCr
       }
     }
     // Housekeeping: an admin allowed to create users but not to list them still gets its credential.
-    await sweepable(client, source, false)
+    await sweepable(client, source, false, deps.scope)
       .then((users) => dropUsers(client!, source, users))
       .catch(() => undefined);
     if (engine === "postgres") {
@@ -379,7 +391,7 @@ export async function resolveDBCredential(source: DbCredentialSource, deps: DbCr
       await runAll(client, sql.grants);
     }
     const port = source.port ?? (engine === "mysql" ? 3306 : 5432);
-    return { username: user, url: connectionUrl(engine, source.host, port, source.database, user, password, tls), ttlMs, expiresAt };
+    return { username: user, url: connectionUrl(engine, source.host, port, source.database, loginName(source, user), password, tls), ttlMs, expiresAt };
   } catch (error) {
     if (created && client) await dropQuietly(client, engine === "postgres" ? postgresDropSql(user) : mysqlDropSql(source.database, user));
     throw safeFailure(source.database, "creating the credential", error);

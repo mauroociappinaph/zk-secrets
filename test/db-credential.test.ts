@@ -26,6 +26,9 @@ const ADMIN_PASSWORD = "admin-pw-CANARY-7731";
 const NOW = Date.parse("2026-12-20T12:00:00.000Z");
 const APP = userPrefix("app");
 const OLD = `${APP}aaaaaaaaaaaa`;
+/** What the CLI uses: the variable DATABASE_URL scopes the user names. */
+const VAR_APP = userPrefix("app", "DATABASE_URL");
+const VAR_OLD = `${VAR_APP}aaaaaaaaaaaa`;
 
 function pgSource(extra: Partial<DbCredentialSource> = {}): DbCredentialSource {
   return {
@@ -113,6 +116,12 @@ describe("generated names", () => {
     const long = generateDbUser("a_really_long_database_name_here");
     assert.ok(long.length <= 32, long);
     assert.notEqual(generateDbUser("x"), generateDbUser("x"));
+  });
+
+  test("S10: two variables on the same database never match each other's users", () => {
+    const write = `${userPrefix("app", "DATABASE_URL_WRITE")}0123456789ab`;
+    assert.ok(isZksUserOf("app", write, "DATABASE_URL_WRITE"));
+    assert.ok(!isZksUserOf("app", write, "DATABASE_URL"));
   });
 
   test("S10: a database's users never match another database, even one sharing its start or differing in case", () => {
@@ -321,6 +330,13 @@ describe("S2: MySQL", () => {
   });
 });
 
+test("the Supabase pooler login carries the admin's .<ref> suffix; a direct host does not", async () => {
+  const pooled = await resolveDBCredential(pgSource({ host: "aws-0-us-east-1.pooler.supabase.com", port: 6543, username: "postgres.abcdefgh" }), deps(fakeDb()));
+  assert.ok(new URL(pooled.url).username === `${pooled.username}.abcdefgh`, pooled.url);
+  const direct = await resolveDBCredential(pgSource({ host: "db.abcdefgh.supabase.co", username: "postgres.abcdefgh" }), deps(fakeDb()));
+  assert.equal(new URL(direct.url).username, direct.username);
+});
+
 test("S10: TLS verifies the host name on both drivers", () => {
   assert.deepEqual(mysqlTlsOptions("require"), { ssl: { rejectUnauthorized: true, verifyIdentity: true } });
   assert.deepEqual(pgTlsOptions("db.example.com", "require"), { ssl: { rejectUnauthorized: true, servername: "db.example.com" } });
@@ -406,11 +422,11 @@ describe("CLI", () => {
 
   test("S10: sweep drops expired roles and prints only their names", async () => {
     const h = harness({ policy: sweepPolicy, keychain: { "db-admin/app": ADMIN_PASSWORD } });
-    const db = fakeDb({ roles: [OLD] });
+    const db = fakeDb({ roles: [VAR_OLD] });
     h.deps.dbConnect = db.connect;
     const out = await run(["db-credential", "sweep", "DATABASE_URL"], h.deps);
     assert.equal(out.exitCode, 0, out.stdout);
-    assert.deepEqual(parse(out.stdout), { ok: true, variable: "DATABASE_URL", engine: "postgres", database: "app", all: false, dropped: [OLD], failed: [] });
+    assert.deepEqual(parse(out.stdout), { ok: true, variable: "DATABASE_URL", engine: "postgres", database: "app", all: false, dropped: [VAR_OLD], failed: [] });
     assert.ok(!out.stdout.includes(ADMIN_PASSWORD));
     assert.equal(h.human.approvals.length, 0);
   });
@@ -426,23 +442,25 @@ describe("CLI", () => {
     assert.equal(h.human.approvals.length, 1);
   });
 
-  test("S10: an approved sweep --all drops unexpired roles too", async () => {
+  test("S10: an approved sweep --all drops unexpired roles too, never another variable's on the same database", async () => {
     const h = harness({ policy: sweepPolicy, keychain: { "db-admin/app": ADMIN_PASSWORD } });
-    const db = fakeDb({ roles: [`${APP}cccccccccccc`] });
+    const otherVariable = `${userPrefix("app", "DATABASE_URL_WRITE")}dddddddddddd`;
+    const db = fakeDb({ roles: [`${VAR_APP}cccccccccccc`, otherVariable] });
     h.deps.dbConnect = db.connect;
     const out = await run(["db-credential", "sweep", "DATABASE_URL", "--all"], h.deps);
     assert.equal(out.exitCode, 0, out.stdout);
-    assert.deepEqual(parse(out.stdout).dropped, [`${APP}cccccccccccc`]);
-    assert.equal(db.sql.find((q) => q.includes("FROM pg_roles")), `SELECT rolname FROM pg_roles WHERE starts_with(rolname, '${APP}')`);
+    assert.deepEqual(parse(out.stdout).dropped, [`${VAR_APP}cccccccccccc`]);
+    assert.ok(!db.sql.some((q) => q.includes(otherVariable) && !q.includes("FROM pg_roles")));
+    assert.equal(db.sql.find((q) => q.includes("FROM pg_roles")), `SELECT rolname FROM pg_roles WHERE starts_with(rolname, '${VAR_APP}')`);
   });
 
   test("S10: a user that could not be dropped is reported and the sweep exits 1", async () => {
     const h = harness({ policy: sweepPolicy, keychain: { "db-admin/app": ADMIN_PASSWORD } });
-    const db = fakeDb({ roles: [OLD], failOn: /^GRANT "/ });
+    const db = fakeDb({ roles: [VAR_OLD], failOn: /^GRANT "/ });
     h.deps.dbConnect = db.connect;
     const out = await run(["db-credential", "sweep", "DATABASE_URL", "--all"], h.deps);
     assert.equal(out.exitCode, 1, out.stdout);
-    assert.deepEqual(parse(out.stdout), { ok: false, variable: "DATABASE_URL", engine: "postgres", database: "app", all: true, dropped: [], failed: [{ user: OLD, code: "42501" }] });
+    assert.deepEqual(parse(out.stdout), { ok: false, variable: "DATABASE_URL", engine: "postgres", database: "app", all: true, dropped: [], failed: [{ user: VAR_OLD, code: "42501" }] });
   });
 
   test("sweep refuses a variable that is not a db-credential and bad usage", async () => {
@@ -467,7 +485,7 @@ describe("CLI", () => {
     assert.equal(out.exitCode, 0, out.stdout);
     const written = await readFile(envPath, "utf8");
     const url = /^DATABASE_URL=(.*)$/m.exec(written)![1]!.replace(/^"|"$/g, "");
-    assert.match(url, new RegExp(`^postgresql://${APP}[0-9a-f]{12}:[A-Za-z0-9_-]{43}@db\\.example\\.com:5432/app\\?sslmode=verify-full$`));
+    assert.match(url, new RegExp(`^postgresql://${VAR_APP}[0-9a-f]{12}:[A-Za-z0-9_-]{43}@db\\.example\\.com:5432/app\\?sslmode=verify-full$`));
     const password = /:([A-Za-z0-9_-]{43})@/.exec(url)![1]!;
     assert.ok(!out.stdout.includes(password));
     assert.ok(!out.stdout.includes(ADMIN_PASSWORD));

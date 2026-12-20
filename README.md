@@ -83,7 +83,7 @@ A policy using every provider lives in [`zks.policy.example.json`](./zks.policy.
 | Short-circuit policy validation (2.3.0) | `validatePolicy(input, earlyExit)` stops after `version`/`project` checks | [Policy validation](#policy-validation) |
 | Husky hooks (2.3.0) | `pre-commit` runs typecheck, tests, >400-line file check; `post-commit` confirms commit | [Continuous integration](#continuous-integration) |
 | Release policy (2.3.0) | `RELEASE_POLICY.md` with branch strategy and release checklist | [Release policy](#release-policy) |
-| CI workflow (2.3.0) | `validate`, `full-check`, `release` jobs; SBOM generation | [CI workflow](#continuous-integration) |
+| CI workflow (2.3.0, rewritten in 3.1.0) | one required `check` job (typecheck, tests, deps:check, build) that fails on any failing step, plus SBOM; releases are cut by hand | [CI workflow](#continuous-integration) |
 | Refactor: `capture-service.ts` (2.3.0) | Capture read/fill/login/clipboard/file extracted from `src/run.ts` (~400 lines moved) | [Architecture](#architecture) |
 | `mcp/types.ts` (2.3.0) | Shared types breaking circular dependency between `run.ts` and `mcp/deps.ts` | [Architecture](#architecture) |
 | `db-credential` source kind (3.0.0, hardened in 3.1.0) | Short-lived PostgreSQL/MySQL users with a TTL; admin password from the Keychain; `zks db-credential sweep` | [Sources](#sources) |
@@ -234,7 +234,7 @@ On every `apply` zks reads the admin password from the Keychain, drops the zks u
 - **PostgreSQL** enforces the TTL with `VALID UNTIL`: the role cannot log in after it. Sessions already open stay open until the next sweep ends them.
 - **MySQL** has no time-based account expiry, so zks first schedules a one-shot event (on the server's clock) that drops the user at the TTL, then creates the user. It needs `event_scheduler=ON`; when it is off zks refuses to create the user (`db_expiry_unavailable`) instead of leaving a credential that never expires. `GRANT` escapes `_` and `%`, so `app_x` never grants `appyx`.
 - `zks db-credential sweep NAME` drops the expired users of variable `NAME` now and ends their open sessions; `--all` revokes every one, expired or not, after a dialog. Users that could not be dropped are listed in `failed` and the command exits 1.
-- User names are `zks_<first 8 letters of the database><6-hex tag of the exact name>_<12 hex>`, so a sweep only ever matches the users of that exact database.
+- User names are `zks_<first 8 letters of the database><6-hex tag of the exact database name and the variable>_<12 hex>`, so a sweep only ever matches the users of that variable on that exact database. Through Supabase's pooler (`*.pooler.supabase.com`) the URL carries the `.<ref>` suffix of the admin user, which the pooler needs to route the login.
 - TLS verifies the certificate against Node's CA store and the host name (`verifyIdentity` on MySQL). Databases behind a provider-private CA need that CA in Node's store until a per-source CA option exists.
 
 ```json
