@@ -1,4 +1,3 @@
-import { isIP } from "node:net";
 import { resolve as resolvePath } from "node:path";
 import { MAX_TEMPLATE_LENGTH, TemplateSyntaxError, parseTemplate, templateRefs } from "./template.ts";
 import {
@@ -43,8 +42,6 @@ const DB_CA_PATH = /^(?=.{1,200}$)[A-Za-z0-9_][A-Za-z0-9_.-]*(?:\/[A-Za-z0-9_][A
 const URL_PARAM_KEY = /^[A-Za-z][A-Za-z0-9_.-]{0,63}$/;
 /** Printable ASCII without space, `&` and `#`, so a value cannot add a parameter or a fragment. */
 const URL_PARAM_VALUE = /^[\x21-\x7E]{0,256}$/;
-/** Values that remove TLS or leave it without verification, per client family. */
-const WEAK_TLS_MODES = ["disable", "disabled", "allow", "prefer", "preferred", "require", "required"];
 const LOCAL_HOSTS = ["localhost", "127.0.0.1"];
 /**
  * `https://host[:port]` with a lower-case DNS name or IPv4 host, no path; at most 96 characters so
@@ -485,9 +482,6 @@ function validateDbCredential(path: string, source: Json, issues: string[]): voi
   } else if (source.tls === "disable" && !LOCAL_HOSTS.includes(String(source.host))) {
     issues.push(`${path}.tls: "disable" is only allowed for ${LOCAL_HOSTS.join(" or ")}`);
   }
-  if ((source.engine ?? "postgres") === "mysql" && source.tls !== "disable" && typeof source.host === "string" && isIP(source.host.replace(/^\[|\]$/g, ""))) {
-    issues.push(`${path}.host: MySQL TLS verifies the host name only for a DNS name; use the DNS name in the certificate`);
-  }
   if (source.ca !== undefined) {
     if (typeof source.ca !== "string" || !DB_CA_PATH.test(source.ca) || source.ca.split("/").some((part) => part === "." || part === "..")) {
       issues.push(`${path}.ca: must be a relative path to a PEM file inside the project`);
@@ -499,19 +493,19 @@ function validateDbCredential(path: string, source: Json, issues: string[]): voi
     if (!isObject(source.urlParams)) {
       issues.push(`${path}.urlParams: must be an object of string values`);
     } else {
-      const strict = source.tls !== "disable";
-      if (strict && Object.keys(source.urlParams).length === 0) {
-        issues.push(`${path}.urlParams: must state the TLS parameters explicitly; an empty object would remove TLS from the URL (omit urlParams for the defaults)`);
-      }
+      const before = issues.length;
       for (const [key, value] of Object.entries(source.urlParams)) {
-        if (strict && typeof value === "string" && weakensTls(key, value)) {
-          issues.push(`${path}.urlParams.${key}: would disable or weaken TLS; not allowed with tls "require"`);
-          continue;
-        }
         if (!URL_PARAM_KEY.test(key)) issues.push(`${path}.urlParams.${key}: name must match ${URL_PARAM_KEY}`);
         else if (typeof value !== "string" || !URL_PARAM_VALUE.test(value) || /[&#]/.test(value)) {
           issues.push(`${path}.urlParams.${key}: must be printable ASCII without "&", "#" or spaces, at most 256 characters`);
         }
+      }
+      if (issues.length === before && source.tls !== "disable" && !keepsVerifiedTls(source.engine === "mysql", source.urlParams as Record<string, string>)) {
+        issues.push(
+          source.engine === "mysql"
+            ? `${path}.urlParams: must keep verified TLS: ssl-mode=VERIFY_IDENTITY, sslaccept=strict, or ssl={"rejectUnauthorized":true,"verifyIdentity":true}`
+            : `${path}.urlParams: must keep verified TLS: sslmode=verify-full`,
+        );
       }
     }
   }
@@ -716,20 +710,15 @@ export function describeSource(source: SourceSpec | undefined, cwd: string): str
   }
 }
 
-/** True for a urlParams entry that turns TLS off or stops verifying the server. */
-function weakensTls(key: string, value: string): boolean {
-  const name = key.toLowerCase();
-  const lower = value.toLowerCase();
-  if (name === "sslmode" || name === "ssl-mode") return WEAK_TLS_MODES.includes(lower);
-  if (name === "sslaccept") return lower === "accept_invalid_certs";
-  if (name === "ssl") {
-    if (lower === "false" || lower === "0") return true;
-    try {
-      const parsed: unknown = JSON.parse(value);
-      return isObject(parsed) && (parsed.rejectUnauthorized === false || parsed.verifyIdentity === false);
-    } catch {
-      return false;
-    }
+/** With tls "require", the delivered URL must still ask its client for a verified (certificate and host name) TLS connection. */
+function keepsVerifiedTls(mysql: boolean, params: Record<string, string>): boolean {
+  const get = (name: string) => Object.entries(params).find(([key]) => key.toLowerCase() === name)?.[1];
+  if (!mysql) return get("sslmode") === "verify-full";
+  if (get("ssl-mode")?.toUpperCase() === "VERIFY_IDENTITY" || get("sslaccept") === "strict") return true;
+  try {
+    const ssl: unknown = JSON.parse(get("ssl") ?? "null");
+    return isObject(ssl) && ssl.rejectUnauthorized === true && ssl.verifyIdentity === true;
+  } catch {
+    return false;
   }
-  return false;
 }

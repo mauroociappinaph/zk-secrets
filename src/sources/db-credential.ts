@@ -1,5 +1,6 @@
 import { createHash, randomBytes } from "node:crypto";
 import { isIP } from "node:net";
+import { checkServerIdentity, type TLSSocket } from "node:tls";
 import type { Keychain } from "../platform/keychain.ts";
 import type { DbCredentialSource, DbEngine } from "../policy/types.ts";
 import { SourceError } from "./source-error.ts";
@@ -238,6 +239,11 @@ export function pgTlsOptions(host: string, tls: "require" | "disable", ca?: stri
 export const defaultConnect: DbConnect = async (options) => {
   if (options.engine === "mysql") {
     const mysql = await import("mysql2/promise");
+    // mysql2 checks an IP host against the name "localhost", so a valid IP certificate fails and a
+    // DNS:localhost one passes. For an IP host it only verifies the chain; the address is checked below.
+    const ipHost = options.tls === "require" && isIP(options.host) !== 0;
+    const tlsOptions = mysqlTlsOptions(options.tls, options.ca);
+    if (ipHost) tlsOptions.ssl = { ...(tlsOptions.ssl as Record<string, unknown>), verifyIdentity: false };
     const connection = await mysql.createConnection({
       host: options.host,
       port: options.port,
@@ -245,8 +251,16 @@ export const defaultConnect: DbConnect = async (options) => {
       user: options.user,
       password: options.password,
       multipleStatements: false,
-      ...mysqlTlsOptions(options.tls, options.ca),
+      ...tlsOptions,
     });
+    if (ipHost) {
+      const stream = (connection as unknown as { connection: { stream: TLSSocket } }).connection.stream;
+      const mismatch = checkServerIdentity(options.host, stream.getPeerCertificate());
+      if (mismatch) {
+        connection.destroy();
+        throw new SourceError("source_failed", `db-credential: the MySQL server certificate does not match the host ${options.host} (Hostname/IP does not match)`);
+      }
+    }
     return {
       async query(sql) {
         const [rows] = await connection.query(sql);

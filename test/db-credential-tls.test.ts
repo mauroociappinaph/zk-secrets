@@ -20,6 +20,8 @@ interface Pki {
   ca: string;
   good: { key: string; cert: string };
   wrong: { key: string; cert: string };
+  /** SAN IP:127.0.0.1 only. */
+  ip: { key: string; cert: string };
 }
 
 function openssl(dir: string, ...args: string[]): void {
@@ -32,13 +34,13 @@ function makePki(): Pki {
   const dir = mkdtempSync(join(tmpdir(), "zks-tls-"));
   openssl(dir, "req", "-x509", "-newkey", "rsa:2048", "-nodes", "-keyout", "ca.key", "-out", "ca.pem", "-days", "2", "-subj", "/CN=zks-test-ca",
     "-addext", "basicConstraints=critical,CA:TRUE", "-addext", "keyUsage=critical,keyCertSign,cRLSign");
-  const leaf = (name: string, san: string): { key: string; cert: string } => {
-    writeFileSync(join(dir, `${name}.ext`), `subjectAltName=DNS:${san}\nbasicConstraints=CA:FALSE\nextendedKeyUsage=serverAuth\n`);
+  const leaf = (name: string, san: string, type = "DNS"): { key: string; cert: string } => {
+    writeFileSync(join(dir, `${name}.ext`), `subjectAltName=${type}:${san}\nbasicConstraints=CA:FALSE\nextendedKeyUsage=serverAuth\n`);
     openssl(dir, "req", "-newkey", "rsa:2048", "-nodes", "-keyout", `${name}.key`, "-out", `${name}.csr`, "-subj", `/CN=${san}`);
     openssl(dir, "x509", "-req", "-in", `${name}.csr`, "-CA", "ca.pem", "-CAkey", "ca.key", "-CAcreateserial", "-out", `${name}.pem`, "-days", "2", "-extfile", `${name}.ext`);
     return { key: readFileSync(join(dir, `${name}.key`), "utf8"), cert: readFileSync(join(dir, `${name}.pem`), "utf8") };
   };
-  return { dir, ca: readFileSync(join(dir, "ca.pem"), "utf8"), good: leaf("good", "localhost"), wrong: leaf("wrong", "wrong.example") };
+  return { dir, ca: readFileSync(join(dir, "ca.pem"), "utf8"), good: leaf("good", "localhost"), wrong: leaf("wrong", "wrong.example"), ip: leaf("ip", "127.0.0.1", "IP") };
 }
 
 interface FakeServer {
@@ -49,7 +51,7 @@ interface FakeServer {
 }
 
 /** Listens on 127.0.0.1; `protocol` speaks the plain-text part, then calls `upgrade` to switch to TLS. */
-async function fakeServer(creds: { key: string; cert: string }, protocol: (socket: net.Socket, upgrade: () => void) => void): Promise<FakeServer> {
+async function fakeServer(creds: { key: string; cert: string }, protocol: (socket: net.Socket, upgrade: () => void) => void, afterSecure?: (secure: tls.TLSSocket) => void): Promise<FakeServer> {
   const sockets = new Set<net.Socket>();
   let settle!: (secure: boolean) => void;
   const outcome = new Promise<boolean>((resolve) => (settle = resolve));
@@ -62,8 +64,9 @@ async function fakeServer(creds: { key: string; cert: string }, protocol: (socke
       sockets.add(secure);
       secure.on("secure", () => {
         settle(true);
-        // No protocol stage is implemented: end the connection once the handshake completed.
-        setImmediate(() => secure.destroy());
+        // No protocol stage is implemented unless asked: end the connection once the handshake completed.
+        if (afterSecure) afterSecure(secure);
+        else setImmediate(() => secure.destroy());
       });
       secure.on("error", () => settle(false));
       secure.on("close", () => settle(false));
@@ -142,6 +145,11 @@ function mysqlProtocol(socket: net.Socket, upgrade: () => void): void {
   };
   socket.on("data", onData);
 }
+
+/** Accepts any login: an OK packet answers the client's handshake response (sequence 3). */
+const mysqlAccept = (secure: tls.TLSSocket): void => {
+  secure.once("data", () => secure.write(Buffer.from([7, 0, 0, 3, 0, 0, 0, 2, 0, 0, 0])));
+};
 
 const connectOptions = (engine: "postgres" | "mysql", port: number, ca?: string): DbConnectOptions => ({
   engine,
@@ -223,6 +231,28 @@ describe("S3: TLS handshakes with the real drivers", { skip: SKIP }, () => {
       }
     });
   }
+
+  test("mysql: an IP host is verified against the certificate's IP SAN", { timeout: TIMEOUT }, async () => {
+    const accepted = await fakeServer(pki.ip, mysqlProtocol, mysqlAccept);
+    try {
+      const client = await defaultConnect({ ...connectOptions("mysql", accepted.port, pki.ca), host: "127.0.0.1" });
+      await client.end();
+      assert.equal(await accepted.outcome, true);
+    } finally {
+      await accepted.close();
+    }
+    // A certificate that names only DNS:localhost does not vouch for the address 127.0.0.1.
+    const refused = await fakeServer(pki.good, mysqlProtocol, mysqlAccept);
+    try {
+      await assert.rejects(defaultConnect({ ...connectOptions("mysql", refused.port, pki.ca), host: "127.0.0.1" }), (error: unknown) => {
+        assert.ok(hostMismatch(error), `expected a host-name mismatch, got: ${message(error)}`);
+        assert.ok(!/BEGIN|MII/.test(message(error)), "no certificate contents");
+        return true;
+      });
+    } finally {
+      await refused.close();
+    }
+  });
 
   const recipe = { ssl: '{"rejectUnauthorized":true,"verifyIdentity":true}' };
 

@@ -231,7 +231,7 @@ Rules: Vercel sensitive variables cannot target `development`; a Vercel 401 or 4
 | `grants` | no | `"read"` (default): `SELECT`; `"write"`: `SELECT, INSERT, UPDATE, DELETE`, the same on both engines |
 | `tls` | no | `"require"` (default): TLS with certificate and host name verification; `"disable"`: only for `localhost` or `127.0.0.1` |
 | `ca` | no | relative path to a PEM CA bundle inside the project (same containment rules as `dotenv` paths, symlinks resolved); the admin connection (apply, rotate and `sweep`) trusts it **instead of** Node's default CA store for that connection, and still verifies the host name. Only valid with `tls: "require"`. A file that is missing, not a regular file, or larger than 1 MiB is refused |
-| `urlParams` | no | object of string → string: the query parameters of the delivered URL, replacing the default TLS ones. Keys match `^[A-Za-z][A-Za-z0-9_.-]{0,63}$`; values are printable ASCII without `&`, `#` or spaces, at most 256 characters, and are percent-encoded. With `tls: "require"` it may not remove or weaken TLS: `{}`, `sslmode` or `ssl-mode` of `disable`/`allow`/`prefer`/`require` (and `DISABLED`/`PREFERRED`/`REQUIRED`), `ssl=false` (or JSON with `rejectUnauthorized`/`verifyIdentity` false) and `sslaccept=accept_invalid_certs` are policy errors; state the TLS parameters explicitly |
+| `urlParams` | no | object of string → string: the query parameters of the delivered URL, replacing the default TLS ones. Keys match `^[A-Za-z][A-Za-z0-9_.-]{0,63}$`; values are printable ASCII without `&`, `#` or spaces, at most 256 characters, and are percent-encoded. With `tls: "require"` it must keep verified TLS (other keys such as `sslrootcert`, `pgbouncer` or `application_name` may sit next to it): PostgreSQL needs `sslmode=verify-full`; MySQL needs `ssl-mode=VERIFY_IDENTITY`, `sslaccept=strict`, or `ssl` as JSON with `rejectUnauthorized` and `verifyIdentity` both `true`. Anything else (including `{}`) is a policy error |
 
 On every `apply` zks reads the admin password from the Keychain, drops the zks users of that database whose TTL passed, creates a new user `zks_<database>_<12 hex>` and writes its **connection URL** to the targets (`postgresql://…?sslmode=verify-full` or `mysql://…?ssl-mode=VERIFY_IDENTITY`). Neither the SQL nor any password is printed.
 
@@ -249,7 +249,7 @@ On every `apply` zks reads the admin password from the Keychain, drops the zks u
 | Prisma (MySQL) | `{ "sslaccept": "strict" }` |
 | mysql2 | `{ "ssl": "{\"rejectUnauthorized\":true,\"verifyIdentity\":true}" }` (mysql2 parses the value as JSON into its TLS options; without `verifyIdentity` it does **not** check the host name) |
 
-MySQL `tls: "require"` needs a DNS `host`, not an IP literal: mysql2 skips the host-name check for IP hosts, so the policy is refused with "use the DNS name in the certificate".
+On MySQL with `tls: "require"` and an IP-literal `host`, zks checks the certificate against that address itself (mysql2 would compare it with `localhost`): the certificate needs an IP SAN for it.
 
 
 

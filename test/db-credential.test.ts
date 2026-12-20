@@ -462,7 +462,7 @@ describe("S9: policy validation", () => {
 
   test("S1: urlParams keys and values are validated", async () => {
     assert.deepEqual(await issues({ urlParams: { sslmode: "verify-full", sslrootcert: "system", ssl: '{"rejectUnauthorized":true}' } }), []);
-    assert.deepEqual(await issues({ urlParams: { sslmode: "verify-ca" } }), []);
+    assert.deepEqual(await issues({ urlParams: { sslmode: "verify-full" } }), []);
     assert.deepEqual(await issues({ urlParams: "sslmode=x" }), [`${at}.urlParams: must be an object of string values`]);
     for (const key of ["1ssl", "ssl mode", "ssl=1", "", "a".repeat(65)]) {
       assert.deepEqual(await issues({ urlParams: { [key]: "x" } }), [`${at}.urlParams.${key}: name must match /^[A-Za-z][A-Za-z0-9_.-]{0,63}$/`], key);
@@ -477,27 +477,26 @@ describe("S9: policy validation", () => {
     }
   });
 
-  test("A1: MySQL with TLS needs a DNS host name, because mysql2 skips the host-name check for IP hosts", async () => {
-    const message = `${at}.host: MySQL TLS verifies the host name only for a DNS name; use the DNS name in the certificate`;
-    assert.deepEqual(await issues({ engine: "mysql", host: "10.0.0.5" }), [message]);
-    assert.deepEqual(await issues({ engine: "mysql", host: "10.0.0.5", tls: "require" }), [message]);
-    assert.deepEqual(await issues({ engine: "mysql", host: "db.example.com" }), []);
-    assert.deepEqual(await issues({ engine: "mysql", host: "127.0.0.1", tls: "disable" }), []);
-    assert.deepEqual(await issues({ engine: "postgres", host: "10.0.0.5" }), []);
+  test("MySQL with TLS accepts an IP-literal host (valid in 3.1.0; the connection verifies it)", async () => {
+    assert.deepEqual(await issues({ engine: "mysql", host: "10.0.0.5" }), []);
   });
 
-  test("A5: urlParams cannot remove or weaken TLS while tls is require", async () => {
-    const weak = (key: string) => `${at}.urlParams.${key}: would disable or weaken TLS; not allowed with tls "require"`;
-    for (const [key, value] of [["sslmode", "disable"], ["sslmode", "allow"], ["sslmode", "prefer"], ["sslmode", "require"], ["sslmode", "DISABLE"],
-      ["ssl-mode", "DISABLED"], ["ssl-mode", "PREFERRED"], ["ssl-mode", "REQUIRED"], ["sslMode", "disabled"],
-      ["ssl", "false"], ["ssl", '{"rejectUnauthorized":false}'], ["sslaccept", "accept_invalid_certs"]] as const) {
-      assert.deepEqual(await issues({ urlParams: { [key]: value } }), [weak(key)], `${key}=${value}`);
+  test("A5: with tls require, urlParams must keep verified TLS", async () => {
+    const keep = (engine: "postgres" | "mysql") =>
+      engine === "postgres"
+        ? `${at}.urlParams: must keep verified TLS: sslmode=verify-full`
+        : `${at}.urlParams: must keep verified TLS: ssl-mode=VERIFY_IDENTITY, sslaccept=strict, or ssl={"rejectUnauthorized":true,"verifyIdentity":true}`;
+    for (const urlParams of [{}, { sslmode: "verify-ca" }, { sslmode: "no-verify" }, { sslmode: "require" }, { sslmode: "disable" }, { application_name: "x" }, { sslrootcert: "system" }]) {
+      assert.deepEqual(await issues({ urlParams }), [keep("postgres")], JSON.stringify(urlParams));
     }
-    assert.deepEqual(await issues({ urlParams: {} }), [
-      `${at}.urlParams: must state the TLS parameters explicitly; an empty object would remove TLS from the URL (omit urlParams for the defaults)`,
-    ]);
-    for (const urlParams of [{ sslmode: "verify-full" }, { "ssl-mode": "VERIFY_IDENTITY" }, { sslaccept: "strict" }, { ssl: '{"rejectUnauthorized":true,"verifyIdentity":true}' }]) {
-      assert.deepEqual(await issues({ urlParams }), [], JSON.stringify(urlParams));
+    for (const urlParams of [{}, { "ssl-mode": "REQUIRED" }, { "ssl-mode": "PREFERRED" }, { sslaccept: "accept_invalid_certs" }, { ssl: "false" }, { ssl: '{"rejectUnauthorized":true}' },
+      { ssl: '{"rejectUnauthorized":true,"verifyIdentity":false}' }, { connection_limit: "5" }]) {
+      assert.deepEqual(await issues({ engine: "mysql", host: "db.example.com", urlParams }), [keep("mysql")], JSON.stringify(urlParams));
+    }
+    // Other keys are fine next to the TLS one.
+    assert.deepEqual(await issues({ urlParams: { sslmode: "verify-full", sslrootcert: "system", pgbouncer: "true", application_name: "app" } }), []);
+    for (const urlParams of [{ "ssl-mode": "VERIFY_IDENTITY" }, { sslaccept: "strict", connection_limit: "5" }, { ssl: '{"rejectUnauthorized":true,"verifyIdentity":true}' }]) {
+      assert.deepEqual(await issues({ engine: "mysql", host: "db.example.com", urlParams }), [], JSON.stringify(urlParams));
     }
     // tls disable (localhost only) is the operator's explicit choice.
     assert.deepEqual(await issues({ host: "localhost", tls: "disable", urlParams: { sslmode: "disable" } }), []);
