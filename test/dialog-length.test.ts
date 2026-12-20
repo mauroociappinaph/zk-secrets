@@ -155,7 +155,17 @@ test("a write line over the limit is still refused as dialog_too_long and nothin
 
 test("a KMS key is shown whole minus the arn:aws:kms: prefix: the same suffix in two accounts or regions reads differently", async () => {
   const kms = (account: string, region = "us-east-1", name = "key/1234abcd-12ab-34cd-56ef-1234567890ab") => `arn:aws:kms:${region}:${account}:${name}`;
-  const keys = [kms("123456789012"), kms("999999999999"), kms("123456789012", "eu-west-1"), kms("123456789012", "us-east-1", "alias/zks"), kms("999999999999", "us-east-1", "alias/zks"), "alias/zks", "1234abcd-12ab-34cd-56ef-1234567890ab"];
+  const keys = [
+    kms("123456789012"),
+    kms("999999999999"),
+    kms("123456789012", "eu-west-1"),
+    kms("123456789012", "us-east-1", "alias/zks"),
+    kms("999999999999", "us-east-1", "alias/zks"),
+    "alias/zks",
+    "1234abcd-12ab-34cd-56ef-1234567890ab",
+    // Other partitions drop their whole constant prefix too.
+    "arn:aws-cn:kms:cn-north-1:123456789012:key/1234abcd-12ab-34cd-56ef-1234567890ab",
+  ];
   for (const lang of LANGS) {
     const lines = keys.map((key) => {
       const policy = { version: 1, project: "p", targets: { ssm: { ...AWS_TARGET, kmsKeyId: key } }, variables: { S: { sensitive: true, source: { kind: "generate", format: "password" }, targets: ["ssm"] } } };
@@ -166,8 +176,8 @@ test("a KMS key is shown whole minus the arn:aws:kms: prefix: the same suffix in
       const h = harness({ policy, approve: false, lang });
       assert.equal((await run(["apply"], h.deps)).exitCode, 3);
       const write = h.human.dialogs[0]!.lines.find((l) => l.startsWith("- S "))!;
-      assert.ok(write.includes(key.replace(/^arn:aws:kms:/, "")), `${key} is shown whole: ${write}`);
-      assert.ok(!write.includes("arn:aws:kms:"), "only the constant prefix is dropped");
+      assert.ok(write.includes(key.replace(/^arn:aws[a-z-]*:kms:/, "")), `${key} is shown whole: ${write}`);
+      assert.ok(!/arn:aws[a-z-]*:kms:/.test(write), "only the constant prefix is dropped");
       written.push(write);
     }
     assert.equal(new Set(written).size, keys.length, `${lang}: every key reads differently`);
