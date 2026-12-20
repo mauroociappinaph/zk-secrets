@@ -726,20 +726,3 @@ test("backup: a local chain that does not verify is refused and nothing is writt
   assert.equal(h.exec.calls.some((c) => c.command === "tar"), false);
 });
 
-test("restore: a local log that stays locked refuses the restore and changes nothing", async () => {
-  const { h, paths } = setup();
-  await seedLocal(h, 2);
-  const before = snapshot(h);
-  h.deps.openAudit = () => {
-    const store = openAuditStore(paths.auditDb);
-    store.replaceChain = () => {
-      throw new Error("database is locked");
-    };
-    return store;
-  };
-  const out = await restoreFrom(h, makeArchive({ records: 3 }));
-  h.deps.openAudit = () => openAuditStore(paths.auditDb);
-  assert.equal(out.exitCode, 2);
-  assert.match(out.body.error.message, /local audit log is busy; nothing was changed/);
-  assert.deepEqual(snapshot(h), before);
-});

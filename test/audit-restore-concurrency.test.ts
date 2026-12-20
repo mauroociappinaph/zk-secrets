@@ -10,11 +10,12 @@ import { writeAuditAnchor } from "../src/audit/anchor.ts";
 import { canonicalJson, openAuditStore } from "../src/audit/store.ts";
 import type { AuditEntryInput, AuditStore } from "../src/audit/types.ts";
 import { zksPaths } from "../src/platform/paths.ts";
-import { TRUST_HMAC_ACCOUNT } from "../src/policy/trust.ts";
+import { TRUST_HMAC_ACCOUNT, saveTrust } from "../src/policy/trust.ts";
 import { run } from "../src/run.ts";
 import { harness, parse, tempDir, type ExecCall, type TestHarness } from "./helpers.ts";
 
 const HMAC_SEED = "a".repeat(64);
+const ANCHOR_KEY = "zks/audit-head";
 const STORE_URL = pathToFileURL(join(dirname(fileURLToPath(import.meta.url)), "../src/audit/store.ts")).href;
 
 const entry = (variableName: string): AuditEntryInput => ({
@@ -83,7 +84,15 @@ function hookReplaceChain(h: TestHarness, paths: { auditDb: string }, hook: () =
   h.deps.openAudit = () => {
     const store = openAuditStore(paths.auditDb);
     const original = store.replaceChain.bind(store);
-    store.replaceChain = (records, options) => original(records, { ...options, beforeCommit: hook });
+    store.replaceChain = (records, options) =>
+      original(records, {
+        ...options,
+        // The hook runs with the lock held; the restore's own anchor and trust writes still follow.
+        beforeCommit: async (info) => {
+          hook();
+          await options?.beforeCommit?.(info);
+        },
+      });
     return store;
   };
 }
@@ -139,30 +148,32 @@ try { db.exec("BEGIN IMMEDIATE"); console.log("got-lock"); } catch (e) { console
   assert.match(probe!.stdout, /database is locked/);
 });
 
-test("restore: a writer that starts while the restore holds the lock waits and lands after the restored records", async () => {
+test("restore: a writer that appends while the restore holds the lock waits for it and its record lands", async () => {
   const { h, paths } = setup();
   await seedLocal(h, 1);
   const dir = tempDir();
   const opened = join(dir, "opened");
   const go = join(dir, "go");
   const marker = join(dir, "ready");
+  const waitedFile = join(dir, "waited");
   const script = join(dir, "writer.ts");
   writeFileSync(
     script,
     `import { existsSync, writeFileSync } from "node:fs";
 import { openAuditStore } from ${JSON.stringify(STORE_URL)};
-const [dbPath, opened, go, ready] = process.argv.slice(2);
+const [dbPath, opened, go, ready, waitedFile] = process.argv.slice(2);
 const store = openAuditStore(dbPath);
 writeFileSync(opened, "opened");
 const deadline = Date.now() + 20000;
 while (!existsSync(go)) if (Date.now() > deadline) throw new Error("never told to go");
 writeFileSync(ready, "ready");
+const start = Date.now();
 store.append(${JSON.stringify(entry("WAITED"))});
+writeFileSync(waitedFile, String(Date.now() - start));
 store.close();`,
   );
-  // The writer opens its connection before the restore takes the lock (opening needs no lock then),
-  // and appends only once the restore holds it.
-  const child = spawn(process.execPath, ["--disable-warning=ExperimentalWarning", script, paths.auditDb, opened, go, marker]);
+  // The writer opens its connection before the restore takes the lock, and appends only once the restore holds it.
+  const child = spawn(process.execPath, ["--disable-warning=ExperimentalWarning", script, paths.auditDb, opened, go, marker, waitedFile]);
   let stderr = "";
   child.stderr.on("data", (d) => (stderr += String(d)));
   const exited = new Promise<number | null>((resolve) => child.on("close", resolve));
@@ -171,18 +182,24 @@ store.close();`,
     if (Date.now() > deadline) throw new Error("writer never opened the database: " + stderr);
     await new Promise((resolve) => setImmediate(resolve));
   }
+  const HOLD_MS = 150;
   hookReplaceChain(h, paths, () => {
     writeFileSync(go, "go");
-    // Hold the lock until the writer is about to append (no fixed sleep).
     const limit = Date.now() + 20000;
     while (!existsSync(marker)) if (Date.now() > limit) throw new Error("writer never reached its append");
+    // Keep the lock a little longer than the writer needs to reach its append, so it must have blocked on it.
+    const until = Date.now() + HOLD_MS;
+    while (Date.now() < until);
   });
   const out = await restoreFrom(h, makeArchive(2));
   assert.equal(out.exitCode, 0);
   assert.equal(await exited, 0, stderr);
+  assert.ok(Number(readFileSync(waitedFile, "utf8")) >= HOLD_MS - 50, "the writer did not wait for the restore's lock");
   const store = h.deps.openAudit();
+  // The restore record and WAITED race for the lock after the commit: their order is not fixed.
   const names = store.list({ limit: 10 }).map((r) => r.variableName);
-  assert.deepEqual(names, ["WAITED", "", "B1", "B0"]);
+  assert.deepEqual(names.slice(2), ["B1", "B0"]);
+  assert.deepEqual(names.slice(0, 2).sort(), ["", "WAITED"]);
   assert.deepEqual(store.verify(), { ok: true, count: 4 });
   store.close();
 });
@@ -263,94 +280,177 @@ function failOnce(h: TestHarness, what: "trust" | "anchor") {
   return "anchor write failed";
 }
 
+test("restore: a record appended after the dialog was shown refuses the restore and changes nothing", async () => {
+  const { h, paths } = setup();
+  await seedLocal(h, 3);
+  const approve = h.deps.human.approve;
+  h.deps.human.approve = async (title, lines) => {
+    // Another zks process appends while the dialog is open: the human approved a log that no longer exists.
+    const other = openAuditStore(paths.auditDb);
+    other.append(entry("DURING-DIALOG"));
+    await writeAuditAnchor(h.deps.keychain, other.head());
+    other.close();
+    return approve(title, lines);
+  };
+  const out = await restoreFrom(h, makeArchive(2));
+  assert.equal(out.exitCode, 2);
+  assert.equal(out.body.error.message, "restore: the audit log changed after you approved; nothing was changed, run restore again");
+  const store = h.deps.openAudit();
+  assert.deepEqual(store.list({ limit: 10 }).map((r) => r.variableName).reverse(), ["L0", "L1", "L2", "DURING-DIALOG"]);
+  assert.deepEqual(store.verify(), { ok: true, count: 4 });
+  store.close();
+  assert.equal(h.trust, null);
+  assert.equal((await run(["audit", "verify"], h.deps)).exitCode, 0);
+});
+
 for (const what of ["trust", "anchor"] as const) {
-  test(`restore: a ${what} write failure after a concurrent append during the dialog keeps every record and the anchor verifies`, async () => {
+  test(`restore: a ${what} write failure rolls the anchor back to the live head, not the stale old anchor`, async () => {
     const { h, paths } = setup();
-    await seedLocal(h, 3);
-    const inodeBefore = statSync(paths.auditDb).ino;
+    await seedLocal(h, 2);
+    // A record from another process whose anchor update never happened: the Keychain anchor lags the real head.
+    const other = openAuditStore(paths.auditDb);
+    other.append(entry("UNANCHORED"));
+    const realHead = other.head();
+    other.close();
     const message = failOnce(h, what);
-    const approve = h.deps.human.approve;
-    h.deps.human.approve = async (title, lines) => {
-      // Another zks process appends while the dialog is open (after the restore read its "Now" line).
-      const other = openAuditStore(paths.auditDb);
-      other.append(entry("DURING-DIALOG"));
-      await writeAuditAnchor(h.deps.keychain, other.head());
-      other.close();
-      return approve(title, lines);
-    };
     const out = await restoreFrom(h, makeArchive(2));
     assert.equal(out.exitCode, 1);
     assert.equal(out.body.error.message, message);
-    assert.equal(statSync(paths.auditDb).ino, inodeBefore);
+    assert.equal(h.keychain.store.get(ANCHOR_KEY), `${realHead.count}:${realHead.hash}`);
     const store = h.deps.openAudit();
-    assert.deepEqual(store.list({ limit: 10 }).map((r) => r.variableName).reverse(), ["L0", "L1", "L2", "DURING-DIALOG"]);
-    assert.deepEqual(store.verify(), { ok: true, count: 4 });
-    const db = new DatabaseSync(paths.auditDb);
-    assert.throws(() => db.exec("DELETE FROM audit"), /append-only/);
-    db.close();
+    assert.deepEqual(store.head(), realHead);
+    assert.deepEqual(store.verify({ count: realHead.count, hash: realHead.hash }), { ok: true, count: 3 });
     store.close();
-    const verify = await run(["audit", "verify"], h.deps);
-    assert.equal(verify.exitCode, 0);
-    assert.equal(h.trust, null);
+    assert.equal((await run(["audit", "verify"], h.deps)).exitCode, 0);
   });
 }
 
-test("restore: two writer processes appending in a loop never lose a record committed after the restore", async () => {
+for (const prior of [false, true]) {
+  test(`restore: a writeTrust that persists the backup's trust and then throws is rolled back (${prior ? "to the previous trust" : "to an empty trust"})`, async () => {
+    const { h, paths } = setup();
+    await seedLocal(h, 2);
+    if (prior) await seedLocalTrustFile(h);
+    const realWrite = h.deps.writeTrust;
+    let first = true;
+    h.deps.writeTrust = async (file) => {
+      await realWrite(file);
+      if (first) {
+        first = false;
+        throw new Error("writeTrust failed after persisting");
+      }
+    };
+    const out = await restoreFrom(h, makeArchive(3));
+    assert.equal(out.exitCode, 1);
+    assert.equal(out.body.error.message, "writeTrust failed after persisting");
+    const listed = parse((await run(["trust", "list"], h.deps)).stdout);
+    assert.equal(listed.valid, true);
+    assert.deepEqual(listed.destinations.map((d: { key: string }) => d.key), prior ? ["github:local"] : []);
+    const store = h.deps.openAudit();
+    assert.equal(store.head().count, 2);
+    store.close();
+    assert.equal(triggerNames(paths.auditDb).length, 3);
+  });
+}
+
+test("restore: a real process holding the write lock past the busy timeout refuses the restore and changes nothing", async () => {
+  const { h, paths } = setup();
+  await seedLocal(h, 2);
+  await seedLocalTrustFile(h);
+  const dir = tempDir();
+  const locked = join(dir, "locked");
+  const release = join(dir, "release");
+  const script = join(dir, "holder.mjs");
+  writeFileSync(
+    script,
+    `import { DatabaseSync } from "node:sqlite";
+import { existsSync, writeFileSync } from "node:fs";
+const db = new DatabaseSync(process.argv[2]);
+db.exec("PRAGMA busy_timeout=5000");
+db.exec("BEGIN IMMEDIATE");
+writeFileSync(process.argv[3], "locked");
+const deadline = Date.now() + 30000;
+while (!existsSync(process.argv[4]) && Date.now() < deadline);
+db.exec("ROLLBACK");
+db.close();`,
+  );
+  const holder = spawn(process.execPath, ["--disable-warning=ExperimentalWarning", script, paths.auditDb, locked, release]);
+  let stderr = "";
+  holder.stderr.on("data", (d) => (stderr += String(d)));
+  const exited = new Promise<number | null>((resolve) => holder.on("close", resolve));
+  const deadline = Date.now() + 20000;
+  while (!existsSync(locked)) {
+    if (Date.now() > deadline) throw new Error("lock holder never started: " + stderr);
+    await new Promise((resolve) => setImmediate(resolve));
+  }
+  const before = { anchor: h.keychain.store.get(ANCHOR_KEY), trust: JSON.stringify(h.trust) };
+  const out = await restoreFrom(h, makeArchive(3));
+  writeFileSync(release, "release");
+  assert.equal(await exited, 0, stderr);
+  assert.equal(out.exitCode, 2);
+  assert.match(out.body.error.message, /local audit log is busy; nothing was changed/);
+  assert.equal(h.keychain.store.get(ANCHOR_KEY), before.anchor);
+  assert.equal(JSON.stringify(h.trust), before.trust);
+  const store = h.deps.openAudit();
+  assert.deepEqual(store.list({ limit: 10 }).map((r) => r.variableName).reverse(), ["L0", "L1"]);
+  store.close();
+  assert.equal(triggerNames(paths.auditDb).length, 3);
+});
+
+test("restore: writer processes gated behind the restore all land after it and nothing is lost", async () => {
   const { h, paths } = setup();
   await seedLocal(h, 2);
   const inodeBefore = statSync(paths.auditDb).ino;
   const dir = tempDir();
-  const WRITES = 15;
+  const go = join(dir, "go");
+  const WRITES = 10;
   const script = join(dir, "writer.ts");
   writeFileSync(
     script,
-    `import { appendFileSync, writeFileSync } from "node:fs";
+    `import { existsSync, writeFileSync } from "node:fs";
 import { openAuditStore } from ${JSON.stringify(STORE_URL)};
-const [dbPath, name, ready, log] = process.argv.slice(2);
+const [dbPath, name, opened, go, ready] = process.argv.slice(2);
 const store = openAuditStore(dbPath);
-writeFileSync(ready, "ready");
+writeFileSync(opened, "opened");
+const deadline = Date.now() + 20000;
+while (!existsSync(go)) if (Date.now() > deadline) throw new Error("never told to go");
 for (let i = 0; i < ${WRITES}; i++) {
+  if (i === 0) writeFileSync(ready, "ready");
   const entry = { ts: "2026-11-04T12:00:00.000Z", actorHuman: "w", actorAgent: "w", project: "web", provider: "vercel", target: "t", environment: "e", variableName: name + i, action: "set", sensitive: false, sourceKind: "op", result: "applied", providerVersion: "", errorCode: "" };
   store.append(entry);
-  appendFileSync(log, name + i + "\\n");
 }
 store.close();`,
   );
-  const writers = ["W1-", "W2-"].map((name) => {
+  const names = ["W1-", "W2-"];
+  const writers = names.map((name) => {
+    const opened = join(dir, `${name}opened`);
     const ready = join(dir, `${name}ready`);
-    const log = join(dir, `${name}log`);
-    writeFileSync(log, "");
     let stderr = "";
-    const child = spawn(process.execPath, ["--disable-warning=ExperimentalWarning", script, paths.auditDb, name, ready, log]);
+    const child = spawn(process.execPath, ["--disable-warning=ExperimentalWarning", script, paths.auditDb, name, opened, go, ready]);
     child.stderr.on("data", (d) => (stderr += String(d)));
     const exited = new Promise<number | null>((resolve) => child.on("close", resolve));
-    return { ready, log, exited, stderr: () => stderr };
+    return { opened, ready, exited, stderr: () => stderr };
   });
-  // Restore only once both writers hold open connections; they then race the restore for the lock.
   const deadline = Date.now() + 20000;
-  while (!writers.every((w) => existsSync(w.ready))) {
+  while (!writers.every((w) => existsSync(w.opened))) {
     if (Date.now() > deadline) throw new Error("writers never started: " + writers.map((w) => w.stderr()).join("|"));
     await new Promise((resolve) => setImmediate(resolve));
   }
+  // The writers are released only while the restore holds the lock, so every one of their records
+  // is committed after the restore committed and must be present afterwards.
+  hookReplaceChain(h, paths, () => {
+    writeFileSync(go, "go");
+    const limit = Date.now() + 20000;
+    while (!writers.every((w) => existsSync(w.ready))) if (Date.now() > limit) throw new Error("writers never reached their appends");
+  });
   const out = await restoreFrom(h, makeArchive(3));
   assert.equal(out.exitCode, 0);
   for (const w of writers) assert.equal(await w.exited, 0, w.stderr());
   const store = h.deps.openAudit();
-  const names = new Set(store.list({ limit: 1000 }).map((r) => r.variableName));
-  const all = store.list({ limit: 1000 }).reverse();
-  const restoreAt = all.findIndex((r) => r.action === "restore");
-  assert.ok(restoreAt >= 0);
-  // Every record a writer reported as committed after the restore committed (those after the restore record
-  // in the log) is present; records committed before the restore are legitimately replaced by it.
-  const afterRestore = new Set(all.slice(restoreAt + 1).map((r) => r.variableName));
-  for (const w of writers) {
-    const reported = readFileSync(w.log, "utf8").split("\n").filter(Boolean);
-    const surviving = reported.filter((n) => names.has(n));
-    // The reported ones that survived are contiguous at the end of the loop: nothing after the restore is missing.
-    const firstAfter = reported.findIndex((n) => afterRestore.has(n));
-    if (firstAfter >= 0) assert.deepEqual(reported.slice(firstAfter), surviving.slice(surviving.indexOf(reported[firstAfter]!)));
-    assert.ok(reported.length === WRITES);
-  }
+  const present = new Set(store.list({ limit: 1000 }).map((r) => r.variableName));
+  const expected = names.flatMap((name) => Array.from({ length: WRITES }, (_, i) => `${name}${i}`));
+  assert.ok(expected.length > 0);
+  assert.deepEqual(expected.filter((n) => !present.has(n)), []);
+  assert.equal(store.head().count, 3 + 1 + names.length * WRITES);
   assert.deepEqual(store.verify(), { ok: true, count: store.head().count });
   assert.equal(statSync(paths.auditDb).ino, inodeBefore);
   store.close();
@@ -391,3 +491,8 @@ test("restore: a COMMIT that fails after trust.json was written, with no prior t
   after.close();
   assert.deepEqual(triggerNames(paths.auditDb), triggersBefore);
 });
+
+async function seedLocalTrustFile(h: TestHarness) {
+  const io = { keychain: h.deps.keychain, readTrust: h.deps.readTrust, writeTrust: h.deps.writeTrust, randomBytes: h.deps.randomBytes };
+  await saveTrust(io, [{ key: "github:local", addedAt: "2026-10-01T00:00:00.000Z", addedBy: "tester" }]);
+}

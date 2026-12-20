@@ -154,7 +154,7 @@ zks audit verify                            Check the audit hash chain
 zks audit sync                              Push pending audit records to Google Sheets
 zks audit import --input FILE               Append exported records that continue the local hash chain (asks first)
 zks audit backup --output FILE              Tarball of audit.db, trust.json and the Keychain anchor
-zks audit restore --input FILE              Restore a backup after verifying its chain and trust.json (asks first); replaces the rows in one SQLite transaction on the live audit.db, committed after the anchor and trust.json are written. A concurrent zks process waits for the lock (busy timeout 5 s) and keeps its records; a failed restore leaves the log untouched
+zks audit restore --input FILE              Restore a backup after verifying its chain and trust.json (asks first); verifies the backup first, then replaces the rows in one SQLite transaction on the live audit.db, committed after the anchor and trust.json are written. A concurrent zks process waits up to 5 s (busy timeout); if the restore holds the lock longer (e.g. a Keychain prompt) its audit append fails loudly (`database is locked`) and is never written to a lost file. If the log changed after you approved, or any step fails, nothing is changed
 zks trust list                              Show trusted destinations (writes there need no dialog)
 zks trust remove <key>                      Stop trusting a destination (no dialog needed)
 zks db-credential sweep NAME [--all]        Drop expired zks database users of NAME; --all revokes all (asks)

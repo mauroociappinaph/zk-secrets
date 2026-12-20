@@ -2110,11 +2110,16 @@ async function audit(deps: Deps, sub: string | undefined, flags: Map<string, str
               expectedHead: anchor,
               beforeCommit: async (info) => {
                 previousHead = info.previousHead;
+                // The lock is held: what is replaced must be exactly what the human saw in the dialog.
+                if (previousHead.count !== current.count || previousHead.hash !== current.hash) {
+                  throw new UsageError("restore: the audit log changed after you approved; nothing was changed, run restore again");
+                }
+                // The flags are set before each write: a write that persisted and then threw is still rolled back.
                 // trust.json goes last: it cannot be removed through deps, so nothing may fail after it is written.
                 anchorTouched = true;
                 await writeAuditAnchor(deps.keychain, anchor);
-                await deps.writeTrust(trustFile);
                 trustTouched = true;
+                await deps.writeTrust(trustFile);
               },
             });
           } catch (error) {
@@ -2133,7 +2138,8 @@ async function audit(deps: Deps, sub: string | undefined, flags: Map<string, str
             if (anchorTouched) {
               await step(
                 "Keychain anchor",
-                () => (previousAnchor ? writeAuditAnchor(deps.keychain, previousAnchor) : deps.keychain.remove(ZKS_KEYCHAIN_SERVICE, AUDIT_ANCHOR_ACCOUNT)),
+                // The head read inside the transaction (still the live head after the rollback), not the possibly stale old anchor.
+                () => (previousAnchor ? writeAuditAnchor(deps.keychain, previousHead) : deps.keychain.remove(ZKS_KEYCHAIN_SERVICE, AUDIT_ANCHOR_ACCOUNT)),
               );
             }
             const message = error instanceof Error ? error.message : String(error);
