@@ -39,7 +39,7 @@ function pgSource(extra: Partial<DbCredentialSource> = {}): DbCredentialSource {
 }
 
 /** A fake SQL server: records every statement and answers the few SELECTs zks sends. */
-function fakeDb(options: { scheduler?: string; roles?: string[]; users?: string[]; events?: string[]; failOn?: RegExp } = {}) {
+function fakeDb(options: { scheduler?: string; roles?: string[]; users?: string[]; events?: string[]; sessions?: number[]; failOn?: RegExp } = {}) {
   const sql: string[] = [];
   const connects: DbConnectOptions[] = [];
   let ended = 0;
@@ -53,6 +53,7 @@ function fakeDb(options: { scheduler?: string; roles?: string[]; users?: string[
         if (q.includes("FROM pg_roles")) return (options.roles ?? []).map((rolname) => ({ rolname }));
         if (q.includes("FROM mysql.user")) return (options.users ?? []).map((user) => ({ user }));
         if (q.includes("information_schema.EVENTS")) return (options.events ?? []).map((name) => ({ name }));
+        if (q.includes("information_schema.PROCESSLIST")) return (options.sessions ?? []).map((id) => ({ id }));
         return [];
       },
       async end() {
@@ -307,10 +308,11 @@ describe("S2: MySQL", () => {
     const live = `${APP}bbbbbbbbbbbb`;
     const expired = OLD;
     const other = `${userPrefix("app_x")}cccccccccccc`;
-    const db = fakeDb({ users: [live, expired, other, "root"], events: [mysqlEventName(live)] });
+    const db = fakeDb({ users: [live, expired, other, "root"], events: [mysqlEventName(live)], sessions: [41, 42] });
     const result = await sweepDbCredentials(mysqlSource(), deps(db));
     assert.deepEqual(result, { dropped: [expired], failed: [] });
     assert.ok(db.sql.includes(`SELECT ID AS id FROM information_schema.PROCESSLIST WHERE USER = '${expired}'`));
+    assert.deepEqual(db.sql.filter((q) => q.startsWith("KILL")), ["KILL 41", "KILL 42"]);
     assert.ok(!db.sql.some((q) => q.startsWith("DROP") && q.includes(other)));
     assert.ok(db.sql.includes(`DROP USER IF EXISTS '${expired}'@'%'`));
     assert.ok(!db.sql.some((q) => q.includes(`DROP USER IF EXISTS '${live}'`)));
@@ -438,10 +440,7 @@ describe("CLI", () => {
     h.deps.dbConnect = db.connect;
     const out = await run(["db-credential", "sweep", "DATABASE_URL", "--all"], h.deps);
     assert.equal(out.exitCode, 1, out.stdout);
-    const body = parse(out.stdout);
-    assert.equal(body.ok, false);
-    assert.deepEqual(body.dropped, []);
-    assert.deepEqual(body.failed, [{ user: OLD, code: "42501" }]);
+    assert.deepEqual(parse(out.stdout), { ok: false, variable: "DATABASE_URL", engine: "postgres", database: "app", all: true, dropped: [], failed: [{ user: OLD, code: "42501" }] });
   });
 
   test("sweep refuses a variable that is not a db-credential and bad usage", async () => {
