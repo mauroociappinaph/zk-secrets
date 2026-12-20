@@ -7,6 +7,34 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [3.1.1] - 2026-12-20
+
+Follow-ups deferred from the 3.1.0 reviews (Release plan in RELEASE_POLICY.md).
+
+### Security
+- MySQL credentials: the expiry event drops the user, then ends its open sessions. A failed KILL no longer stops the loop. Sweeps also end the sessions of zks users whose account is gone, and they read the process list before the user list, so a valid session is never killed.
+- `db-credential` TLS:
+  - A new `ca` field names a PEM CA bundle inside the project. The admin connection (apply, rotate, sweep) trusts it instead of Node's default store and still verifies the host name.
+  - A new `urlParams` field shapes the delivered URL. It accepts only a closed per-engine list of keys, and every TLS key present must verify. Recipes for libpq, node-postgres, Prisma and mysql2 are in the README.
+- `zks db-credential sweep` writes metadata-only audit records:
+  - one record per dropped or failed user, naming the user;
+  - one denied record when the `--all` dialog is refused;
+  - never a password or URL.
+
+### Changed (may need a policy edit)
+- A MySQL `db-credential` with an IP-literal `host` and TLS is now a validation error. mysql2 checks an IP host against "localhost" and cannot verify it before login. In 3.1.0 a real certificate failed for such a host and a `DNS:localhost` certificate was accepted. Use the DNS name in the server certificate.
+- Files read for `ca` and `dotenv` sources must be regular files of at most 1 MiB. A FIFO used to hang zks forever. A `dotenv` path that is a directory now reports `source_invalid` instead of `source_missing`.
+
+### Added
+- `apply` reports housekeeping-sweep failures in an additive `warnings` array, and `zks run` reports them as one `zks: {"warnings":[...]}` line on stderr. Credential issuance is never blocked by them.
+- A git pre-commit hook in `.githooks/`: `npm run hooks:install` enables it. It runs the typecheck and the tests. The inert Husky files are removed.
+
+### Fixed
+- Docs:
+  - The CHANGELOG and README no longer claim `validatePolicy(input, earlyExit)` or cached regexes; neither ever existed.
+  - The 7 broken README anchors are fixed.
+- `@types/pg` is a dev dependency.
+
 ## [3.1.0] - 2026-12-20
 
 Fixes from the 2026-12-20 audit of 3.0.0. Upgrade from 3.0.0 is required: 3.0.0 printed generated database passwords.
@@ -94,8 +122,7 @@ Fixes from the 2026-12-20 audit of 3.0.0. Upgrade from 3.0.0 is required: 3.0.0 
 - `.github/workflows/ci.yml`: improved CI with validate/full-check/release jobs and SBOM generation
 
 ### Performance
-- Policy validation: added `earlyExit` parameter to `validatePolicy()` for faster failure on invalid version/project
-- Policy validation: cached regex patterns for better performance with large policies
+- ~~Policy validation: added `earlyExit` parameter to `validatePolicy()`~~ and ~~cached regex patterns~~: correction (3.2.0) — neither was ever implemented; `validatePolicy()` has no `earlyExit` parameter and validation was not changed in 2.3.0.
 
 ## [2.2.0] - 2026-12-11
 

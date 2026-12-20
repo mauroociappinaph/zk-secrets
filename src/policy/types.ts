@@ -207,4 +207,8 @@ export interface DbCredentialSource {
   grants?: "read" | "write";
   /** require (default): TLS with certificate and host name verification. disable: localhost only. */
   tls?: "require" | "disable";
+  /** Relative path to a PEM CA bundle inside the project that the admin connection trusts. Only with tls "require". */
+  ca?: string;
+  /** Query parameters of the delivered URL; replaces the default TLS parameters. Does not change how zks connects. */
+  urlParams?: Record<string, string>;
 }

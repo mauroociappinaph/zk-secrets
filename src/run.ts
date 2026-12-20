@@ -4,6 +4,7 @@ import { SHEETS_WEBHOOK_URL } from "./audit/mirror.ts";
 import { openAuditStore, computeHash } from "./audit/store.ts";
 import type {
   ApprovalMode,
+  AuditEntryInput,
   AuditRecord,
   AuditResult,
   AuditStore,
@@ -47,7 +48,7 @@ import { TokenBucketRateLimiter, checkRateLimit } from "./rate-limit/rate-limite
 import { detectPolicy } from "./init/detect.ts";
 import { bashCompletion, zshCompletion, fishCompletion } from "./completions/index.ts";
 import { mcpStdio } from "./mcp/server.ts";
-import { SourceError, clearClipboard, createResolver, generatePassword, pasteClipboard } from "./sources/resolve.ts";
+import { SourceError, clearClipboard, createResolver, generatePassword, pasteClipboard, readCa } from "./sources/resolve.ts";
 import { sweepDbCredentials, type DbConnect } from "./sources/db-credential.ts";
 import {
   type CaptureRequest,
@@ -914,6 +915,7 @@ async function runCommand(
       return await finish(EXIT_DENIED, { code: "not_approved", message: "denied or no answer in the approval dialog" });
     }
 
+    const warnings: SourceWarning[] = [];
     const resolver = createResolver(
       policy.variables,
       {
@@ -925,6 +927,7 @@ async function runCommand(
         readFile: deps.readFile,
         dbConnect: deps.dbConnect,
         randomBytes: deps.randomBytes,
+        warn: (variable, code, message) => warnings.push({ variable, code, message }),
       },
       (_name, variable, value) => {
         if (variable.sensitive) redactor.register(value);
@@ -953,6 +956,8 @@ async function runCommand(
     } finally {
       resolver.dispose();
       for (const name of Object.keys(env)) delete env[name];
+      // The child owns stdout, so warnings go to stderr as one JSON line.
+      if (warnings.length > 0) process.stderr.write(`zks: ${redactor.scrub(JSON.stringify({ warnings }))}\n`);
     }
 
     const spawnError = await child.spawned;
@@ -1125,6 +1130,13 @@ async function syncAfterRun(deps: Deps, redactor: Redactor): Promise<void> {
     const line = redactor.scrub(problems.join("; ")).replace(/[\r\n]+/g, " ").slice(0, 300);
     process.stderr.write(`zks: audit anchor/mirror: ${line}\n`);
   }
+}
+
+/** A non-fatal problem a source reported while resolving a variable; never holds a value. */
+interface SourceWarning {
+  variable: string;
+  code: string;
+  message: string;
 }
 
 const DAY_MS = 86_400_000;
@@ -1330,6 +1342,25 @@ async function dbCredential(deps: Deps, sub: string | undefined, name: string | 
   if (source?.kind !== "db-credential") throw new UsageError(`${name} is not a db-credential variable in the policy`);
   const all = flags.has("--all");
   const engine = source.engine ?? "postgres";
+  // Metadata only: never a password or URL; the zks user name goes in providerVersion as user=<name>. Housekeeping sweeps inside apply are not audited.
+  const entry = (result: AuditResult, errorCode: string, user = ""): AuditEntryInput => ({
+    ts: deps.now().toISOString(),
+    actorHuman: deps.user,
+    actorAgent: deps.agentId,
+    project: policy.project,
+    provider: "database",
+    target: `${engine}:${source.database}@${source.host}`,
+    environment: all ? "all" : "expired",
+    variableName: name,
+    action: "revoke",
+    sensitive: false,
+    sourceKind: "db-credential",
+    result,
+    // The generated zks user name (not a secret) the record is about; "" for a denied dialog.
+    providerVersion: user ? `user=${user}` : "",
+    errorCode,
+    ...(all ? { approval: "dialog" as const } : {}),
+  });
   if (
     all &&
     !(await deps.human.approve("zks: revoke database credentials", [
@@ -1337,12 +1368,52 @@ async function dbCredential(deps: Deps, sub: string | undefined, name: string | 
       "Apps still using one of them lose access now.",
     ]))
   ) {
-    return json(EXIT_DENIED, { ok: false, error: { code: "not_approved", message: "denied or no answer in the approval dialog" } });
+    let anchorError: { anchorError?: string } = {};
+    let auditError: { code: string; message: string } | undefined;
+    let store: AuditStore | undefined;
+    try {
+      store = deps.openAudit();
+      store.append(entry("denied", "not_approved"));
+      anchorError = await saveAnchor(deps, store);
+    } catch {
+      auditError = { code: "audit_failed", message: "the denial's audit record could not be written" };
+    } finally {
+      store?.close();
+    }
+    return json(EXIT_DENIED, { ok: false, error: { code: "not_approved", message: "denied or no answer in the approval dialog" }, ...(auditError ? { auditError } : {}), ...anchorError });
   }
   try {
-    const { dropped, failed } = await sweepDbCredentials(source, { keychain: deps.keychain, connect: deps.dbConnect, scope: name }, all);
+    // Same CA as apply: a database behind a private CA must be reachable to be swept or revoked.
+    const ca = source.ca ? await readCa(source.ca, name, { cwd: deps.cwd, readFile: deps.readFile }) : undefined;
+    const { dropped, failed } = await sweepDbCredentials(source, { keychain: deps.keychain, connect: deps.dbConnect, scope: name, ca }, all);
+    let auditError: { code: string; message: string } | undefined;
+    let anchorError: { anchorError?: string } = {};
+    if (dropped.length + failed.length > 0) {
+      let store: AuditStore | undefined;
+      try {
+        store = deps.openAudit();
+        for (const user of dropped) store.append(entry("applied", "", user));
+        for (const f of failed) store.append(entry("failed", f.code, f.user));
+        anchorError = await saveAnchor(deps, store);
+      } catch {
+        auditError = { code: "audit_failed", message: "the sweep ran but its audit records could not be written" };
+      } finally {
+        store?.close();
+      }
+    }
     // A user left behind is not a success: with --all it can still log in.
-    return json(failed.length ? EXIT_FAILED : EXIT_OK, { ok: failed.length === 0, variable: name, engine, database: source.database, all, dropped, failed });
+    const ok = failed.length === 0 && !auditError;
+    return json(ok ? EXIT_OK : EXIT_FAILED, {
+      ok,
+      variable: name,
+      engine,
+      database: source.database,
+      all,
+      dropped,
+      failed,
+      ...(auditError ? { error: auditError } : {}),
+      ...anchorError,
+    });
   } catch (error) {
     if (!(error instanceof SourceError)) throw error;
     return json(EXIT_FAILED, { ok: false, error: { code: error.code, message: error.message } });
@@ -1509,6 +1580,8 @@ async function writeOperations(
     // the clipboard still holds it (see below). The reference is the resolver's: zeroed by dispose().
     let clipboardValue: SecretBuffer | null = null;
     let clipboard: { clipboardCleared?: boolean } = {};
+    const warnings: SourceWarning[] = [];
+    const warned = (): { warnings?: SourceWarning[] } => (warnings.length > 0 ? { warnings } : {});
     const resolver = createResolver(
       policy.variables,
       {
@@ -1520,6 +1593,7 @@ async function writeOperations(
         readFile: deps.readFile,
         dbConnect: deps.dbConnect,
         randomBytes: deps.randomBytes,
+        warn: (variable, code, message) => warnings.push({ variable, code, message }),
         keepClipboard: true,
       },
       (_name, spec, value) => {
@@ -1583,7 +1657,7 @@ async function writeOperations(
       if (!(error instanceof AuditWriteError)) throw error;
       // Stop: further writes would go unaudited.
       await saveAnchor(deps, store);
-      return json(EXIT_FAILED, { ok: false, error: { code: "audit_failed", message: error.message }, ...extra, approval, results, ...trustChange });
+      return json(EXIT_FAILED, { ok: false, error: { code: "audit_failed", message: error.message }, ...extra, approval, results, ...warned(), ...trustChange });
     } finally {
       resolver.dispose();
     }
@@ -1597,6 +1671,7 @@ async function writeOperations(
       ...extra,
       approval,
       results,
+      ...warned(),
       ...clipboard,
       mirror,
       ...trustChange,

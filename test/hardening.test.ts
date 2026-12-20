@@ -1,5 +1,7 @@
 import assert from "node:assert/strict";
-import { existsSync } from "node:fs";
+import { spawnSync } from "node:child_process";
+import { existsSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { DatabaseSync } from "node:sqlite";
 import { test } from "node:test";
@@ -204,6 +206,23 @@ test("S1: dotenv resolution refuses a path that leaves the project", async () =>
       error instanceof SourceError && error.code === "source_invalid" && error.message === "dotenv path for D must stay inside the project",
   );
   assert.equal(reads, 0);
+});
+
+test("A2/A3: a dotenv path that is a FIFO or larger than 1 MiB is refused, not read", { timeout: 10_000 }, async (t) => {
+  const dir = mkdtempSync(join(tmpdir(), "zks-dotenv-"));
+  try {
+    const deps = { exec: fakeExec().exec, tools: TEST_TOOLS, keychain: fakeKeychain().keychain, human: fakeHuman().human, cwd: dir };
+    const spec = { sensitive: true, targets: [], source: { kind: "dotenv" as const, path: ".env" } };
+    if (spawnSync("mkfifo", [join(dir, ".env")]).status !== 0) return t.skip("mkfifo is not available");
+    await assert.rejects(resolveValue("D", spec, deps), (e: unknown) => e instanceof SourceError && e.message === "dotenv file .env is not a regular file");
+    rmSync(join(dir, ".env"));
+    writeFileSync(join(dir, ".env"), `D=${"x".repeat(1024 * 1024)}`);
+    await assert.rejects(resolveValue("D", spec, deps), (e: unknown) => e instanceof SourceError && e.message === "dotenv file .env is larger than 1 MiB");
+    writeFileSync(join(dir, ".env"), "D=value");
+    assert.equal((await resolveValue("D", spec, deps)).reveal(), "value");
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
 });
 
 // 4. Strict identifiers
