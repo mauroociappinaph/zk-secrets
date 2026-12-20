@@ -522,7 +522,7 @@ function validateDbCredential(path: string, source: Json, issues: string[]): voi
         issues.push(
           source.engine === "mysql"
             ? `${path}.urlParams: must keep verified TLS: ssl-mode=VERIFY_IDENTITY, sslaccept=strict, or ssl={"rejectUnauthorized":true,"verifyIdentity":true}`
-            : `${path}.urlParams: must keep verified TLS: sslmode=verify-full (and sslaccept=strict if present)`,
+            : `${path}.urlParams: must keep verified TLS: sslmode=verify-full, or for Prisma sslmode=require with sslaccept=strict`,
         );
       }
     }
@@ -734,7 +734,12 @@ export function describeSource(source: SourceSpec | undefined, cwd: string): str
  * caller already refused case variants).
  */
 function keepsVerifiedTls(mysql: boolean, params: Record<string, string>): boolean {
-  if (!mysql) return params.sslmode === "verify-full" && (params.sslaccept === undefined || params.sslaccept === "strict");
+  if (!mysql) {
+    // libpq/node-postgres verify with sslmode=verify-full. Prisma's CLI treats verify-full as "prefer"
+    // (no checks); it verifies the chain and host name only with sslmode=require plus sslaccept=strict.
+    if (params.sslmode === "verify-full") return params.sslaccept === undefined || params.sslaccept === "strict";
+    return params.sslmode === "require" && params.sslaccept === "strict";
+  }
   const ssl = (() => {
     try {
       const parsed: unknown = JSON.parse(params.ssl ?? "null");
