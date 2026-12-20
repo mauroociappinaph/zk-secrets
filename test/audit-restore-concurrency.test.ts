@@ -520,3 +520,35 @@ async function seedLocalTrustFile(h: TestHarness) {
   const io = { keychain: h.deps.keychain, readTrust: h.deps.readTrust, writeTrust: h.deps.writeTrust, randomBytes: h.deps.randomBytes };
   await saveTrust(io, [{ key: "github:local", addedAt: "2026-10-01T00:00:00.000Z", addedBy: "tester" }]);
 }
+
+test("restore: no full-chain verification runs while the write lock is held (S1)", async () => {
+  const { h, paths } = setup();
+  await seedLocal(h, 4);
+  let verifiesBefore = 0;
+  let verifiesLocked = 0;
+  h.deps.openAudit = () => {
+    const store = openAuditStore(paths.auditDb);
+    const probe = new DatabaseSync(paths.auditDb);
+    probe.exec("PRAGMA busy_timeout=0");
+    const lockHeld = () => {
+      try {
+        probe.exec("BEGIN IMMEDIATE");
+        probe.exec("ROLLBACK");
+        return false;
+      } catch {
+        return true;
+      }
+    };
+    const verify = store.verify.bind(store);
+    store.verify = (anchor) => {
+      if (lockHeld()) verifiesLocked++;
+      else verifiesBefore++;
+      return verify(anchor);
+    };
+    return store;
+  };
+  const out = await restoreFrom(h, makeArchive(3));
+  assert.equal(out.exitCode, 0);
+  assert.ok(verifiesBefore >= 1, "the live chain is still verified, before the lock");
+  assert.equal(verifiesLocked, 0);
+});

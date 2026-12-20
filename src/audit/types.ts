@@ -81,9 +81,11 @@ export interface AuditStore {
    * Replaces the whole log with `records` (a valid chain from genesis, mirroredAt kept) inside ONE
    * write transaction on the live database: no file swap, so other connections keep writing to
    * the same database and wait for the lock meanwhile. Drops and re-creates the append-only
-   * triggers in that transaction. `beforeCommit` is awaited with the lock held, after the new log
-   * verified and right before COMMIT; it receives the head that is being replaced and whether that chain verified against `options.anchor` (both read inside the
-   * transaction). Any error (a head different from `expectedHead`, a throwing `beforeCommit`, a failed
+   * triggers in that transaction. Every O(n) check runs BEFORE the lock: the live chain against `options.anchor`
+   * (recording its head) and the new records' hash chain. Inside the lock only O(1) head checks remain (the live head
+   * must still be the recorded one, else it rejects with AuditChangedError; the stored head must be the last record's).
+   * `beforeCommit` is awaited with the lock held, right before COMMIT; it receives the head that is being replaced and
+   * whether that chain verified against `options.anchor`. Any error (a head different from `expectedHead`, a throwing `beforeCommit`, a failed
    * COMMIT) rolls everything back, triggers included, and rejects with that error.
    */
   replaceChain(

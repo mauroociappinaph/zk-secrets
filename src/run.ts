@@ -1,6 +1,6 @@
 import { AUDIT_ANCHOR_ACCOUNT, readAuditAnchor, writeAuditAnchor } from "./audit/anchor.ts";
 import { SHEETS_WEBHOOK_URL } from "./audit/mirror.ts";
-import { openAuditStore, computeHash } from "./audit/store.ts";
+import { AuditChangedError, openAuditStore, computeHash } from "./audit/store.ts";
 import type {
   ApprovalMode,
   AuditEntryInput,
@@ -2137,6 +2137,9 @@ async function audit(deps: Deps, sub: string | undefined, flags: Map<string, str
                     ? writeAuditAnchor(deps.keychain, anchorVerified ? previousHead : previousAnchor)
                     : deps.keychain.remove(ZKS_KEYCHAIN_SERVICE, AUDIT_ANCHOR_ACCOUNT),
               );
+            }
+            if (error instanceof AuditChangedError && notRolledBack.length === 0) {
+              throw new UsageError("restore: the audit log changed after you approved; nothing was changed, run restore again");
             }
             const message = error instanceof Error ? error.message : String(error);
             if (notRolledBack.length > 0) throw new Error(`${message}; could not be rolled back: ${notRolledBack.join(", ")}`, { cause: error });
