@@ -15,7 +15,7 @@
     "typecheck": "tsc -p tsconfig.json --noEmit",
     "cycles": "madge --circular --extensions ts src/",
     "test": "node --disable-warning=ExperimentalWarning --test 'test/**/*.test.ts'",
-    "check": "npm run typecheck && npm test",
+    "check": "npm run typecheck && npm run cycles && npm test",
     "deps:check": "node --disable-warning=ExperimentalWarning scripts/deps-check.ts",
     "sbom": "npm sbom --sbom-format cyclonedx --omit dev --package-lock-only",
     "hooks:install": "git config core.hooksPath .githooks"

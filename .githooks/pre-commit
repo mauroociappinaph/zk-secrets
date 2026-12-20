@@ -5,6 +5,8 @@
 set -e
 echo "pre-commit: typecheck"
 npm run --silent typecheck
+echo "pre-commit: import cycles"
+npm run --silent cycles >/dev/null
 echo "pre-commit: tests"
 log="$(mktemp)"
 trap 'rm -f "$log"' EXIT INT TERM
