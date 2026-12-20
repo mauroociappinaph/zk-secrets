@@ -5,99 +5,22 @@ on:
     branches: [main, develop]
   pull_request:
     branches: [main, develop]
-    # Permitir PRs desde forks para revisión, pero correr en base a main/develop
-    types: [opened, synchronize, reopened, edited]
 
 permissions:
   contents: read
-  # Permitir pull requests de forks si es necesario
-  pull-requests: read
 
 jobs:
-  # Trabajo de validación rápida para PRs
-  validate:
+  # Required status check of the protect-main and protect-develop rulesets: the name must stay `check`.
+  check:
     runs-on: ubuntu-latest
     timeout-minutes: 15
-    outputs:
-      typecheck: ${{ steps.typecheck.outputs.result }}
-      test-passed: ${{ steps.test-outputs.outcome }}
-
     steps:
       - uses: actions/checkout@v4
 
       - uses: actions/setup-node@v4
         with:
           node-version: '22'
-          cache: 'npm'
-
-      - name: Install dependencies
-        run: npm ci
-
-      - name: Typecheck
-        id: typecheck
-        run: |
-          if npm run typecheck 2>&1; then
-            echo "result=true" >> $GITHUB_OUTPUT
-          else
-            echo "result=false" >> $GITHUB_OUTPUT
-          fi
-
-      - name: Lint (if available)
-        # zk-secrets no tiene ESLint configurado, pero verificamos typescript
-        run: npx tsc --noEmit --pretty 2>&1 | head -50
-
-      - name: Run tests
-        id: test-outputs
-        run: |
-          npm test 2>&1 | tee test-output.log
-          # Extraer resultado: buscar "passed" en el resumen
-          if tail -5 test-output.log | grep -q "passed"; then
-            echo "outcome=success" >> $GITHUB_OUTPUT
-          else
-            echo "outcome=failure" >> $GITHUB_OUTPUT
-          fi
-
-      - name: Check codegraph (if available)
-        run: |
-          if [ -d .codegraph ]; then
-            echo "📊 Codegraph index found, running quick check"
-            npx codegraph status 2>&1 || echo "Codegraph check completed"
-          else
-            echo "No codegraph index, skipping"
-          fi
-
-      - name: Build
-        run: npm run build 2>&1
-
-      - name: Generate SBOM
-        run: npm run --silent sbom > sbom.cdx.json 2>&1
-
-      - uses: actions/upload-artifact@v4
-        with:
-          name: sbom
-          path: sbom.cdx.json
-
-  # Trabajo de verificación más completo para merges a main
-  full-check:
-    needs: validate
-    if: github.ref == 'refs/heads/main' || github.event_name == 'pull_request'
-    runs-on: ubuntu-latest
-    timeout-minutes: 30
-    strategy:
-      matrix:
-        include:
-          # Ejecutar checks adicionales solo en main, no en PRs de feature branches
-          - typecheck: true
-            test: true
-            sbom: true
-
-    steps:
-      - uses: actions/checkout@v4
-
-      - uses: actions/setup-node@v4
-        with:
-          node-version: '22'
-          cache: 'npm'
+          cache: npm
 
       - name: Install dependencies
         run: npm ci
@@ -105,64 +28,31 @@ jobs:
       - name: Typecheck
         run: npm run typecheck
 
-      - name: Test suite
-        run: npm test -- --run 2>&1 | tail -20
+      - name: Test
+        run: npm test
+
+      - name: Dependency check
+        run: npm run deps:check
 
       - name: Build
         run: npm run build
 
-      - name: npm audit
-        run: npm audit --production 2>&1 | tail -20
-
-      - name: Generate SBOM
-        run: npm run --silent sbom > sbom.cdx.json
-
-      - uses: actions/upload-artifact@v4
-        with:
-          name: full-test-results
-          path: |
-            test-output.log
-            **/*.json
-
-      - uses: actions/upload-artifact@v4
-        with:
-          name: sbom
-          path: sbom.cdx.json
-
-  # Despliegue condicional para releases
-  release:
-    needs: full-check
-    if: github.ref == 'refs/heads/main' && github.event_name == 'push'
+  sbom:
+    needs: check
     runs-on: ubuntu-latest
-    timeout-minutes: 30
-
+    timeout-minutes: 10
     steps:
       - uses: actions/checkout@v4
 
       - uses: actions/setup-node@v4
         with:
           node-version: '22'
+          cache: npm
 
-      - name: Verify version in package.json
-        run: |
-          VERSION=$(node -p "require('./package.json').version")
-          echo "Current version: $VERSION"
-          if [ "$VERSION" = "null" ] || [ -z "$VERSION" ]; then
-            echo "❌ No version found in package.json"
-            exit 1
-          fi
+      - name: Generate SBOM
+        run: npm run --silent sbom > sbom.cdx.json
 
-      - name: Create Release
-        if: github.event_name == 'push' && contains(github.event.head_commit.message, '[release]')
-        uses: softprops/action-gh-release@v2
+      - uses: actions/upload-artifact@v4
         with:
-          tag_name: v${{ github.sha }}
-          name: Release v${{ github.sha }}
-          body: |
-            Release automático para commit en main
-            - Typecheck: ✅
-            - Tests: ✅
-            - Build: ✅
-          draft: false
-          prerelease: false
-# Test CI trigger - Thu Dec 17 21:33:12 -03 2026
+          name: sbom
+          path: sbom.cdx.json
