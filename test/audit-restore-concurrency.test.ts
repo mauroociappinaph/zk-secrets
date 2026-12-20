@@ -183,6 +183,7 @@ store.close();`,
     await new Promise((resolve) => setImmediate(resolve));
   }
   const HOLD_MS = 150;
+  let lockReleasedAt = 0;
   hookReplaceChain(h, paths, () => {
     writeFileSync(go, "go");
     const limit = Date.now() + 20000;
@@ -434,6 +435,7 @@ test("restore: writer processes gated behind the restore all land after it and n
     `import { existsSync, writeFileSync } from "node:fs";
 import { openAuditStore } from ${JSON.stringify(STORE_URL)};
 const [dbPath, name, opened, go, ready, fire] = process.argv.slice(2);
+const marks = ready + ".marks";
 // Sleeping poll (no CPU spin); the 30 s deadline is only a safety net.
 const waitFor = (file, what) => {
   const deadline = Date.now() + 30000;
@@ -450,8 +452,10 @@ waitFor(go, "go");
 writeFileSync(ready, "ready");
 waitFor(fire, "fire");
 for (let i = 0; i < ${WRITES}; i++) {
+  const issued = Date.now();
   const entry = { ts: "2026-11-04T12:00:00.000Z", actorHuman: "w", actorAgent: "w", project: "web", provider: "vercel", target: "t", environment: "e", variableName: name + i, action: "set", sensitive: false, sourceKind: "op", result: "applied", providerVersion: "", errorCode: "" };
   store.append(entry);
+  if (i === 0) writeFileSync(marks, issued + " " + Date.now());
 }
 store.close();`,
   );
@@ -472,6 +476,7 @@ store.close();`,
   }
   // The writers are released only while the restore holds the lock, so every one of their records
   // is committed after the restore committed and must be present afterwards.
+  let lockReleasedAt = 0;
   hookReplaceChain(h, paths, () => {
     writeFileSync(go, "go");
     const limit = Date.now() + 30000;
@@ -483,10 +488,17 @@ store.close();`,
     // longer so their first appends are issued against it (their order after COMMIT is not fixed).
     writeFileSync(fire, "fire");
     Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 150);
+    lockReleasedAt = Date.now(); // the restore's own anchor/trust writes and COMMIT follow right after
   });
   const out = await restoreFrom(h, makeArchive(3));
   assert.equal(out.exitCode, 0);
   for (const w of writers) assert.equal(await w.exited, 0, w.stderr());
+  // Each child recorded when it issued its first append and when that append returned: at least one was
+  // issued while the restore still held the lock, and no first append returned before the restore let go.
+  const marks = writers.map((w) => readFileSync(w.ready + ".marks", "utf8").split(" ").map(Number) as [number, number]);
+  assert.ok(lockReleasedAt > 0);
+  assert.ok(marks.some(([issued]) => issued <= lockReleasedAt), "no writer issued its first append before the restore committed");
+  assert.ok(marks.every(([, returned]) => returned >= lockReleasedAt), "a first append returned while the restore still held the lock");
   const store = h.deps.openAudit();
   const present = new Set(store.list({ limit: 1000 }).map((r) => r.variableName));
   const expected = names.flatMap((name) => Array.from({ length: WRITES }, (_, i) => `${name}${i}`));
@@ -601,4 +613,63 @@ openAuditStore(dbPath).close();`,
   await new Promise((resolve) => setTimeout(resolve, 1500));
   writeFileSync(go, "go");
   for (const c of children) assert.equal(await c.exited, 0, c.stderr());
+});
+
+test("restore: an append that lands between the pre-lock verification and the lock is refused and nothing is changed", async () => {
+  const { h, paths } = setup();
+  await seedLocal(h, 3);
+  const before = { anchor: h.keychain.store.get(ANCHOR_KEY), trust: JSON.stringify(h.trust) };
+  let raced = false;
+  h.deps.openAudit = () => {
+    const store = openAuditStore(paths.auditDb);
+    const verify = store.verify.bind(store);
+    store.verify = (anchor) => {
+      const result = verify(anchor);
+      if (!raced) {
+        // The live log was just verified (before BEGIN IMMEDIATE): another process appends right now.
+        raced = true;
+        const other = openAuditStore(paths.auditDb);
+        other.append(entry("RACED"));
+        other.close();
+      }
+      return result;
+    };
+    return store;
+  };
+  const out = await restoreFrom(h, makeArchive(2));
+  assert.ok(raced);
+  assert.equal(out.exitCode, 2);
+  assert.equal(out.body.error.message, "restore: the audit log changed after you approved; nothing was changed, run restore again");
+  const store = openAuditStore(paths.auditDb);
+  assert.deepEqual(store.list({ limit: 10 }).map((r) => r.variableName).reverse(), ["L0", "L1", "L2", "RACED"]);
+  assert.deepEqual(store.verify(), { ok: true, count: 4 });
+  store.close();
+  assert.equal(triggerNames(paths.auditDb).length, 3);
+  assert.equal(h.keychain.store.get(ANCHOR_KEY), before.anchor);
+  assert.equal(JSON.stringify(h.trust), before.trust);
+});
+
+test("restore: a committed log that does not verify is reported loudly (exit 1), never silently", async () => {
+  const { h, paths } = setup();
+  await seedLocal(h, 2);
+  let committed = false;
+  h.deps.openAudit = () => {
+    const store = openAuditStore(paths.auditDb);
+    const original = store.replaceChain.bind(store);
+    store.replaceChain = async (records, options) => {
+      await original(records, options);
+      committed = true;
+    };
+    const verify = store.verify.bind(store);
+    // Stands in for a stored row that does not read back identically (not reproducible through the public API).
+    store.verify = (anchor) => (committed ? { ok: false, count: 1, brokenAt: "01BROKEN" } : verify(anchor));
+    return store;
+  };
+  const out = await restoreFrom(h, makeArchive(3));
+  assert.equal(out.exitCode, 1);
+  assert.equal(out.body.ok, false);
+  assert.equal(out.body.restored, true);
+  assert.equal(out.body.error.code, "restore_unverified");
+  assert.match(out.body.error.message, /the restored log does not verify: 01BROKEN/);
+  assert.equal(out.body.warning, undefined);
 });
