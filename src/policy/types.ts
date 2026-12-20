@@ -211,6 +211,9 @@ export interface DbCredentialSource {
   ca?: string;
   /** Query parameters of the delivered URL; replaces the default TLS parameters. Does not change how zks connects. */
   urlParams?: Record<string, string>;
-  /** The client the delivered URL is for, when its TLS parameters only verify for that client ("prisma"). */
+  /**
+   * "prisma": the URL is used by Prisma's Rust engine (Prisma 6 app, Prisma CLI), which verifies TLS only
+   * with sslmode=require&sslaccept=strict; that becomes the default URL and the only accepted urlParams TLS form.
+   */
   client?: "prisma";
 }

@@ -502,10 +502,11 @@ function validateDbCredential(path: string, source: Json, issues: string[]): voi
       issues.push(`${path}.ca: is only valid with tls "require"`);
     }
   }
-  if (source.client !== undefined && source.client !== "prisma") {
-    issues.push(`${path}.client: must be "prisma"`);
-  } else if (source.client === "prisma" && source.engine === "mysql") {
-    issues.push(`${path}.client: "prisma" only changes the PostgreSQL TLS form; MySQL urlParams already cover Prisma (sslaccept=strict)`);
+  if (source.client !== undefined) {
+    // client "prisma" only changes PostgreSQL's verified TLS form, so it needs postgres and TLS.
+    if (source.client !== "prisma") issues.push(`${path}.client: must be "prisma"`);
+    else if (source.engine === "mysql") issues.push(`${path}.client: "prisma" only changes the PostgreSQL TLS form; MySQL urlParams already cover Prisma (sslaccept=strict)`);
+    else if (source.tls === "disable") issues.push(`${path}.client: "prisma" only applies with tls "require"`);
   }
   if (source.urlParams !== undefined) {
     if (!isObject(source.urlParams)) {
@@ -524,12 +525,12 @@ function validateDbCredential(path: string, source: Json, issues: string[]): voi
         }
       }
       const prisma = source.client === "prisma";
-      if (issues.length === before && source.tls !== "disable" && !keepsVerifiedTls(source.engine === "mysql", prisma, source.urlParams as Record<string, string>)) {
+      if (issues.length === before && source.tls !== "disable" && !keepsVerifiedTls(source.urlParams as Record<string, string>, { mysql: source.engine === "mysql", prisma })) {
         issues.push(
           source.engine === "mysql"
             ? `${path}.urlParams: must keep verified TLS: ssl-mode=VERIFY_IDENTITY, sslaccept=strict, or ssl={"rejectUnauthorized":true,"verifyIdentity":true}`
             : prisma
-              ? `${path}.urlParams: must keep verified TLS: for client "prisma", sslmode=require with sslaccept=strict (or sslmode=verify-full)`
+              ? `${path}.urlParams: must keep verified TLS: for client "prisma", sslmode=require with sslaccept=strict (Prisma's engine treats verify-full as prefer and checks nothing)`
               : `${path}.urlParams: must keep verified TLS: sslmode=verify-full (with sslaccept=strict if sslaccept is given); Prisma's sslmode=require form needs "client": "prisma"`,
         );
       }
@@ -741,13 +742,14 @@ export function describeSource(source: SourceSpec | undefined, cwd: string): str
  * name): every TLS key present must verify, and at least one must be present. Keys are exact (the
  * caller already refused case variants).
  */
-function keepsVerifiedTls(mysql: boolean, prisma: boolean, params: Record<string, string>): boolean {
-  if (!mysql) {
-    // libpq/node-postgres verify with sslmode=verify-full. Prisma's Rust engine treats verify-full as
-    // "prefer" (no checks); it verifies the chain and host name only with sslmode=require plus
-    // sslaccept=strict. libpq does NOT verify with require, so that form needs the explicit client "prisma".
-    if (params.sslmode === "verify-full") return params.sslaccept === undefined || params.sslaccept === "strict";
-    return prisma && params.sslmode === "require" && params.sslaccept === "strict";
+function keepsVerifiedTls(params: Record<string, string>, client: { mysql: boolean; prisma: boolean }): boolean {
+  if (!client.mysql) {
+    // Prisma's Rust engine (the Prisma 6 app, and the Prisma CLI of every version) treats verify-full as
+    // "prefer" and checks nothing; it verifies the chain and host name only with sslmode=require plus
+    // sslaccept=strict. libpq and node-postgres verify with verify-full, and libpq does NOT verify with
+    // require. So client "prisma" requires Prisma's form, and every other consumer requires verify-full.
+    if (client.prisma) return params.sslmode === "require" && params.sslaccept === "strict";
+    return params.sslmode === "verify-full" && (params.sslaccept === undefined || params.sslaccept === "strict");
   }
   const ssl = (() => {
     try {
