@@ -37,7 +37,11 @@ const HOST_PATTERN = /^[A-Za-z0-9][A-Za-z0-9.-]{1,253}$/;
 /** Admin user of a database: Supabase pooler users carry the project ref after a dot (postgres.<ref>). */
 const DB_USER = /^[A-Za-z0-9_][A-Za-z0-9_.@-]{0,62}$/;
 const DB_TTL = /^[1-9][0-9]{0,5}[smhd]$/;
-const DB_CREDENTIAL_FIELDS = ["kind", "engine", "database", "host", "port", "username", "admin", "ttl", "grants", "tls"];
+const DB_CREDENTIAL_FIELDS = ["kind", "engine", "database", "host", "port", "username", "admin", "ttl", "grants", "tls", "ca", "urlParams"];
+const DB_CA_PATH = /^(?=.{1,200}$)[A-Za-z0-9_][A-Za-z0-9_.-]*(?:\/[A-Za-z0-9_][A-Za-z0-9_.-]*)*$/;
+const URL_PARAM_KEY = /^[A-Za-z][A-Za-z0-9_.-]{0,63}$/;
+/** Printable ASCII without space, `&` and `#`, so a value cannot add a parameter or a fragment. */
+const URL_PARAM_VALUE = /^[\x21-\x7E]{0,256}$/;
 const LOCAL_HOSTS = ["localhost", "127.0.0.1"];
 /**
  * `https://host[:port]` with a lower-case DNS name or IPv4 host, no path; at most 96 characters so
@@ -477,6 +481,25 @@ function validateDbCredential(path: string, source: Json, issues: string[]): voi
     issues.push(`${path}.tls: must be "require" or "disable"`);
   } else if (source.tls === "disable" && !LOCAL_HOSTS.includes(String(source.host))) {
     issues.push(`${path}.tls: "disable" is only allowed for ${LOCAL_HOSTS.join(" or ")}`);
+  }
+  if (source.ca !== undefined) {
+    if (typeof source.ca !== "string" || !DB_CA_PATH.test(source.ca) || source.ca.split("/").some((part) => part === "." || part === "..")) {
+      issues.push(`${path}.ca: must be a relative path to a PEM file inside the project`);
+    } else if (source.tls === "disable") {
+      issues.push(`${path}.ca: is only valid with tls "require"`);
+    }
+  }
+  if (source.urlParams !== undefined) {
+    if (!isObject(source.urlParams)) {
+      issues.push(`${path}.urlParams: must be an object of string values`);
+    } else {
+      for (const [key, value] of Object.entries(source.urlParams)) {
+        if (!URL_PARAM_KEY.test(key)) issues.push(`${path}.urlParams.${key}: name must match ${URL_PARAM_KEY}`);
+        else if (typeof value !== "string" || !URL_PARAM_VALUE.test(value) || /[&#]/.test(value)) {
+          issues.push(`${path}.urlParams.${key}: must be printable ASCII without "&", "#" or spaces, at most 256 characters`);
+        }
+      }
+    }
   }
 }
 

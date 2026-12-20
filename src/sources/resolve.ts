@@ -68,23 +68,7 @@ async function resolveSource(name: string, source: SourceSpec, deps: SourceDeps)
     case "template":
       throw new SourceError("source_invalid", `${name}: a ${source.kind} source is resolved with createResolver`);
     case "dotenv": {
-      const read = deps.readFile ?? nodeReadFile;
-      const fullPath = resolvePath(deps.cwd, source.path);
-      const inside = relative(resolvePath(deps.cwd), fullPath);
-      if (inside === "" || inside.startsWith("..") || isAbsolute(inside)) {
-        throw new SourceError("source_invalid", `dotenv path for ${name} must stay inside the project`);
-      }
-      // Symlinks are resolved too: a .env link to ~/.aws/credentials stays outside the project.
-      const real = deps.realpath ?? nodeRealpath;
-      const realOrSelf = (path: string) => real(path).catch(() => path);
-      const realPath = await realOrSelf(fullPath);
-      const realInside = relative(await realOrSelf(resolvePath(deps.cwd)), realPath);
-      if (realInside === "" || realInside.startsWith("..") || isAbsolute(realInside)) {
-        throw new SourceError("source_invalid", `dotenv path for ${name} must stay inside the project`);
-      }
-      // Read the path that was checked, so a link swapped in between cannot redirect the read.
-      const file = await read(realPath).catch(() => null);
-      if (!file) throw new SourceError("source_missing", `dotenv file ${source.path} not readable`);
+      const file = await readProjectFile(source.path, `dotenv path for ${name}`, `dotenv file ${source.path}`, deps);
       const value = findDotenvValue(file.toString("utf8"), source.key ?? name);
       file.fill(0);
       if (value === null) throw new SourceError("source_missing", `key ${source.key ?? name} not found in ${source.path}`);
@@ -92,9 +76,44 @@ async function resolveSource(name: string, source: SourceSpec, deps: SourceDeps)
     }
     case "db-credential": {
       // The URL is the secret; it goes to the targets and is never printed.
-      return SecretBuffer.fromString((await resolveDBCredential(source, { keychain: deps.keychain, connect: deps.dbConnect, scope: name })).url);
+      const ca = source.ca ? await readCa(source.ca, name, deps) : undefined;
+      return SecretBuffer.fromString((await resolveDBCredential(source, { keychain: deps.keychain, connect: deps.dbConnect, scope: name, ca })).url);
     }
   }
+}
+
+/**
+ * Reads a file that must stay inside the project, symlinks resolved (a link to a file outside the
+ * project is refused). Errors name the path, never the contents.
+ */
+async function readProjectFile(path: string, pathLabel: string, fileLabel: string, deps: SourceDeps): Promise<Buffer> {
+  const read = deps.readFile ?? nodeReadFile;
+  const fullPath = resolvePath(deps.cwd, path);
+  const inside = relative(resolvePath(deps.cwd), fullPath);
+  if (inside === "" || inside.startsWith("..") || isAbsolute(inside)) {
+    throw new SourceError("source_invalid", `${pathLabel} must stay inside the project`);
+  }
+  const real = deps.realpath ?? nodeRealpath;
+  const realOrSelf = (p: string) => real(p).catch(() => p);
+  const realPath = await realOrSelf(fullPath);
+  const realInside = relative(await realOrSelf(resolvePath(deps.cwd)), realPath);
+  if (realInside === "" || realInside.startsWith("..") || isAbsolute(realInside)) {
+    throw new SourceError("source_invalid", `${pathLabel} must stay inside the project`);
+  }
+  // Read the path that was checked, so a link swapped in between cannot redirect the read.
+  const file = await read(realPath).catch(() => null);
+  if (!file) throw new SourceError("source_missing", `${fileLabel} not readable`);
+  return file;
+}
+
+/** The PEM CA bundle of a db-credential source; the errors never quote the file. */
+async function readCa(path: string, name: string, deps: SourceDeps): Promise<string> {
+  const file = await readProjectFile(path, `db-credential ca path for ${name}`, `db-credential ca file ${path}`, deps);
+  const pem = file.toString("utf8");
+  if (!pem.includes("-----BEGIN CERTIFICATE-----")) {
+    throw new SourceError("source_invalid", `db-credential ca file ${path} for ${name} holds no PEM certificate`);
+  }
+  return pem;
 }
 
 /** Resolves policy variables at most once each; derived values read their dependencies from the cache. */

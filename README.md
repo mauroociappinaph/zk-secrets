@@ -230,6 +230,8 @@ Rules: Vercel sensitive variables cannot target `development`; a Vercel 401 or 4
 | `ttl` | no | `90s`, `30m`, `1h`, `1d` (default `1h`) |
 | `grants` | no | `"read"` (default): `SELECT`; `"write"`: `SELECT, INSERT, UPDATE, DELETE`, the same on both engines |
 | `tls` | no | `"require"` (default): TLS with certificate and host name verification; `"disable"`: only for `localhost` or `127.0.0.1` |
+| `ca` | no | relative path to a PEM CA bundle inside the project (same containment rules as `dotenv` paths, symlinks resolved); the admin connection trusts it and still verifies the host name. Only valid with `tls: "require"` |
+| `urlParams` | no | object of string → string: the query parameters of the delivered URL, replacing the default TLS ones. Keys match `^[A-Za-z][A-Za-z0-9_.-]{0,63}$`; values are printable ASCII without `&`, `#` or spaces, at most 256 characters, and are percent-encoded |
 
 On every `apply` zks reads the admin password from the Keychain, drops the zks users of that database whose TTL passed, creates a new user `zks_<database>_<12 hex>` and writes its **connection URL** to the targets (`postgresql://…?sslmode=verify-full` or `mysql://…?ssl-mode=VERIFY_IDENTITY`). Neither the SQL nor any password is printed.
 
@@ -237,7 +239,16 @@ On every `apply` zks reads the admin password from the Keychain, drops the zks u
 - **MySQL** has no time-based account expiry, so zks first schedules a one-shot event (on the server's clock) that drops the user and ends its open sessions at the TTL, then creates the user (`DROP USER` alone would leave a pooled connection working). It needs `event_scheduler=ON`; when it is off zks refuses to create the user (`db_expiry_unavailable`) instead of leaving a credential that never expires. `GRANT` escapes `_` and `%`, so `app_x` never grants `appyx`.
 - `zks db-credential sweep NAME` drops the expired users of variable `NAME` now and ends their open sessions (on MySQL also the sessions of this variable's users whose account the expiry event already dropped; best effort, needs `CONNECTION_ADMIN`); `--all` revokes every one, expired or not, after a dialog. Users that could not be dropped are listed in `failed` and the command exits 1. Every sweep is audited (3.2.0): one `revoke` record per dropped user (`applied`) and per failed user (`failed`, with the driver's error code), and a `denied` record when the `--all` dialog is refused; `target` is `<engine>:<database>@<host>`, `environment` is `all` or `expired`, `providerVersion` names the user (`user=zks_…`, a generated name, not a secret) except on the `denied` record, and no record holds a password or URL. The housekeeping sweep inside `apply` is not audited: it is not a human action.
 - User names are `zks_<first 8 letters of the database><6-hex tag of the exact database name and the variable>_<12 hex>`, so a sweep only ever matches the users of that variable on that exact database. Through Supabase's pooler (`*.pooler.supabase.com`) the URL carries the `.<ref>` suffix of the admin user, which the pooler needs to route the login.
-- TLS verifies the certificate against Node's CA store and the host name (`verifyIdentity` on MySQL). Databases behind a provider-private CA need that CA in Node's store until a per-source CA option exists.
+- TLS verifies the certificate against Node's CA store and the host name (`verifyIdentity` on MySQL). A database behind a provider-private CA (Supabase direct connections, RDS, Cloud SQL) needs `ca`: its PEM file is added to the trusted roots of zks's own admin connection, and a certificate for another host name is still refused. A missing, unreadable or outside-the-project file is an error that never prints its contents.
+- `urlParams` only shapes the **delivered URL**, for the client that will use it. It does not change how zks itself connects (that is `tls` and `ca`). Without it the URL carries `sslmode=verify-full` (PostgreSQL) or `ssl-mode=VERIFY_IDENTITY` (MySQL), which Node MySQL clients ignore. Recipes:
+
+| Client | `urlParams` |
+|---|---|
+| libpq ≥ 16 (`psql`, `psycopg`, most non-Node drivers) with a public or system-trusted CA | `{ "sslmode": "verify-full", "sslrootcert": "system" }` |
+| node-postgres (`pg`) | none needed: the default `sslmode=verify-full` is right (a private CA still goes in Node's `NODE_EXTRA_CA_CERTS` or the client's `ssl.ca`) |
+| Prisma (MySQL) | `{ "sslaccept": "strict" }` |
+| mysql2 | `{ "ssl": "{\"rejectUnauthorized\":true}" }` (mysql2 parses the value as JSON into its TLS options) |
+
 
 ```json
 "DATABASE_URL": { "sensitive": true, "source": { "kind": "db-credential", "engine": "postgres", "database": "myapp", "host": "db.internal", "username": "postgres", "admin": { "service": "myapp-db", "account": "postgres" }, "ttl": "1h" }, "targets": ["vercel-prod", "aws-ssm-prod"] }

@@ -18,9 +18,9 @@ import {
   type DbConnectOptions,
   type DbCredentialSource,
 } from "../src/sources/db-credential.ts";
-import { SourceError } from "../src/sources/resolve.ts";
+import { SourceError, resolveValue } from "../src/sources/resolve.ts";
 import { run } from "../src/run.ts";
-import { auditBytes, fakeKeychain, harness, parse } from "./helpers.ts";
+import { TEST_TOOLS, auditBytes, fakeExec, fakeHuman, fakeKeychain, harness, parse } from "./helpers.ts";
 
 const ADMIN_PASSWORD = "admin-pw-CANARY-7731";
 const NOW = Date.parse("2026-12-20T12:00:00.000Z");
@@ -448,6 +448,32 @@ describe("S9: policy validation", () => {
     assert.deepEqual(await issues({ admin: { service: "s", account: "a", password: "x" } }), [`${at}.admin.password: unknown field`]);
   });
 
+  test("S1: ca is a relative path inside the project and needs tls require", async () => {
+    assert.deepEqual(await issues({ ca: "certs/prod-ca.pem" }), []);
+    assert.deepEqual(await issues({ ca: "certs/ca.pem", tls: "require" }), []);
+    assert.deepEqual(await issues({ host: "localhost", tls: "disable", ca: "ca.pem" }), [`${at}.ca: is only valid with tls "require"`]);
+    for (const ca of ["../ca.pem", "/etc/ssl/ca.pem", "a/../../ca.pem", "~/ca.pem", "a b.pem", "", "./ca.pem", 5]) {
+      assert.deepEqual(await issues({ ca }), [`${at}.ca: must be a relative path to a PEM file inside the project`], String(ca));
+    }
+  });
+
+  test("S1: urlParams keys and values are validated", async () => {
+    assert.deepEqual(await issues({ urlParams: { sslmode: "verify-full", sslrootcert: "system", ssl: '{"rejectUnauthorized":true}' } }), []);
+    assert.deepEqual(await issues({ urlParams: {} }), []);
+    assert.deepEqual(await issues({ urlParams: "sslmode=x" }), [`${at}.urlParams: must be an object of string values`]);
+    for (const key of ["1ssl", "ssl mode", "ssl=1", "", "a".repeat(65)]) {
+      assert.deepEqual(await issues({ urlParams: { [key]: "x" } }), [`${at}.urlParams.${key}: name must match /^[A-Za-z][A-Za-z0-9_.-]{0,63}$/`], key);
+    }
+    const bad = ["a&b", "a#b", "a b", "a\nb", "caf\u00e9", "x".repeat(257), 5, null];
+    for (const value of bad) {
+      assert.deepEqual(
+        await issues({ urlParams: { k: value } }),
+        [`${at}.urlParams.k: must be printable ASCII without "&", "#" or spaces, at most 256 characters`],
+        String(value),
+      );
+    }
+  });
+
   test("plan describes the source without connecting or reading the Keychain", async () => {
     const h = harness({ policy: policy({ port: 6543 }) });
     let connected = false;
@@ -777,4 +803,86 @@ test("S4: MySQL integration: a session of the delivered credential is closed aft
     await conn.end().catch(() => undefined);
     await sweepDbCredentials(source, { keychain }, true);
   }
+});
+
+test("S1: urlParams replace the default TLS parameters and are percent-encoded", () => {
+  assert.equal(
+    connectionUrl("postgres", "db.example.com", 5432, "app", "u", "p", "require", { sslmode: "verify-full", sslrootcert: "system" }),
+    "postgresql://u:p@db.example.com:5432/app?sslmode=verify-full&sslrootcert=system",
+  );
+  assert.equal(
+    connectionUrl("mysql", "db.example.com", 3306, "app", "u", "p", "require", { sslaccept: "strict" }),
+    "mysql://u:p@db.example.com:3306/app?sslaccept=strict",
+  );
+  assert.equal(connectionUrl("mysql", "h", 3306, "app", "u", "p", "require", { ssl: '{"a":1}' }), "mysql://u:p@h:3306/app?ssl=%7B%22a%22%3A1%7D");
+  assert.equal(connectionUrl("postgres", "h", 5432, "app", "u", "p", "require", {}), "postgresql://u:p@h:5432/app");
+  // Without urlParams the defaults are unchanged.
+  assert.equal(connectionUrl("postgres", "h", 5432, "app", "u", "p", "require"), "postgresql://u:p@h:5432/app?sslmode=verify-full");
+  assert.equal(connectionUrl("mysql", "h", 3306, "app", "u", "p", "require"), "mysql://u:p@h:3306/app?ssl-mode=VERIFY_IDENTITY");
+});
+
+test("S1: the ca reaches the driver options and only the delivered URL carries urlParams", () => {
+  assert.deepEqual(pgTlsOptions("db.example.com", "require", "PEM"), { ssl: { rejectUnauthorized: true, servername: "db.example.com", ca: "PEM" } });
+  assert.deepEqual(pgTlsOptions("10.0.0.5", "require", "PEM"), { ssl: { rejectUnauthorized: true, ca: "PEM" } });
+  assert.deepEqual(mysqlTlsOptions("require", "PEM"), { ssl: { rejectUnauthorized: true, verifyIdentity: true, ca: "PEM" } });
+});
+
+test("S1: resolveDBCredential passes the ca to the admin connection and urlParams to the URL", async () => {
+  const db = fakeDb();
+  const source = pgSource({ urlParams: { sslmode: "verify-full", sslrootcert: "system" } });
+  const result = await resolveDBCredential(source, { ...deps(db), ca: "PEM-TEXT" });
+  assert.equal(db.connects[0]!.ca, "PEM-TEXT");
+  assert.match(result.url, /\?sslmode=verify-full&sslrootcert=system$/);
+  const plain = fakeDb();
+  await resolveDBCredential(pgSource(), deps(plain));
+  assert.equal("ca" in plain.connects[0]!, false);
+});
+
+describe("S1: the resolver reads the ca like a dotenv path", () => {
+  const PEM = "-----BEGIN CERTIFICATE-----\nQUJD\n-----END CERTIFICATE-----\n";
+  const base = (over: Record<string, unknown> = {}) => ({
+    exec: fakeExec().exec,
+    tools: TEST_TOOLS,
+    keychain: fakeKeychain({ "db-admin/app": ADMIN_PASSWORD }).keychain,
+    human: fakeHuman().human,
+    cwd: "/w/project",
+    ...over,
+  });
+  const spec = (ca: string) => ({ sensitive: true, targets: [], source: pgSource({ ca }) });
+
+  test("a ca inside the project is read and handed to the admin connection", async () => {
+    const db = fakeDb();
+    const reads: string[] = [];
+    const deps = base({
+      dbConnect: db.connect,
+      realpath: async (p: string) => p,
+      readFile: async (p: string) => {
+        reads.push(p);
+        return Buffer.from(PEM);
+      },
+    });
+    (await resolveValue("DATABASE_URL", spec("certs/ca.pem"), deps)).dispose();
+    assert.deepEqual(reads, ["/w/project/certs/ca.pem"]);
+    assert.equal(db.connects[0]!.ca, PEM);
+  });
+
+  test("a ca outside the project, through a link, missing or not a certificate is a SourceError that never quotes the file", async () => {
+    const reject = async (path: string, over: Record<string, unknown>, code: string, message: string) => {
+      await assert.rejects(resolveValue("DATABASE_URL", spec(path), base({ dbConnect: fakeDb().connect, ...over })), (error: unknown) => {
+        assert.ok(error instanceof SourceError);
+        assert.equal(error.code, code);
+        assert.equal(error.message, message);
+        return true;
+      });
+    };
+    await reject("../other/ca.pem", { readFile: async () => Buffer.from(PEM) }, "source_invalid", "db-credential ca path for DATABASE_URL must stay inside the project");
+    await reject(
+      "ca.pem",
+      { realpath: async (p: string) => (p.endsWith("ca.pem") ? "/etc/ssl/ca.pem" : p), readFile: async () => Buffer.from(PEM) },
+      "source_invalid",
+      "db-credential ca path for DATABASE_URL must stay inside the project",
+    );
+    await reject("ca.pem", { readFile: async () => { throw new Error("ENOENT SECRET-CONTENT"); } }, "source_missing", "db-credential ca file ca.pem not readable");
+    await reject("ca.pem", { readFile: async () => Buffer.from("TOP-SECRET-NOT-A-CERT") }, "source_invalid", "db-credential ca file ca.pem for DATABASE_URL holds no PEM certificate");
+  });
 });

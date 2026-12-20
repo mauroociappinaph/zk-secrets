@@ -28,6 +28,8 @@ export interface DbConnectOptions {
   user: string;
   password: string;
   tls: "require" | "disable";
+  /** PEM CA bundle the admin connection trusts besides Node's store (tls "require" only). */
+  ca?: string;
 }
 
 export type DbConnect = (options: DbConnectOptions) => Promise<DbClient>;
@@ -38,6 +40,8 @@ export interface DbCredentialDeps {
   now?: () => number;
   /** The policy variable the credential belongs to: sweeps never touch another variable's users. */
   scope?: string;
+  /** PEM contents of `source.ca`, read by the resolver (inside the project); never read from disk here. */
+  ca?: string;
 }
 
 export const DEFAULT_TTL = "1h";
@@ -197,24 +201,37 @@ export function mysqlDropSql(database: string, user: string): string[] {
 }
 
 /** The connection URL delivered to the targets. */
-export function connectionUrl(engine: DbEngine, host: string, port: number, database: string, user: string, password: string, tls: "require" | "disable"): string {
+export function connectionUrl(
+  engine: DbEngine,
+  host: string,
+  port: number,
+  database: string,
+  user: string,
+  password: string,
+  tls: "require" | "disable",
+  urlParams?: Record<string, string>,
+): string {
   const auth = `${encodeURIComponent(user)}:${encodeURIComponent(password)}`;
   const at = `${host.includes(":") ? `[${host}]` : host}:${port}/${encodeURIComponent(database)}`;
+  if (urlParams) {
+    const query = Object.entries(urlParams).map(([k, v]) => `${k}=${encodeURIComponent(v)}`).join("&");
+    return `${engine === "mysql" ? "mysql" : "postgresql"}://${auth}@${at}${query ? `?${query}` : ""}`;
+  }
   if (engine === "mysql") return `mysql://${auth}@${at}${tls === "require" ? "?ssl-mode=VERIFY_IDENTITY" : ""}`;
   return `postgresql://${auth}@${at}?sslmode=${tls === "require" ? "verify-full" : "disable"}`;
 }
 
 /** mysql2 checks the host name only with verifyIdentity; rejectUnauthorized alone accepts any trusted certificate. */
-export function mysqlTlsOptions(tls: "require" | "disable"): Record<string, unknown> {
+export function mysqlTlsOptions(tls: "require" | "disable", ca?: string): Record<string, unknown> {
   // Without TLS, MySQL 8's caching_sha2_password sends the password RSA-encrypted with a key the
   // server hands over; that is only acceptable because tls "disable" is limited to localhost.
-  return tls === "require" ? { ssl: { rejectUnauthorized: true, verifyIdentity: true } } : { allowPublicKeyRetrieval: true };
+  return tls === "require" ? { ssl: { rejectUnauthorized: true, verifyIdentity: true, ...(ca ? { ca } : {}) } } : { allowPublicKeyRetrieval: true };
 }
 
 /** pg verifies the host name by default; SNI (servername) is only valid for a DNS name. */
-export function pgTlsOptions(host: string, tls: "require" | "disable"): { ssl: false | Record<string, unknown> } {
+export function pgTlsOptions(host: string, tls: "require" | "disable", ca?: string): { ssl: false | Record<string, unknown> } {
   if (tls === "disable") return { ssl: false };
-  return { ssl: isIP(host) ? { rejectUnauthorized: true } : { rejectUnauthorized: true, servername: host } };
+  return { ssl: { rejectUnauthorized: true, ...(isIP(host) ? {} : { servername: host }), ...(ca ? { ca } : {}) } };
 }
 
 /** Connects with the pg or mysql2 driver. TLS verifies the certificate and the host name. */
@@ -228,7 +245,7 @@ export const defaultConnect: DbConnect = async (options) => {
       user: options.user,
       password: options.password,
       multipleStatements: false,
-      ...mysqlTlsOptions(options.tls),
+      ...mysqlTlsOptions(options.tls, options.ca),
     });
     return {
       async query(sql) {
@@ -245,7 +262,7 @@ export const defaultConnect: DbConnect = async (options) => {
     database: options.database,
     user: options.user,
     password: options.password,
-    ...pgTlsOptions(options.host, options.tls),
+    ...pgTlsOptions(options.host, options.tls, options.ca),
   });
   await client.connect();
   return {
@@ -275,6 +292,7 @@ async function connectAdmin(source: DbCredentialSource, deps: DbCredentialDeps):
       user: source.username,
       password: secret.reveal(),
       tls: source.tls ?? "require",
+      ...(deps.ca ? { ca: deps.ca } : {}),
     });
   } finally {
     secret.dispose();
@@ -439,7 +457,7 @@ export async function resolveDBCredential(source: DbCredentialSource, deps: DbCr
       await runAll(client, sql.grants);
     }
     const port = source.port ?? (engine === "mysql" ? 3306 : 5432);
-    return { username: user, url: connectionUrl(engine, source.host, port, source.database, loginName(source, user), password, tls), ttlMs, expiresAt };
+    return { username: user, url: connectionUrl(engine, source.host, port, source.database, loginName(source, user), password, tls, source.urlParams), ttlMs, expiresAt };
   } catch (error) {
     if (created && client) await dropQuietly(client, engine === "postgres" ? postgresDropSql(user) : mysqlDropSql(source.database, user));
     throw safeFailure(source.database, "creating the credential", error);
