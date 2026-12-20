@@ -40,6 +40,10 @@ const DB_USER = /^[A-Za-z0-9_][A-Za-z0-9_.@-]{0,62}$/;
 const DB_TTL = /^[1-9][0-9]{0,5}[smhd]$/;
 const DB_CREDENTIAL_FIELDS = ["kind", "engine", "database", "host", "port", "username", "admin", "ttl", "grants", "tls", "ca", "urlParams"];
 const DB_CA_PATH = /^(?=.{1,200}$)[A-Za-z0-9_][A-Za-z0-9_.-]*(?:\/[A-Za-z0-9_][A-Za-z0-9_.-]*)*$/;
+/** urlParams keys that would redirect the connection or carry credentials or server settings (any case). */
+const URL_PARAM_IDENTITY = ["host", "hostaddr", "port", "user", "username", "password", "dbname", "database", "passfile", "service", "options"];
+/** TLS keys clients read case-sensitively: only these exact lower-case spellings are meaningful. */
+const URL_PARAM_TLS = ["sslmode", "ssl-mode", "ssl", "sslaccept"];
 const URL_PARAM_KEY = /^[A-Za-z][A-Za-z0-9_.-]{0,63}$/;
 /** Printable ASCII without space, `&` and `#`, so a value cannot add a parameter or a fragment. */
 const URL_PARAM_VALUE = /^[\x21-\x7E]{0,256}$/;
@@ -498,11 +502,17 @@ function validateDbCredential(path: string, source: Json, issues: string[]): voi
       issues.push(`${path}.urlParams: must be an object of string values`);
     } else {
       const before = issues.length;
+      const seen = new Map<string, string>();
       for (const [key, value] of Object.entries(source.urlParams)) {
+        const lower = key.toLowerCase();
         if (!URL_PARAM_KEY.test(key)) issues.push(`${path}.urlParams.${key}: name must match ${URL_PARAM_KEY}`);
+        else if (URL_PARAM_IDENTITY.includes(lower)) issues.push(`${path}.urlParams.${key}: would change the connection target or credentials; not allowed`);
+        else if (URL_PARAM_TLS.includes(lower) && !URL_PARAM_TLS.includes(key)) issues.push(`${path}.urlParams.${key}: use the exact lower-case name "${lower}"`);
+        else if (seen.has(lower)) issues.push(`${path}.urlParams.${key}: differs only in case from "${seen.get(lower)}"; use one`);
         else if (typeof value !== "string" || !URL_PARAM_VALUE.test(value) || /[&#]/.test(value)) {
           issues.push(`${path}.urlParams.${key}: must be printable ASCII without "&", "#" or spaces, at most 256 characters`);
         }
+        if (!seen.has(lower)) seen.set(lower, key);
       }
       if (issues.length === before && source.tls !== "disable" && !keepsVerifiedTls(source.engine === "mysql", source.urlParams as Record<string, string>)) {
         issues.push(
@@ -714,15 +724,26 @@ export function describeSource(source: SourceSpec | undefined, cwd: string): str
   }
 }
 
-/** With tls "require", the delivered URL must still ask its client for a verified (certificate and host name) TLS connection. */
+/**
+ * With tls "require", the delivered URL must ask its client for verified TLS (certificate and host
+ * name): every TLS key present must verify, and at least one must be present. Keys are exact (the
+ * caller already refused case variants).
+ */
 function keepsVerifiedTls(mysql: boolean, params: Record<string, string>): boolean {
-  const get = (name: string) => Object.entries(params).find(([key]) => key.toLowerCase() === name)?.[1];
-  if (!mysql) return get("sslmode") === "verify-full";
-  if (get("ssl-mode")?.toUpperCase() === "VERIFY_IDENTITY" || get("sslaccept") === "strict") return true;
-  try {
-    const ssl: unknown = JSON.parse(get("ssl") ?? "null");
-    return isObject(ssl) && ssl.rejectUnauthorized === true && ssl.verifyIdentity === true;
-  } catch {
-    return false;
-  }
+  if (!mysql) return params.sslmode === "verify-full";
+  const ssl = (() => {
+    try {
+      const parsed: unknown = JSON.parse(params.ssl ?? "null");
+      return isObject(parsed) && parsed.rejectUnauthorized === true && parsed.verifyIdentity === true;
+    } catch {
+      return false;
+    }
+  })();
+  const checks: Array<[string, boolean]> = [
+    ["ssl-mode", params["ssl-mode"]?.toUpperCase() === "VERIFY_IDENTITY"],
+    ["sslaccept", params.sslaccept === "strict"],
+    ["ssl", ssl],
+  ];
+  const present = checks.filter(([key]) => Object.hasOwn(params, key));
+  return present.length > 0 && present.every(([, ok]) => ok);
 }

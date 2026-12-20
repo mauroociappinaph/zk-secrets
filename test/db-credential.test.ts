@@ -486,7 +486,7 @@ describe("S9: policy validation", () => {
     assert.deepEqual(await issues({ engine: "postgres", host: "10.0.0.5" }), []);
   });
 
-  test("A5: with tls require, urlParams must keep verified TLS", async () => {
+  test("A5: with tls require, every TLS key in urlParams must verify, and one must be present", async () => {
     const keep = (engine: "postgres" | "mysql") =>
       engine === "postgres"
         ? `${at}.urlParams: must keep verified TLS: sslmode=verify-full`
@@ -494,17 +494,41 @@ describe("S9: policy validation", () => {
     for (const urlParams of [{}, { sslmode: "verify-ca" }, { sslmode: "no-verify" }, { sslmode: "require" }, { sslmode: "disable" }, { application_name: "x" }, { sslrootcert: "system" }]) {
       assert.deepEqual(await issues({ urlParams }), [keep("postgres")], JSON.stringify(urlParams));
     }
+    const verified = { "ssl-mode": "VERIFY_IDENTITY", sslaccept: "strict", ssl: '{"rejectUnauthorized":true,"verifyIdentity":true}' };
     for (const urlParams of [{}, { "ssl-mode": "REQUIRED" }, { "ssl-mode": "PREFERRED" }, { sslaccept: "accept_invalid_certs" }, { ssl: "false" }, { ssl: '{"rejectUnauthorized":true}' },
-      { ssl: '{"rejectUnauthorized":true,"verifyIdentity":false}' }, { connection_limit: "5" }]) {
+      { ssl: '{"rejectUnauthorized":true,"verifyIdentity":false}' }, { connection_limit: "5" },
+      // One verifying key does not excuse a conflicting one.
+      { "ssl-mode": "VERIFY_IDENTITY", ssl: "false" }, { sslaccept: "strict", "ssl-mode": "DISABLED" }, { ...verified, sslaccept: "accept_invalid_certs" }, { ...verified, ssl: "{}" }]) {
       assert.deepEqual(await issues({ engine: "mysql", host: "db.example.com", urlParams }), [keep("mysql")], JSON.stringify(urlParams));
     }
     // Other keys are fine next to the TLS one.
     assert.deepEqual(await issues({ urlParams: { sslmode: "verify-full", sslrootcert: "system", pgbouncer: "true", application_name: "app" } }), []);
-    for (const urlParams of [{ "ssl-mode": "VERIFY_IDENTITY" }, { sslaccept: "strict", connection_limit: "5" }, { ssl: '{"rejectUnauthorized":true,"verifyIdentity":true}' }]) {
+    for (const urlParams of [{ "ssl-mode": "VERIFY_IDENTITY" }, { sslaccept: "strict", connection_limit: "5" }, { ssl: '{"rejectUnauthorized":true,"verifyIdentity":true}' }, verified]) {
       assert.deepEqual(await issues({ engine: "mysql", host: "db.example.com", urlParams }), [], JSON.stringify(urlParams));
     }
     // tls disable (localhost only) is the operator's explicit choice.
     assert.deepEqual(await issues({ host: "localhost", tls: "disable", urlParams: { sslmode: "disable" } }), []);
+  });
+
+  test("R1-001: urlParams cannot override the connection identity, whatever the case", async () => {
+    for (const key of ["host", "hostaddr", "port", "user", "username", "password", "dbname", "database", "passfile", "service", "options", "HOST", "Password", "Options"]) {
+      assert.deepEqual(
+        await issues({ urlParams: { sslmode: "verify-full", [key]: "x" } }),
+        [`${at}.urlParams.${key}: would change the connection target or credentials; not allowed`],
+        key,
+      );
+    }
+  });
+
+  test("R1-002: TLS keys must use the exact lower-case name, and keys differing only in case are refused", async () => {
+    for (const [key, exact] of [["SSLMODE", "sslmode"], ["sslMode", "sslmode"], ["SSL", "ssl"], ["Ssl-Mode", "ssl-mode"], ["sslAccept", "sslaccept"]] as const) {
+      assert.deepEqual(
+        await issues({ urlParams: { sslmode: "verify-full", [key]: "x" } }),
+        [`${at}.urlParams.${key}: use the exact lower-case name "${exact}"`],
+        key,
+      );
+    }
+    assert.deepEqual(await issues({ urlParams: { sslmode: "verify-full", Foo: "1", foo: "2" } }), [`${at}.urlParams.foo: differs only in case from "Foo"; use one`]);
   });
 
   test("plan describes the source without connecting or reading the Keychain", async () => {
@@ -971,10 +995,10 @@ describe("A2/A3: project files are read as bounded regular files", () => {
   const caSpec = { sensitive: true, targets: [], source: pgSource({ ca: "ca.pem" }) };
   const dir = () => mkdtempSync(join(tmpdir(), "zks-ca-"));
 
-  test("a FIFO as ca is refused instead of blocking", { timeout: 10_000 }, async () => {
+  test("a FIFO as ca is refused instead of blocking", { timeout: 10_000 }, async (t) => {
     const d = dir();
     try {
-      assert.equal(spawnSync("mkfifo", [join(d, "ca.pem")]).status, 0);
+      if (spawnSync("mkfifo", [join(d, "ca.pem")]).status !== 0) return t.skip("mkfifo is not available");
       await assert.rejects(resolveValue("DATABASE_URL", caSpec, real(d)), (e: unknown) => e instanceof SourceError && e.message === "db-credential ca file ca.pem is not a regular file");
     } finally {
       rmSync(d, { recursive: true, force: true });

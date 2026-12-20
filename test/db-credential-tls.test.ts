@@ -5,14 +5,14 @@ import { createRequire } from "node:module";
 import net from "node:net";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { after, before, describe, test } from "node:test";
+import { after, describe, test } from "node:test";
 import tls from "node:tls";
 import { connectionUrl, defaultConnect, type DbConnectOptions } from "../src/sources/db-credential.ts";
 
 /** Real TLS handshakes with the actual pg and mysql2 drivers against in-process fake servers. */
 
 const hasOpenssl = spawnSync("openssl", ["version"], { encoding: "utf8" }).status === 0;
-const SKIP = hasOpenssl ? false : "openssl CLI is not available, so no test certificates can be generated";
+let SKIP: string | false = hasOpenssl ? false : "openssl CLI is not available, so no test certificates can be generated";
 const TIMEOUT = 20_000;
 
 interface Pki {
@@ -169,13 +169,20 @@ async function connectWithUrl(url: string, ca: string): Promise<unknown> {
   );
 }
 
+// Generated once; an openssl that cannot (for example one without -addext) skips the suite with the reason.
+let generated: Pki | undefined;
+if (!SKIP) {
+  try {
+    generated = makePki();
+  } catch (error) {
+    SKIP = `test certificates could not be generated: ${(error as Error).message.split("\n")[0]}`;
+  }
+}
+
 describe("S3: TLS handshakes with the real drivers", { skip: SKIP }, () => {
-  let pki: Pki;
-  before(() => {
-    pki = makePki();
-  });
+  const pki = generated as Pki;
   after(() => {
-    if (pki) rmSync(pki.dir, { recursive: true, force: true });
+    if (generated) rmSync(generated.dir, { recursive: true, force: true });
   });
 
   for (const engine of ["postgres", "mysql"] as const) {
