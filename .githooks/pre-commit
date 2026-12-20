@@ -7,11 +7,11 @@ echo "pre-commit: typecheck"
 npm run --silent typecheck
 echo "pre-commit: tests"
 log="$(mktemp)"
+trap 'rm -f "$log"' EXIT INT TERM
 if ! npm test --silent >"$log" 2>&1; then
   grep -E '^not ok|^# (tests|pass|fail)' "$log" || tail -40 "$log"
-  rm -f "$log"
   echo "pre-commit: tests failed; the commit was blocked"
   exit 1
 fi
-grep -E '^# (pass|fail)' "$log"
-rm -f "$log"
+# The summary is informational: its absence never blocks a passing commit.
+grep -E '^# (pass|fail)' "$log" || true
