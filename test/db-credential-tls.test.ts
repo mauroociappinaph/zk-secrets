@@ -158,6 +158,17 @@ const message = (error: unknown): string => `${(error as { code?: string })?.cod
 const hostMismatch = (error: unknown): boolean => /ERR_TLS_CERT_ALTNAME_INVALID|Hostname\/IP does not match/i.test(message(error));
 const untrustedIssuer = (error: unknown): boolean => /UNABLE_TO_VERIFY|SELF_SIGNED|self.signed|unable to verify/i.test(message(error));
 
+/** What mysql2 does with a delivered URL, with the test CA added (the client's own trust config). */
+async function connectWithUrl(url: string, ca: string): Promise<unknown> {
+  const { ConnectionConfig } = createRequire(import.meta.url)("mysql2") as { ConnectionConfig: { parseUrl(url: string): { ssl?: Record<string, unknown> } } };
+  const options = ConnectionConfig.parseUrl(url);
+  const mysql = await import("mysql2/promise");
+  return mysql.createConnection({ ...options, ssl: { ...options.ssl, ca }, connectTimeout: 10_000 } as never).then(
+    (c) => c,
+    (error: unknown) => error,
+  );
+}
+
 describe("S3: TLS handshakes with the real drivers", { skip: SKIP }, () => {
   let pki: Pki;
   before(() => {
@@ -212,17 +223,43 @@ describe("S3: TLS handshakes with the real drivers", { skip: SKIP }, () => {
       }
     });
   }
+
+  const recipe = { ssl: '{"rejectUnauthorized":true,"verifyIdentity":true}' };
+
+  test("B2: the documented mysql2 URL refuses a certificate for another host name", { timeout: TIMEOUT }, async () => {
+    const server = await fakeServer(pki.wrong, mysqlProtocol);
+    try {
+      const result = await connectWithUrl(connectionUrl("mysql", "localhost", server.port, "app", "u", "p", "require", recipe), pki.ca);
+      assert.ok(result instanceof Error, "the connection is refused");
+      assert.ok(hostMismatch(result), `expected a host-name mismatch, got: ${message(result)}`);
+      assert.equal(await server.outcome, false);
+    } finally {
+      await server.close();
+    }
+  });
+
+  test("B2: the documented mysql2 URL completes the handshake for the matching certificate", { timeout: TIMEOUT }, async () => {
+    const server = await fakeServer(pki.good, mysqlProtocol);
+    try {
+      const result = await connectWithUrl(connectionUrl("mysql", "localhost", server.port, "app", "u", "p", "require", recipe), pki.ca);
+      assert.equal(await server.outcome, true);
+      assert.ok(result instanceof Error && !hostMismatch(result) && !untrustedIssuer(result), `unexpected: ${message(result)}`);
+    } finally {
+      await server.close();
+    }
+  });
 });
 
 test("S6: mysql2 parses the documented urlParams URL into TLS options", () => {
   const { ConnectionConfig } = createRequire(import.meta.url)("mysql2") as {
     ConnectionConfig: { new (options: unknown): { ssl: { rejectUnauthorized?: boolean } | false }; parseUrl(url: string): unknown };
   };
-  const url = connectionUrl("mysql", "db.example.com", 3306, "app", "u", "p", "require", { ssl: '{"rejectUnauthorized":true}' });
-  assert.equal(url, "mysql://u:p@db.example.com:3306/app?ssl=%7B%22rejectUnauthorized%22%3Atrue%7D");
+  const url = connectionUrl("mysql", "db.example.com", 3306, "app", "u", "p", "require", { ssl: '{"rejectUnauthorized":true,"verifyIdentity":true}' });
+  assert.equal(url, "mysql://u:p@db.example.com:3306/app?ssl=%7B%22rejectUnauthorized%22%3Atrue%2C%22verifyIdentity%22%3Atrue%7D");
   const config = new ConnectionConfig(ConnectionConfig.parseUrl(url));
   assert.ok(config.ssl && typeof config.ssl === "object", "ssl is an options object");
   assert.equal(config.ssl.rejectUnauthorized, true);
+  assert.equal((config.ssl as { verifyIdentity?: boolean }).verifyIdentity, true);
   // The default ssl-mode parameter is the one Node clients ignore.
   const ignored = new ConnectionConfig(ConnectionConfig.parseUrl(connectionUrl("mysql", "db.example.com", 3306, "app", "u", "p", "require")));
   assert.equal(ignored.ssl, false);

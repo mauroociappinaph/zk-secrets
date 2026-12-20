@@ -1,4 +1,7 @@
 import assert from "node:assert/strict";
+import { spawnSync } from "node:child_process";
+import { mkdtempSync, realpathSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { readFile } from "node:fs/promises";
 import { test, describe } from "node:test";
@@ -459,7 +462,7 @@ describe("S9: policy validation", () => {
 
   test("S1: urlParams keys and values are validated", async () => {
     assert.deepEqual(await issues({ urlParams: { sslmode: "verify-full", sslrootcert: "system", ssl: '{"rejectUnauthorized":true}' } }), []);
-    assert.deepEqual(await issues({ urlParams: {} }), []);
+    assert.deepEqual(await issues({ urlParams: { sslmode: "verify-ca" } }), []);
     assert.deepEqual(await issues({ urlParams: "sslmode=x" }), [`${at}.urlParams: must be an object of string values`]);
     for (const key of ["1ssl", "ssl mode", "ssl=1", "", "a".repeat(65)]) {
       assert.deepEqual(await issues({ urlParams: { [key]: "x" } }), [`${at}.urlParams.${key}: name must match /^[A-Za-z][A-Za-z0-9_.-]{0,63}$/`], key);
@@ -472,6 +475,32 @@ describe("S9: policy validation", () => {
         String(value),
       );
     }
+  });
+
+  test("A1: MySQL with TLS needs a DNS host name, because mysql2 skips the host-name check for IP hosts", async () => {
+    const message = `${at}.host: MySQL TLS verifies the host name only for a DNS name; use the DNS name in the certificate`;
+    assert.deepEqual(await issues({ engine: "mysql", host: "10.0.0.5" }), [message]);
+    assert.deepEqual(await issues({ engine: "mysql", host: "10.0.0.5", tls: "require" }), [message]);
+    assert.deepEqual(await issues({ engine: "mysql", host: "db.example.com" }), []);
+    assert.deepEqual(await issues({ engine: "mysql", host: "127.0.0.1", tls: "disable" }), []);
+    assert.deepEqual(await issues({ engine: "postgres", host: "10.0.0.5" }), []);
+  });
+
+  test("A5: urlParams cannot remove or weaken TLS while tls is require", async () => {
+    const weak = (key: string) => `${at}.urlParams.${key}: would disable or weaken TLS; not allowed with tls "require"`;
+    for (const [key, value] of [["sslmode", "disable"], ["sslmode", "allow"], ["sslmode", "prefer"], ["sslmode", "require"], ["sslmode", "DISABLE"],
+      ["ssl-mode", "DISABLED"], ["ssl-mode", "PREFERRED"], ["ssl-mode", "REQUIRED"], ["sslMode", "disabled"],
+      ["ssl", "false"], ["ssl", '{"rejectUnauthorized":false}'], ["sslaccept", "accept_invalid_certs"]] as const) {
+      assert.deepEqual(await issues({ urlParams: { [key]: value } }), [weak(key)], `${key}=${value}`);
+    }
+    assert.deepEqual(await issues({ urlParams: {} }), [
+      `${at}.urlParams: must state the TLS parameters explicitly; an empty object would remove TLS from the URL (omit urlParams for the defaults)`,
+    ]);
+    for (const urlParams of [{ sslmode: "verify-full" }, { "ssl-mode": "VERIFY_IDENTITY" }, { sslaccept: "strict" }, { ssl: '{"rejectUnauthorized":true,"verifyIdentity":true}' }]) {
+      assert.deepEqual(await issues({ urlParams }), [], JSON.stringify(urlParams));
+    }
+    // tls disable (localhost only) is the operator's explicit choice.
+    assert.deepEqual(await issues({ host: "localhost", tls: "disable", urlParams: { sslmode: "disable" } }), []);
   });
 
   test("plan describes the source without connecting or reading the Keychain", async () => {
@@ -884,5 +913,94 @@ describe("S1: the resolver reads the ca like a dotenv path", () => {
     );
     await reject("ca.pem", { readFile: async () => { throw new Error("ENOENT SECRET-CONTENT"); } }, "source_missing", "db-credential ca file ca.pem not readable");
     await reject("ca.pem", { readFile: async () => Buffer.from("TOP-SECRET-NOT-A-CERT") }, "source_invalid", "db-credential ca file ca.pem for DATABASE_URL holds no PEM certificate");
+  });
+});
+
+describe("B1: sweep trusts the source ca", () => {
+  const PEM = "-----BEGIN CERTIFICATE-----\nQUJD\n-----END CERTIFICATE-----\n";
+  const policy = (extra: Record<string, unknown>) => ({
+    version: 1,
+    project: "demo",
+    targets: { dev: { provider: "dotenv", path: ".env.local" } },
+    variables: { DATABASE_URL: { sensitive: true, source: pgSource(extra), targets: ["dev"] } },
+  });
+
+  test("the CA is read like apply does and passed to the admin connection", async () => {
+    const h = harness({ policy: policy({ ca: "certs/ca.pem" }), keychain: { "db-admin/app": ADMIN_PASSWORD } });
+    // The resolver reads the real path (macOS temp dirs sit behind a /var symlink).
+    h.files.set(join(realpathSync(h.dir), "certs", "ca.pem"), PEM);
+    const db = fakeDb({ roles: [VAR_OLD] });
+    h.deps.dbConnect = db.connect;
+    const out = await run(["db-credential", "sweep", "DATABASE_URL"], h.deps);
+    assert.equal(out.exitCode, 0, out.stdout);
+    assert.equal(db.connects[0]!.ca, PEM);
+  });
+
+  test("an unreadable CA fails the sweep with a SourceError message and connects to nothing", async () => {
+    const h = harness({ policy: policy({ ca: "certs/missing.pem" }), keychain: { "db-admin/app": ADMIN_PASSWORD } });
+    const db = fakeDb();
+    h.deps.dbConnect = db.connect;
+    const out = await run(["db-credential", "sweep", "DATABASE_URL"], h.deps);
+    assert.equal(out.exitCode, 1, out.stdout);
+    assert.deepEqual(parse(out.stdout).error, { code: "source_missing", message: "db-credential ca file certs/missing.pem not readable" });
+    assert.equal(db.connects.length, 0);
+  });
+
+  test("without a ca nothing changes", async () => {
+    const h = harness({ policy: policy({}), keychain: { "db-admin/app": ADMIN_PASSWORD } });
+    const db = fakeDb();
+    h.deps.dbConnect = db.connect;
+    assert.equal((await run(["db-credential", "sweep", "DATABASE_URL"], h.deps)).exitCode, 0);
+    assert.equal("ca" in db.connects[0]!, false);
+  });
+});
+
+describe("A2/A3: project files are read as bounded regular files", () => {
+  const real = (cwd: string) => ({
+    exec: fakeExec().exec,
+    tools: TEST_TOOLS,
+    keychain: fakeKeychain({ "db-admin/app": ADMIN_PASSWORD }).keychain,
+    human: fakeHuman().human,
+    cwd,
+    dbConnect: fakeDb().connect,
+  });
+  const caSpec = { sensitive: true, targets: [], source: pgSource({ ca: "ca.pem" }) };
+  const dir = () => mkdtempSync(join(tmpdir(), "zks-ca-"));
+
+  test("a FIFO as ca is refused instead of blocking", { timeout: 10_000 }, async () => {
+    const d = dir();
+    try {
+      assert.equal(spawnSync("mkfifo", [join(d, "ca.pem")]).status, 0);
+      await assert.rejects(resolveValue("DATABASE_URL", caSpec, real(d)), (e: unknown) => e instanceof SourceError && e.message === "db-credential ca file ca.pem is not a regular file");
+    } finally {
+      rmSync(d, { recursive: true, force: true });
+    }
+  });
+
+  test("a ca larger than 1 MiB is refused", async () => {
+    const d = dir();
+    try {
+      writeFileSync(join(d, "ca.pem"), Buffer.alloc(1024 * 1024 + 1, 65));
+      await assert.rejects(resolveValue("DATABASE_URL", caSpec, real(d)), (e: unknown) => e instanceof SourceError && e.message === "db-credential ca file ca.pem is larger than 1 MiB");
+    } finally {
+      rmSync(d, { recursive: true, force: true });
+    }
+  });
+
+  test("a regular ca file is still read", async () => {
+    const d = dir();
+    try {
+      writeFileSync(join(d, "ca.pem"), "-----BEGIN CERTIFICATE-----\nQUJD\n-----END CERTIFICATE-----\n");
+      (await resolveValue("DATABASE_URL", caSpec, real(d))).dispose();
+    } finally {
+      rmSync(d, { recursive: true, force: true });
+    }
+  });
+
+  test("an injected reader that returns more than 1 MiB is refused too", async () => {
+    await assert.rejects(
+      resolveValue("DATABASE_URL", caSpec, { ...real("/w/project"), readFile: async () => Buffer.alloc(1024 * 1024 + 1, 65), realpath: async (p: string) => p }),
+      (e: unknown) => e instanceof SourceError && e.message === "db-credential ca file ca.pem is larger than 1 MiB",
+    );
   });
 });

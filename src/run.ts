@@ -48,7 +48,7 @@ import { TokenBucketRateLimiter, checkRateLimit } from "./rate-limit/rate-limite
 import { detectPolicy } from "./init/detect.ts";
 import { bashCompletion, zshCompletion, fishCompletion } from "./completions/index.ts";
 import { mcpStdio } from "./mcp/server.ts";
-import { SourceError, clearClipboard, createResolver, generatePassword, pasteClipboard } from "./sources/resolve.ts";
+import { SourceError, clearClipboard, createResolver, generatePassword, pasteClipboard, readCa } from "./sources/resolve.ts";
 import { sweepDbCredentials, type DbConnect } from "./sources/db-credential.ts";
 import {
   type CaptureRequest,
@@ -1372,7 +1372,9 @@ async function dbCredential(deps: Deps, sub: string | undefined, name: string | 
     return json(EXIT_DENIED, { ok: false, error: { code: "not_approved", message: "denied or no answer in the approval dialog" }, ...(auditError ? { auditError } : {}), ...anchorError });
   }
   try {
-    const { dropped, failed } = await sweepDbCredentials(source, { keychain: deps.keychain, connect: deps.dbConnect, scope: name }, all);
+    // Same CA as apply: a database behind a private CA must be reachable to be swept or revoked.
+    const ca = source.ca ? await readCa(source.ca, name, { cwd: deps.cwd, readFile: deps.readFile }) : undefined;
+    const { dropped, failed } = await sweepDbCredentials(source, { keychain: deps.keychain, connect: deps.dbConnect, scope: name, ca }, all);
     let auditError: { code: string; message: string } | undefined;
     let anchorError: { anchorError?: string } = {};
     if (dropped.length + failed.length > 0) {

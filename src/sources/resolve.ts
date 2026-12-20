@@ -1,7 +1,8 @@
 import { createPublicKey, generateKeyPair, randomBytes as nodeRandomBytes } from "node:crypto";
 import { promisify } from "node:util";
-import { readFile as nodeReadFile, realpath as nodeRealpath } from "node:fs/promises";
-import { isAbsolute, relative, resolve as resolvePath } from "node:path";
+import { constants as fsConstants } from "node:fs";
+import { open as nodeOpen, realpath as nodeRealpath, stat as nodeStat } from "node:fs/promises";
+import { basename, dirname, isAbsolute, relative, resolve as resolvePath } from "node:path";
 import type { GenerateSource, SourceSpec, VariableSpec } from "../policy/types.ts";
 import { parseTemplate } from "../policy/template.ts";
 import { PASSWORD_DEFAULT_LENGTH, RSA_DEFAULT_BITS } from "../policy/validate.ts";
@@ -86,8 +87,7 @@ async function resolveSource(name: string, source: SourceSpec, deps: SourceDeps)
  * Reads a file that must stay inside the project, symlinks resolved (a link to a file outside the
  * project is refused). Errors name the path, never the contents.
  */
-async function readProjectFile(path: string, pathLabel: string, fileLabel: string, deps: SourceDeps): Promise<Buffer> {
-  const read = deps.readFile ?? nodeReadFile;
+async function readProjectFile(path: string, pathLabel: string, fileLabel: string, deps: Pick<SourceDeps, "cwd" | "readFile" | "realpath">): Promise<Buffer> {
   const fullPath = resolvePath(deps.cwd, path);
   const inside = relative(resolvePath(deps.cwd), fullPath);
   if (inside === "" || inside.startsWith("..") || isAbsolute(inside)) {
@@ -95,19 +95,60 @@ async function readProjectFile(path: string, pathLabel: string, fileLabel: strin
   }
   const real = deps.realpath ?? nodeRealpath;
   const realOrSelf = (p: string) => real(p).catch(() => p);
-  const realPath = await realOrSelf(fullPath);
+  // A file that does not exist yet keeps its parent's real path, so a symlinked project directory (macOS /var) still compares equal.
+  const realPath = await real(fullPath).catch(async () => {
+    const missing: string[] = [];
+    let ancestor = fullPath;
+    for (;;) {
+      missing.unshift(basename(ancestor));
+      const parent = dirname(ancestor);
+      if (parent === ancestor) return fullPath;
+      const resolved = await real(parent).catch(() => null);
+      if (resolved !== null) return resolvePath(resolved, ...missing);
+      ancestor = parent;
+    }
+  });
   const realInside = relative(await realOrSelf(resolvePath(deps.cwd)), realPath);
   if (realInside === "" || realInside.startsWith("..") || isAbsolute(realInside)) {
     throw new SourceError("source_invalid", `${pathLabel} must stay inside the project`);
   }
   // Read the path that was checked, so a link swapped in between cannot redirect the read.
-  const file = await read(realPath).catch(() => null);
+  // The CLI injects a plain reader that would block forever on a FIFO: check the type and size first.
+  // A path that does not exist is left to the reader, which reports it as not readable.
+  const info = await nodeStat(realPath).catch(() => null);
+  if (info && !info.isFile()) throw new SourceError("source_invalid", `${fileLabel} is not a regular file`);
+  if (info && info.size > PROJECT_FILE_MAX_BYTES) throw tooLarge(fileLabel);
+  const file = await (deps.readFile ?? readRegularFile)(realPath, fileLabel).catch((error: unknown) => {
+    if (error instanceof SourceError) throw error;
+    return null;
+  });
   if (!file) throw new SourceError("source_missing", `${fileLabel} not readable`);
+  if (file.length > PROJECT_FILE_MAX_BYTES) throw tooLarge(fileLabel);
   return file;
 }
 
+/** Project files zks reads (a dotenv file, a CA bundle) are small; a larger one is refused, not loaded. */
+export const PROJECT_FILE_MAX_BYTES = 1024 * 1024;
+const tooLarge = (fileLabel: string) => new SourceError("source_invalid", `${fileLabel} is larger than 1 MiB`);
+
+/**
+ * Opens without blocking (a FIFO would otherwise hang the open and the read forever), and reads
+ * only a regular file of bounded size.
+ */
+async function readRegularFile(path: string, fileLabel: string): Promise<Buffer> {
+  const handle = await nodeOpen(path, fsConstants.O_RDONLY | fsConstants.O_NONBLOCK);
+  try {
+    const info = await handle.stat();
+    if (!info.isFile()) throw new SourceError("source_invalid", `${fileLabel} is not a regular file`);
+    if (info.size > PROJECT_FILE_MAX_BYTES) throw tooLarge(fileLabel);
+    return await handle.readFile();
+  } finally {
+    await handle.close();
+  }
+}
+
 /** The PEM CA bundle of a db-credential source; the errors never quote the file. */
-async function readCa(path: string, name: string, deps: SourceDeps): Promise<string> {
+export async function readCa(path: string, name: string, deps: Pick<SourceDeps, "cwd" | "readFile" | "realpath">): Promise<string> {
   const file = await readProjectFile(path, `db-credential ca path for ${name}`, `db-credential ca file ${path}`, deps);
   const pem = file.toString("utf8");
   if (!pem.includes("-----BEGIN CERTIFICATE-----")) {
