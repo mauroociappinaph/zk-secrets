@@ -82,7 +82,7 @@ export function generateDbUser(database = "db", scope = ""): string {
  */
 export function loginName(source: DbCredentialSource, user: string): string {
   const dot = source.username.indexOf(".");
-  return source.host.endsWith(".pooler.supabase.com") && dot > 0 ? user + source.username.slice(dot) : user;
+  return source.host.toLowerCase().endsWith(".pooler.supabase.com") && dot > 0 ? user + source.username.slice(dot) : user;
 }
 
 /** Generates a random database password (base64url, so it never needs quoting). */

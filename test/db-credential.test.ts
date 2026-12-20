@@ -333,6 +333,8 @@ describe("S2: MySQL", () => {
 test("the Supabase pooler login carries the admin's .<ref> suffix; a direct host does not", async () => {
   const pooled = await resolveDBCredential(pgSource({ host: "aws-0-us-east-1.pooler.supabase.com", port: 6543, username: "postgres.abcdefgh" }), deps(fakeDb()));
   assert.ok(new URL(pooled.url).username === `${pooled.username}.abcdefgh`, pooled.url);
+  const upper = await resolveDBCredential(pgSource({ host: "AWS-0-US-EAST-1.Pooler.Supabase.com", username: "postgres.abcdefgh" }), deps(fakeDb()));
+  assert.equal(new URL(upper.url).username, `${upper.username}.abcdefgh`);
   const direct = await resolveDBCredential(pgSource({ host: "db.abcdefgh.supabase.co", username: "postgres.abcdefgh" }), deps(fakeDb()));
   assert.equal(new URL(direct.url).username, direct.username);
 });
