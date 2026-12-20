@@ -73,20 +73,17 @@ The queue, worked top to bottom. Cut a release from what is merged and verified;
 ### 3.1.0 — released 2026-12-20
 Audit fixes for 3.0.0 (odd/tasks/audit-fixes-3.1.md): db-credential hardening, audit import/backup/restore, honest CI.
 
-### 3.1.1 — next
-| Item | Why deferred | Cost while open |
-| --- | --- | --- |
-| `db-credential`: per-source CA bundle, and `sslrootcert` in the delivered PostgreSQL URL | Different topic (TLS compatibility). Needs its own design and verification. | Databases behind a provider-private CA (Supabase direct connections, RDS, Cloud SQL) fail TLS verification. The workaround is adding the CA to Node's store. libpq clients may need `sslrootcert` in the URL. |
-| `db-credential`: report housekeeping-sweep failures in `apply` output | Changes the resolver/apply output contract that other sources share. | When the admin cannot list users, expired users pile up silently. `zks db-credential sweep` reports this. |
-| `db-credential`: test that a mismatched host-name certificate is refused | Needs a TLS test server with generated certificates. | Host-name verification is pinned by option tests, not by a handshake. |
-| `db-credential` (MySQL): end the open sessions of users the expiry event already dropped | `DROP USER` in an event cannot kill sessions; needs a procedure or a sweep by prefix, with its own verification. | A pooled MySQL connection of an expired credential keeps working until it closes. |
-| `db-credential`: write an audit record for `sweep --all` | Touches the audit record types that 3.1.0's audit work also changed; its own slice. | A revoke that causes an outage leaves no trace in the audit chain. Stdout carries the details. |
-| `db-credential` (MySQL): a URL TLS parameter that Node clients (mysql2, Prisma) honor | Same TLS-compatibility theme as the CA bundle. | `ssl-mode=VERIFY_IDENTITY` is a MySQL CLI/Connector option. Node clients ignore it and need their own TLS options. |
-| Husky hooks: `core.hooksPath` points to an invalid path, and pre-commit greps for text tsc never prints | Different topic (tooling). | Hooks do not run. CI is the gate. |
+### 3.1.1 — released 2026-12-20
+`db-credential` TLS: `ca`, a closed `urlParams` allowlist and real handshake tests. MySQL sessions are killed on expiry, sweeps are audited, and housekeeping failures are reported as `warnings`. The git pre-commit hook. Docs and package hygiene. (odd/tasks/releases-3.1.1-3.2.0.md)
 
-### 3.2.0
-| Item | Why deferred | Cost while open |
-| --- | --- | --- |
-| `zks audit restore` while another zks process has `audit.db` open | Needs a locking design and its own verification (concurrency). | A zks process writing during a restore can lose its audit records. |
-| Remove the duplicated capture code (`src/run.ts` and `src/services/capture-service.ts`), and the 3 madge cycles | Different topic (refactor). | Two copies of capture logic can drift apart. |
-| Remove the CHANGELOG/README claims about `earlyExit` and cached regexes, which do not exist in the code. Also fix 7 broken README anchors and move `@types/pg` to devDependencies | Different topic (docs and package hygiene). | The docs promise behavior that does not exist. |
+### 3.2.0 — released 2026-12-20
+`zks audit restore` runs inside one SQLite transaction, so concurrent writers keep their records. The capture commands exist once, with no import cycles.
+
+### 3.2.1 — released 2026-12-20
+- `audit restore` verifies outside the write lock (only O(1) checks inside), and checks the committed log afterwards. The audit log is opened with `busy_timeout` before the WAL switch: a real bug where zks processes starting together could fail with "database is locked", found while chasing a flaky test.
+- `db-credential`: verified TLS URLs for Prisma on PostgreSQL (`client: "prisma"`).
+- CI fails on any import cycle (madge).
+- MySQL with an IP-literal host and TLS stays refused. mysql2 3.27.0 (the latest, pinned) checks an IP host against "localhost" and ignores custom identity checks; the upstream override is still an open PR (sidorares/node-mysql2 #2295, related issue #2177). Revisit when a mysql2 release verifies IP hosts.
+
+### 3.3.0 — next
+Plain-language approval dialogs in the Mac's language (English or Spanish), with the README explaining what each dialog says and what to choose (odd/tasks/release-3.2.1-dialogs.md T6).

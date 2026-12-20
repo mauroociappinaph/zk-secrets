@@ -1,6 +1,6 @@
 import { AUDIT_ANCHOR_ACCOUNT, readAuditAnchor, writeAuditAnchor } from "./audit/anchor.ts";
 import { SHEETS_WEBHOOK_URL } from "./audit/mirror.ts";
-import { openAuditStore, computeHash } from "./audit/store.ts";
+import { AuditChangedError, openAuditStore, computeHash } from "./audit/store.ts";
 import type {
   ApprovalMode,
   AuditEntryInput,
@@ -2138,12 +2138,27 @@ async function audit(deps: Deps, sub: string | undefined, flags: Map<string, str
                     : deps.keychain.remove(ZKS_KEYCHAIN_SERVICE, AUDIT_ANCHOR_ACCOUNT),
               );
             }
+            if (error instanceof AuditChangedError && notRolledBack.length === 0) {
+              throw new UsageError("restore: the audit log changed after you approved; nothing was changed, run restore again");
+            }
             const message = error instanceof Error ? error.message : String(error);
             if (notRolledBack.length > 0) throw new Error(`${message}; could not be rolled back: ${notRolledBack.join(", ")}`, { cause: error });
             if (!anchorTouched && /locked|busy/i.test(message)) throw new UsageError("restore: the local audit log is busy; nothing was changed, try again");
             throw error;
           }
-          // The restore is committed: from here on problems are warnings, never a failed restore.
+          // The restore is committed. The full check runs here, outside the lock: the inserts above were not re-hashed.
+          const committed = store.verify(anchor);
+          if (!committed.ok) {
+            return json(EXIT_FAILED, {
+              ok: false,
+              restored: true,
+              error: {
+                code: "restore_unverified",
+                message: `the restored log does not verify: ${committed.brokenAt ?? "broken"}; run zks audit verify and restore the backup again`,
+              },
+            });
+          }
+          // From here on problems are warnings, never a failed restore.
           let count = backupHead.count;
           let warning: string | undefined;
           let anchorError: { anchorError?: string } = {};
