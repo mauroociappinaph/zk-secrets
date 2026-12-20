@@ -38,7 +38,7 @@ const HOST_PATTERN = /^[A-Za-z0-9][A-Za-z0-9.-]{1,253}$/;
 /** Admin user of a database: Supabase pooler users carry the project ref after a dot (postgres.<ref>). */
 const DB_USER = /^[A-Za-z0-9_][A-Za-z0-9_.@-]{0,62}$/;
 const DB_TTL = /^[1-9][0-9]{0,5}[smhd]$/;
-const DB_CREDENTIAL_FIELDS = ["kind", "engine", "database", "host", "port", "username", "admin", "ttl", "grants", "tls", "ca", "urlParams"];
+const DB_CREDENTIAL_FIELDS = ["kind", "engine", "database", "host", "port", "username", "admin", "ttl", "grants", "tls", "ca", "urlParams", "client"];
 const DB_CA_PATH = /^(?=.{1,200}$)[A-Za-z0-9_][A-Za-z0-9_.-]*(?:\/[A-Za-z0-9_][A-Za-z0-9_.-]*)*$/;
 /**
  * The only urlParams keys (exact, case-sensitive) per engine. Closed on purpose: clients copy unknown
@@ -502,6 +502,12 @@ function validateDbCredential(path: string, source: Json, issues: string[]): voi
       issues.push(`${path}.ca: is only valid with tls "require"`);
     }
   }
+  if (source.client !== undefined) {
+    // client "prisma" only changes PostgreSQL's verified TLS form, so it needs postgres and TLS.
+    if (source.client !== "prisma") issues.push(`${path}.client: must be "prisma"`);
+    else if (source.engine === "mysql") issues.push(`${path}.client: "prisma" only changes the PostgreSQL TLS form; MySQL urlParams already cover Prisma (sslaccept=strict)`);
+    else if (source.tls === "disable") issues.push(`${path}.client: "prisma" only applies with tls "require"`);
+  }
   if (source.urlParams !== undefined) {
     if (!isObject(source.urlParams)) {
       issues.push(`${path}.urlParams: must be an object of string values`);
@@ -518,11 +524,14 @@ function validateDbCredential(path: string, source: Json, issues: string[]): voi
           issues.push(`${path}.urlParams.${key}: must be printable ASCII without "&", "#" or spaces, at most 256 characters`);
         }
       }
-      if (issues.length === before && source.tls !== "disable" && !keepsVerifiedTls(source.engine === "mysql", source.urlParams as Record<string, string>)) {
+      const prisma = source.client === "prisma";
+      if (issues.length === before && source.tls !== "disable" && !keepsVerifiedTls(source.urlParams as Record<string, string>, { mysql: source.engine === "mysql", prisma })) {
         issues.push(
           source.engine === "mysql"
             ? `${path}.urlParams: must keep verified TLS: ssl-mode=VERIFY_IDENTITY, sslaccept=strict, or ssl={"rejectUnauthorized":true,"verifyIdentity":true}`
-            : `${path}.urlParams: must keep verified TLS: sslmode=verify-full (and sslaccept=strict if present)`,
+            : prisma
+              ? `${path}.urlParams: must keep verified TLS: for client "prisma", sslmode=require with sslaccept=strict (Prisma's engine treats verify-full as prefer and checks nothing)`
+              : `${path}.urlParams: must keep verified TLS: sslmode=verify-full (with sslaccept=strict if sslaccept is given); Prisma's sslmode=require form needs "client": "prisma"`,
         );
       }
     }
@@ -733,8 +742,15 @@ export function describeSource(source: SourceSpec | undefined, cwd: string): str
  * name): every TLS key present must verify, and at least one must be present. Keys are exact (the
  * caller already refused case variants).
  */
-function keepsVerifiedTls(mysql: boolean, params: Record<string, string>): boolean {
-  if (!mysql) return params.sslmode === "verify-full" && (params.sslaccept === undefined || params.sslaccept === "strict");
+function keepsVerifiedTls(params: Record<string, string>, client: { mysql: boolean; prisma: boolean }): boolean {
+  if (!client.mysql) {
+    // Prisma's Rust engine (the Prisma 6 app, and the Prisma CLI of every version) treats verify-full as
+    // "prefer" and checks nothing; it verifies the chain and host name only with sslmode=require plus
+    // sslaccept=strict. libpq and node-postgres verify with verify-full, and libpq does NOT verify with
+    // require. So client "prisma" requires Prisma's form, and every other consumer requires verify-full.
+    if (client.prisma) return params.sslmode === "require" && params.sslaccept === "strict";
+    return params.sslmode === "verify-full" && (params.sslaccept === undefined || params.sslaccept === "strict");
+  }
   const ssl = (() => {
     try {
       const parsed: unknown = JSON.parse(params.ssl ?? "null");
