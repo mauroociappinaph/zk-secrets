@@ -11,7 +11,7 @@ import type {
   WrittenDestination,
 } from "./audit/types.ts";
 import { MAX_LINES, sanitizeLine } from "./gate/dialog.ts";
-import { messagesFor, type ConfigChange, type Dialog } from "./gate/messages.ts";
+import { resolveMessages, type ConfigChange, type Dialog } from "./gate/messages.ts";
 import { SAFE_PATH, resolveExecutable, type SpawnedChild } from "./platform/exec.ts";
 import { zksPaths } from "./platform/paths.ts";
 import { ZKS_KEYCHAIN_SERVICE } from "./platform/keychain.ts";
@@ -347,15 +347,15 @@ function describeOperation(op: Operation, cwd: string): Record<string, unknown> 
 }
 
 /** Every write in full, in plain words; writes to a place that is not trusted yet are marked NEW. */
-function approvalDialog(
+async function approvalDialog(
   deps: Deps,
   policy: Policy,
   ops: Operation[],
   newKeys: Set<string>,
   clipboard: string[],
   rotate?: { name: string; rebuilt: string[] },
-): Dialog {
-  const m = messagesFor(deps.lang);
+): Promise<Dialog> {
+  const m = await resolveMessages(deps.lang);
   return m.writes({
     project: policy.project,
     writes: ops.map((op) => ({
@@ -367,7 +367,8 @@ function approvalDialog(
     })),
     rotate,
     clipboard,
-    anyNew: newKeys.size > 0,
+    // One operation per new place: the note under the writes says what "Always approve here" trusts for each.
+    newPlaces: [...new Map(ops.filter((op) => newKeys.has(trustKeyOf(op))).map((op) => [trustKeyOf(op), op])).values()],
   });
 }
 
@@ -779,7 +780,7 @@ async function runCommand(
     });
   }
 
-  const runMessages = messagesFor(deps.lang);
+  const runMessages = (await resolveMessages(deps.lang));
   const dialog = runMessages.run({
     project: policy.project,
     command: executable,
@@ -1283,7 +1284,7 @@ async function dbCredential(deps: Deps, sub: string | undefined, name: string | 
     errorCode,
     ...(all ? { approval: "dialog" as const } : {}),
   });
-  const revokeDialog = messagesFor(deps.lang).revokeDatabaseCredentials({ name, engine, database: source.database, host: source.host });
+  const revokeDialog = (await resolveMessages(deps.lang)).revokeDatabaseCredentials({ name, engine, database: source.database, host: source.host });
   if (all && !(await deps.human.approve(revokeDialog.title, revokeDialog.lines))) {
     let anchorError: { anchorError?: string } = {};
     let auditError: { code: string; message: string } | undefined;
@@ -1443,7 +1444,7 @@ async function writeOperations(
   // A value read from the clipboard (directly or through a template/public key) always asks:
   // trust never lets clipboard content reach a destination without the human seeing it.
   const clipboardNames = [...new Set(ops.map((op) => op.name))].filter((name) => usesClipboard(policy, name));
-  const dialog = approvalDialog(deps, policy, ops, new Set(newKeys), clipboardNames, opts.rotate);
+  const dialog = await approvalDialog(deps, policy, ops, new Set(newKeys), clipboardNames, opts.rotate);
   const lines = dialog.lines;
   if (lines.length > MAX_LINES || lines.some((line) => line.length > MAX_DIALOG_LINE) || lines.join("\n").length > MAX_DIALOG_TEXT) {
     return json(EXIT_USAGE, {
@@ -1739,7 +1740,7 @@ async function auth(deps: Deps, sub: string | undefined, arg: string | undefined
     }
     case "set": {
       const account = parseAccount(arg);
-      const prompt = messagesFor(deps.lang).promptToken(account);
+      const prompt = (await resolveMessages(deps.lang)).promptToken(account);
       const value = await deps.human.promptSecret(prompt.title, prompt.lines.join("\n"));
       if (!value) return json(EXIT_DENIED, { ok: false, error: { code: "cancelled", message: "no token entered" } });
       try {
@@ -1751,7 +1752,7 @@ async function auth(deps: Deps, sub: string | undefined, arg: string | undefined
     }
     case "delete": {
       const account = parseAccount(arg);
-      const confirm = messagesFor(deps.lang).deleteToken(account);
+      const confirm = (await resolveMessages(deps.lang)).deleteToken(account);
       const approved = await deps.human.approve(confirm.title, confirm.lines);
       if (!approved) return json(EXIT_DENIED, { ok: false, error: { code: "not_approved", message: "deletion not approved" } });
       const removed = await deps.keychain.remove(ZKS_KEYCHAIN_SERVICE, account);
@@ -1919,7 +1920,7 @@ async function audit(deps: Deps, sub: string | undefined, flags: Map<string, str
         if (project && records.some((r) => r.project !== project)) {
           throw new UsageError("import: --project given but the file holds records of other projects");
         }
-        const importMessages = messagesFor(deps.lang);
+        const importMessages = (await resolveMessages(deps.lang));
         const more = importMessages.andMore;
         const dialog = importMessages.importAudit({
           count: records.length,
@@ -2067,7 +2068,7 @@ async function audit(deps: Deps, sub: string | undefined, flags: Map<string, str
           } catch {
             compareFailed = true;
           }
-          const restoreMessages = messagesFor(deps.lang);
+          const restoreMessages = (await resolveMessages(deps.lang));
           const dialog = restoreMessages.restoreAudit({
             divergenceAt,
             compareFailed,
@@ -2248,7 +2249,7 @@ async function config(deps: Deps, sub: string | undefined, key: string | undefin
 }
 
 async function approveConfig(deps: Deps, change: ConfigChange): Promise<boolean> {
-  const dialog = messagesFor(deps.lang).configChange(change);
+  const dialog = (await resolveMessages(deps.lang)).configChange(change);
   return deps.human.approve(dialog.title, dialog.lines);
 }
 

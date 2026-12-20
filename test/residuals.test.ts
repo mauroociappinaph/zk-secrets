@@ -61,7 +61,7 @@ const tooLong = {
   error: { code: "dialog_too_long", message: "the approval text is too long for one dialog; narrow with --only or --target" },
 };
 
-test("S5: apply refuses a dialog line over 300 characters before any dialog or audit", async () => {
+test("S5: apply refuses a dialog line over 420 characters before any dialog or audit", async () => {
   const name = `V_${"N".repeat(120)}`;
   const policy = base({ t: { provider: "aws-ssm", region: "sa-east-1", prefix: `/${"a".repeat(150)}/` } }, { [name]: prompt(["t"]) });
   const h = harness({ policy });
@@ -76,14 +76,14 @@ test("S5: apply refuses a dialog line over 300 characters before any dialog or a
 });
 
 test("S5: apply refuses a dialog over 6000 characters even when every line fits", async () => {
-  const names = Array.from({ length: 20 }, (_, i) => `V${String(i).padStart(2, "0")}_${"N".repeat(87)}`);
+  const names = Array.from({ length: 20 }, (_, i) => `V${String(i).padStart(2, "0")}_${"N".repeat(116)}`);
   const targets = { t: { provider: "aws-ssm", region: "sa-east-1", prefix: "/a/b/" } };
 
   const one = harness({ policy: base(targets, { [names[0]!]: prompt(["t"]) }), approve: false });
   assert.equal((await run(["apply"], one.deps)).exitCode, 3);
   const lines = one.human.approvals[0]!;
   const writeLine = lines.find((l) => l.startsWith("- "))!;
-  assert.ok(writeLine.length <= 300 && writeLine.length >= 290, String(writeLine.length));
+  assert.ok(writeLine.length <= 420 && writeLine.length >= 320, String(writeLine.length));
   assert.ok(lines.join("\n").length - writeLine.length + 20 * (writeLine.length + 1) > 6000, "fixture must exceed 6000 characters");
 
   const variables = Object.fromEntries(names.map((n) => [n, prompt(["t"])]));
@@ -111,7 +111,7 @@ test("S5: plan and the approval dialog show the absolute dotenv path resolved ag
   const out = await run(["apply"], h.deps);
   assert.equal(out.exitCode, 3, out.stdout);
   assert.ok(
-    h.human.approvals[0]!.includes("- D (secret) -> GitHub, repository acme/web, saved as a secret. Value: read from the file /Users/x/.env (entry K). [NEW place]"),
+    h.human.approvals[0]!.includes("- D (secret) -> GitHub acme/web, as secret; value: from the file /Users/x/.env (entry K) [NEW place]"),
     h.human.approvals[0]!.join("\n"),
   );
 });

@@ -7,7 +7,7 @@
 import { randomBytes as nodeRandomBytes } from "node:crypto";
 import { join, basename, dirname, relative, resolve as resolvePath, sep, isAbsolute } from "node:path";
 import { isUtf8 } from "node:buffer";
-import { messagesFor } from "../gate/messages.ts";
+import { UNKNOWN_PLACE, resolveMessages } from "../gate/messages.ts";
 import { LOGIN_RECIPES, loginRecipe } from "../capture/recipes.ts";
 import { runCapture, runLogin } from "../capture/run.ts";
 import { CAPTURE_WAIT_MS, ISOLATED_PAGE, type CaptureErrorCode, type CaptureOutcome, type LoginPending } from "../capture/script.ts";
@@ -304,7 +304,7 @@ export async function captureClipboard(deps: Deps, flags: Map<string, string>, r
     let previous: SecretBuffer | null = null;
     const exists = await deps.keychain.has(service, account);
     approval = "dialog";
-    const clipboardDialog = exists ? messagesFor(deps.lang).replaceFromClipboard(store) : messagesFor(deps.lang).storeClipboard(store);
+    const clipboardDialog = exists ? (await resolveMessages(deps.lang)).replaceFromClipboard(store) : (await resolveMessages(deps.lang)).storeClipboard(store);
     const approved = await deps.human.approve(clipboardDialog.title, clipboardDialog.lines);
     if (!approved) {
       const message = exists ? undefined : "storing the clipboard was not approved; the clipboard was not read";
@@ -470,15 +470,15 @@ export async function captureFile(deps: Deps, flags: Map<string, string>, path: 
     let previous: SecretBuffer | null = null;
     const exists = await deps.keychain.has(service, account);
     const fileDialog = exists
-      ? messagesFor(deps.lang).replaceFromFile(store, file, info.size)
-      : messagesFor(deps.lang).storeFile(store, file, info.size);
+      ? (await resolveMessages(deps.lang)).replaceFromFile(store, file, info.size)
+      : (await resolveMessages(deps.lang)).storeFile(store, file, info.size);
     const lines = fileDialog.lines;
     // The dialog shows the whole path or nothing: a cut line could hide where the file is.
     if (lines.some((line) => line.length > MAX_DIALOG_LINE)) {
       return json(EXIT_USAGE, {
         ok: false,
         ...base,
-        error: { code: "dialog_too_long", message: "the approval text is too long for one dialog (a line over 300 characters: shorten the path)" },
+        error: { code: "dialog_too_long", message: "the approval text is too long for one dialog (a line over 420 characters: shorten the path)" },
       });
     }
     approval = "dialog";
@@ -733,9 +733,9 @@ export async function capture(
       const unchanged = recorded !== null && modified !== null && recorded.itemModified !== "" && modified.toISOString() === recorded.itemModified;
       if (recorded === null || recorded.origin !== req.origin || !unchanged) {
         approval = "dialog";
-        const from = recorded?.origin || "unknown";
+        const from = recorded?.origin || UNKNOWN_PLACE;
         const changed = recorded !== null && recorded.origin === req.origin && !unchanged;
-        const fill = messagesFor(deps.lang).fillStored({ store, origin: req.origin ?? "", from, changed });
+        const fill = (await resolveMessages(deps.lang)).fillStored({ store, origin: req.origin ?? "", from, changed });
         if (!(await deps.human.approve(fill.title, fill.lines))) {
           return await finish("denied", { code: "not_approved", message: "filling the stored item into this origin was not approved" });
         }
@@ -743,7 +743,7 @@ export async function capture(
     } else if (await deps.keychain.has(req.service, req.account)) {
       existed = true;
       approval = "dialog";
-      const replace = messagesFor(deps.lang).replaceFromBrowser({
+      const replace = (await resolveMessages(deps.lang)).replaceFromBrowser({
         store,
         mode: req.mode === "read" ? "read" : "generate",
         where: req.isolated
@@ -970,9 +970,9 @@ export async function captureLogin(deps: Deps, flags: Map<string, string>): Prom
     // Metadata only: where the item came from, and whether it changed since that capture.
     const recorded = audit.lastCapture(item);
     const modified = await deps.keychain.modifiedAt(req.service, req.account);
-    const from = recorded?.origin || "unknown";
+    const from = recorded?.origin || UNKNOWN_PLACE;
     const changed = recorded !== null && (recorded.itemModified === "" || modified === null || modified.toISOString() !== recorded.itemModified);
-    const loginDialog = messagesFor(deps.lang).login({
+    const loginDialog = (await resolveMessages(deps.lang)).login({
       origin: req.origin,
       url: req.url,
       user: req.user,
@@ -985,7 +985,7 @@ export async function captureLogin(deps: Deps, flags: Map<string, string>): Prom
     if (lines.some((line) => line.length > MAX_DIALOG_LINE)) {
       return json(EXIT_USAGE, {
         ok: false,
-        error: { code: "dialog_too_long", message: "the approval text is too long for one dialog (a line over 300 characters: shorten --url, --user or the --from item name)" },
+        error: { code: "dialog_too_long", message: "the approval text is too long for one dialog (a line over 420 characters: shorten --url, --user or the --from item name)" },
       });
     }
     approval = "dialog";

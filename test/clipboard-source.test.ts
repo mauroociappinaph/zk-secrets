@@ -329,7 +329,7 @@ test("S3: zks run reads a clipboard variable only after approval and clears the 
   assert.equal(out.exitCode, 0, out.stdout);
   assert.equal(out.stdout, "");
   assert.deepEqual(beforeApproval, [[]], "nothing read before the dialog");
-  assert.ok(h.human.approvals[0]!.some((l) => l.includes("API_KEY") && l.includes("taken from the clipboard (cleared afterwards if unchanged)")));
+  assert.ok(h.human.approvals[0]!.some((l) => l.includes("API_KEY") && l.includes("from the clipboard (cleared afterwards)")));
   assert.deepEqual(h.exec.calls.map((c) => c.command), [PBPASTE, PBPASTE, PBCOPY], "read, re-read, cleared");
   assert.equal(spawned.length, 1);
   assert.equal(spawned[0]!.env.API_KEY, CANARY);

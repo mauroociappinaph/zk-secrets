@@ -313,9 +313,9 @@ test("S2 (cPanel): capture login still refuses the service zks for a cPanel toke
   await refused(argv, "capture login cannot use the Keychain service zks");
 });
 
-test("S2: a dialog line over 300 characters is dialog_too_long; nothing is read", async () => {
+test("S2: a dialog line over 420 characters is dialog_too_long; nothing is read", async () => {
   const h = withItem();
-  const out = await run(replace(LOGIN, "--url", `${URL_}?${"a".repeat(400)}`), h.deps);
+  const out = await run(replace(LOGIN, "--url", `${URL_}?${"a".repeat(500)}`), h.deps);
   assert.equal(out.exitCode, 2, out.stdout);
   assert.deepEqual(parse(out.stdout), {
     ok: false,
@@ -324,10 +324,10 @@ test("S2: a dialog line over 300 characters is dialog_too_long; nothing is read"
   assert.equal(egoCalls(h).length + h.human.approvals.length, 0);
 });
 
-const TOO_LONG = "the approval text is too long for one dialog (a line over 300 characters: shorten --url, --user or the --from item name)";
+const TOO_LONG = "the approval text is too long for one dialog (a line over 420 characters: shorten --url, --user or the --from item name)";
 
 test("R3-003: dialog_too_long names every flag that can make a line long, including the --from item name", async () => {
-  for (const argv of [replace(LOGIN, "--from", `${"s".repeat(128)}/${"a".repeat(128)}`)]) {
+  for (const argv of [replace(replace(LOGIN, "--from", `${"s".repeat(128)}/${"a".repeat(128)}`), "--url", `${URL_}?${"a".repeat(500)}`)]) {
     const h = withItem({ keychain: { [argv[argv.indexOf("--from") + 1]!]: CANARY } });
     const out = await run(argv, h.deps);
     assert.equal(out.exitCode, 2, out.stdout);

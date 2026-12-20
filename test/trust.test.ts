@@ -115,12 +115,11 @@ test("S10: a mixed apply shows every write and marks only the new destinations",
   assert.equal(out.exitCode, 0, out.stdout);
   assert.deepEqual(h.human.approvals[0], [
     'zks wants to save 3 values for project "web". Values are never shown here. Approve only if you asked for this.',
+    "- STRIPE (secret) -> GitHub acme/web (environment production), as secret; value: from the Keychain app/stripe",
+    "- STRIPE (secret) -> GitHub ACME/api, as secret; value: from the Keychain app/stripe",
+    "- STRIPE (secret) -> AWS SSM /app/STRIPE (sa-east-1, role w@123456789012, profile prod); value: from the Keychain app/stripe [NEW place]",
     "",
-    "- STRIPE (secret) -> GitHub, repository acme/web, environment production, saved as a secret. Value: read from the Keychain (saved as app/stripe).",
-    "- STRIPE (secret) -> GitHub, repository ACME/api, saved as a secret. Value: read from the Keychain (saved as app/stripe).",
-    "- STRIPE (secret) -> AWS Parameter Store, region sa-east-1, name /app/STRIPE, access role arn:aws:iam::123456789012:role/w, profile prod. Value: read from the Keychain (saved as app/stripe). [NEW place]",
-    "",
-    '"Always approve here": saves now and never asks again for the places marked NEW (their whole team, owner, project or AWS account), in every project. Undo it with: zks trust remove. "Approve this time" asks again next time.',
+    '"Always approve here" saves now and stops asking, in every project, for: AWS profile prod, role w@123456789012, region sa-east-1 (any name). Rotations and clipboard reads still ask. Undo: zks trust list, then zks trust remove <key>.',
   ]);
 });
 

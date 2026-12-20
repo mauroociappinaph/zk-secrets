@@ -373,7 +373,7 @@ test("S6: describe and the approval dialog show the template source without valu
   const h = harness({ policy: policyWith(dbVariables), keychain: tokens });
   await applyOk(h);
   const line = h.human.approvals[0]!.find((l) => l.startsWith("- DATABASE_URL"));
-  assert.equal(line, "- DATABASE_URL (secret) -> Vercel, project prj_2, environment production. Value: built from DB_USER, DB_PASSWORD, DB_HOST. [NEW place]");
+  assert.equal(line, "- DATABASE_URL (secret) -> Vercel project prj_2 (production); value: built from DB_USER, DB_PASSWORD, DB_HOST [NEW place]");
 });
 
 test("S5/S6: the resolver zeroes every value it resolved, dependencies included", async () => {

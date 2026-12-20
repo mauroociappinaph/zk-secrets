@@ -1,6 +1,6 @@
 import { SecretBuffer } from "../secret/secret-buffer.ts";
 import type { Exec } from "../platform/exec.ts";
-import { messagesFor, type Lang } from "./messages.ts";
+import { MAX_DIALOG_LINES, messagesFor, type Buttons, resolveLang, type LangSource } from "./messages.ts";
 
 /** Answer of the apply dialog: "always" also trusts the new places for later applies. */
 export type TrustDecision = "deny" | "once" | "always";
@@ -13,8 +13,8 @@ export interface HumanChannel {
   promptSecret(title: string, message: string): Promise<SecretBuffer | null>;
 }
 
-/** Hard cap: a dialog with more lines is denied, never truncated (zks builds every dialog within this cap). */
-export const MAX_LINES = 25;
+/** Hard cap: a dialog with more lines is denied, never truncated. Derived from the writes one dialog may list (see MAX_DIALOG_LINES). */
+export const MAX_LINES = MAX_DIALOG_LINES;
 const APPROVAL_TIMEOUT_SECONDS = 180;
 const PROMPT_TIMEOUT_SECONDS = 300;
 
@@ -23,10 +23,11 @@ export function appleScriptString(text: string): string {
 }
 
 /**
- * Keeps what a person can read safely: printable ASCII, the Latin letters with accents of Spanish and
- * other Western European languages (á é í ó ú ñ ü ç...) and ¿ ¡. Everything else becomes "?":
- * newlines, tabs and other control characters, bidi and zero-width characters, combining marks,
- * non-Latin look-alike letters (Cyrillic, Greek...) and unassigned code points.
+ * Keeps what a person can read safely: printable ASCII, ¿ ¡, the accented letters of Spanish, French,
+ * German, Portuguese and the like (U+00C0-U+00FF without the signs × and ÷) and Œ œ. Everything else
+ * becomes "?": newlines, tabs and other control characters, bidi and zero-width characters, combining
+ * marks, other alphabets and look-alike letters (Cyrillic, Greek, Latin Extended such as ǀ ı ſ) and
+ * unassigned code points.
  */
 export function sanitizeLine(text: string): string {
   let out = "";
@@ -34,20 +35,23 @@ export function sanitizeLine(text: string): string {
     const code = ch.codePointAt(0)!;
     const printableAscii = code >= 0x20 && code <= 0x7e;
     const inverted = code === 0xa1 || code === 0xbf;
-    const latinLetter = code >= 0xc0 && code <= 0x24f && /^\p{L}$/u.test(ch);
+    const latinLetter = (code >= 0xc0 && code <= 0xff && code !== 0xd7 && code !== 0xf7) || code === 0x152 || code === 0x153;
     out += printableAscii || inverted || latinLetter ? ch : "?";
   }
   return out;
 }
 
-export function createMacDialogs(exec: Exec, platform: NodeJS.Platform = process.platform, lang: Lang = "en"): HumanChannel {
-  const buttons = messagesFor(lang).buttons;
+export function createMacDialogs(exec: Exec, platform: NodeJS.Platform = process.platform, lang: LangSource = "en"): HumanChannel {
+  /** The button labels, in the language found when the dialog is about to be shown. */
+  const labels = async () => messagesFor(await resolveLang(lang)).buttons;
   /**
    * Shows a caution dialog whose default and cancel button is the first (deny) one. The script answers
    * with an ASCII token, never the (possibly non-ASCII) label: "deny" | "timeout" | one of `choices`' tokens.
    */
-  const ask = async (title: string, lines: string[], choices: Array<[label: string, token: string]>): Promise<string | null> => {
+  const ask = async (title: string, lines: string[], choicesOf: (buttons: Buttons) => Array<[label: string, token: string]>): Promise<string | null> => {
     if (platform !== "darwin" || lines.length > MAX_LINES) return null;
+    const buttons = await labels();
+    const choices = choicesOf(buttons);
     const deny = appleScriptString(buttons.deny);
     const script = [
       `set msg to ${appleScriptString(lines.map(sanitizeLine).join("\n"))}`,
@@ -67,17 +71,18 @@ export function createMacDialogs(exec: Exec, platform: NodeJS.Platform = process
 
   return {
     async approve(title, lines) {
-      return (await ask(title, lines, [[buttons.approve, "approve"]])) === "approve";
+      return (await ask(title, lines, (b) => [[b.approve, "approve"]])) === "approve";
     },
     async approveWithTrust(title, lines) {
-      const answer = await ask(title, lines, [
-        [buttons.approveOnce, "once"],
-        [buttons.approveAlways, "always"],
+      const answer = await ask(title, lines, (b) => [
+        [b.approveOnce, "once"],
+        [b.approveAlways, "always"],
       ]);
       return answer === "once" ? "once" : answer === "always" ? "always" : "deny";
     },
     async promptSecret(title, message) {
       if (platform !== "darwin") return null;
+      const buttons = await labels();
       const script = [
         `set r to display dialog ${appleScriptString(sanitizeLine(message))} with title ${appleScriptString(sanitizeLine(title))} default answer "" with hidden answer buttons {${appleScriptString(buttons.cancel)}, ${appleScriptString(buttons.save)}} default button ${appleScriptString(buttons.save)} cancel button ${appleScriptString(buttons.cancel)} giving up after ${PROMPT_TIMEOUT_SECONDS}`,
         `if gave up of r then error number -128`,

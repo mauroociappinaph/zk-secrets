@@ -143,7 +143,7 @@ test("S5: denying the dialog writes nothing, audits denied and exits 3", async (
   assert.equal(h.aws.calls.length, 0);
   assert.equal(h.exec.calls.length, 0);
   assert.equal(h.human.approvals.length, 1);
-  assert.ok(h.human.approvals[0]!.some((l) => l === "- STRIPE_SECRET_KEY (secret) -> Vercel, project prj_1, team team_1, environments production + preview. Value: read from the Keychain (saved as hismia/stripe). [NEW place]"));
+  assert.ok(h.human.approvals[0]!.some((l) => l === "- STRIPE_SECRET_KEY (secret) -> Vercel project prj_1 (team team_1, production + preview); value: from the Keychain hismia/stripe [NEW place]"));
   const store = openAuditStore(h.auditDb);
   assert.deepEqual(store.list().map((r) => r.result), Array(6).fill("denied"));
   store.close();

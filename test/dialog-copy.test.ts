@@ -190,3 +190,68 @@ test("Spanish dialogs ask with Spanish buttons, English ones with English button
   const text = messagesFor("es");
   assert.deepEqual([text.buttons.deny, text.buttons.approve], ["Rechazar", "Aprobar"]);
 });
+
+// "Always approve here" says precisely what it trusts, per kind of place (the scope of the trust key).
+const SCOPES: Array<[name: string, target: Record<string, unknown>, en: string, es: string]> = [
+  ["vercel team", { provider: "vercel", projectId: "prj_1", teamId: "team_1", environments: ["production"] }, "Vercel team team_1 (all its projects)", "el equipo team_1 de Vercel (todos sus proyectos)"],
+  ["vercel personal", { provider: "vercel", projectId: "prj_1", environments: ["production"] }, "your personal Vercel account (all its projects)", "su cuenta personal de Vercel (todos sus proyectos)"],
+  ["github", { provider: "github", repo: "Acme/web" }, "GitHub owner acme (all its repositories)", "el dueño acme de GitHub (todos sus repositorios)"],
+  [
+    "aws",
+    { provider: "aws-ssm", region: "us-east-1", prefix: "/a/", profile: "prod", roleArn: "arn:aws:iam::123456789012:role/zks-deploy" },
+    "AWS profile prod, role zks-deploy@123456789012, region us-east-1 (any name)",
+    "AWS perfil prod, rol zks-deploy@123456789012, región us-east-1 (cualquier nombre)",
+  ],
+  ["aws default", { provider: "aws-sm", region: "us-east-1", prefix: "a/" }, "AWS profile default, no role, region us-east-1 (any name)", "AWS perfil default, sin rol, región us-east-1 (cualquier nombre)"],
+  ["railway", { provider: "railway", projectId: "p1", environmentId: "e1" }, "Railway project p1", "el proyecto p1 de Railway"],
+  ["supabase", { provider: "supabase", projectRef: "abcdefghijklmnopqrst" }, "Supabase project abcdefghijklmnopqrst", "el proyecto abcdefghijklmnopqrst de Supabase"],
+  ["netlify", { provider: "netlify", accountId: "acme-team", context: "all" }, "Netlify account acme-team (all its sites)", "la cuenta acme-team de Netlify (todos sus sitios)"],
+  ["swarm", { provider: "docker-swarm", host: "unix:///var/run/docker.sock" }, "Docker Swarm at unix:///var/run/docker.sock", "Docker Swarm en unix:///var/run/docker.sock"],
+  ["compose", { provider: "compose", dir: "vault" }, "the folder ", "la carpeta "],
+  ["dotenv", { provider: "dotenv", path: `.${"env.local"}` }, "the file ", "el archivo "],
+  ["cpanel", { provider: "cpanel", origin: "https://cp.example.com:2083", user: "bob", path: "/home/bob/app/.env" }, "the cPanel file /home/bob/app/.env on https://cp.example.com:2083 (account bob)", "el archivo cPanel /home/bob/app/.env en https://cp.example.com:2083 (cuenta bob)"],
+];
+
+for (const lang of LANGS) {
+  test(`${lang}: the "Always approve here" note names what is trusted for each kind of place`, async () => {
+    for (const [name, target, en, es] of SCOPES) {
+      const policy = {
+        version: 1,
+        project: "p",
+        targets: { t: target },
+        variables: { K: { sensitive: true, source: { kind: "keychain", ...keychain }, targets: ["t"] } },
+      };
+      const h = harness({ policy, approve: false, lang, keychain: { "app/key": CANARY } });
+      assert.equal((await run(["apply"], h.deps)).exitCode, 3, name);
+      check(h, lang, 1);
+      const note = h.human.dialogs[0]!.lines.at(-1)!;
+      assert.ok(note.includes(lang === "es" ? es : en), `${name}: ${note}`);
+      assert.match(note, lang === "es" ? /rotaciones y las lecturas del portapapeles siguen preguntando/ : /Rotations and clipboard reads still ask/);
+      assert.match(note, /zks trust list/);
+      assert.match(note, /zks trust remove <(key|clave)>/);
+    }
+  });
+}
+
+test("the Spanish restore and import dialogs call the log the history and a record an entry", () => {
+  const dialogs = [
+    messagesFor("es").importAudit({ count: 3, projects: "web", actors: "a/b", from: "x", to: "y", actions: "set", approvals: "none" }),
+    messagesFor("es").restoreAudit({
+      divergenceAt: { record: 2, lost: 1, total: 3 },
+      compareFailed: true,
+      backupOlder: true,
+      backupRecords: 3,
+      currentRecords: 4,
+      places: ["github:acme"],
+      morePlaces: 0,
+      placesCount: 1,
+    }),
+    messagesFor("es").configChange({ kind: "unset-sheets-webhook" }),
+  ];
+  for (const dialog of dialogs) {
+    const text = dialog.lines.join("\n");
+    assert.doesNotMatch(text, /registro/i);
+    assert.match(text, /historial de auditoría/);
+  }
+  assert.match(dialogs[1]!.lines.join("\n"), /desde la entrada 2/);
+});

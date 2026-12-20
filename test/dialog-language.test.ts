@@ -5,8 +5,9 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { test } from "node:test";
 import { createMacDialogs, sanitizeLine } from "../src/gate/dialog.ts";
-import { detectLanguage, messagesFor, parseAppleLanguages, type Lang } from "../src/gate/messages.ts";
-import { fakeExec } from "./helpers.ts";
+import { UNKNOWN_PLACE, detectLanguage, memoizedLanguage, messagesFor, parseAppleLanguages, type Lang } from "../src/gate/messages.ts";
+import { run } from "../src/run.ts";
+import { fakeExec, harness } from "./helpers.ts";
 
 // Language of the dialogs (the Mac's), the safe text they may carry and the AppleScript they run.
 
@@ -114,4 +115,81 @@ test("a typed secret keeps its non-ASCII characters; Cancel and a timeout store 
   assert.equal(value?.reveal(), "clave-ñandú");
   value?.dispose();
   assert.equal(await createMacDialogs(fakeExec(() => ({ code: 1 })).exec, "darwin", "es").promptSecret("t", "m"), null);
+});
+
+test("language: `defaults` runs only when a dialog is about to be shown, once per process", async () => {
+  const defaults = fakeExec(() => ({ stdout: Buffer.from(defaultsOutput("es-AR")) }));
+  const lang = memoizedLanguage(defaults.exec);
+  const variables = { TYPED: { sensitive: true, source: { kind: "prompt" }, targets: ["gh"] } };
+  const policy = { version: 1, project: "p", targets: { gh: { provider: "github", repo: "acme/web" } }, variables };
+  const h = harness({ policy, lang: undefined, prompt: null, decision: "once" });
+  h.deps.lang = lang;
+  for (const argv of [["plan"], ["validate"], ["doctor"], ["audit", "list"], ["trust", "list"], ["config", "show"], ["version"]]) {
+    await run(argv, h.deps);
+    assert.equal(defaults.calls.length, 0, `${argv.join(" ")} must not look up the language`);
+  }
+  const human = createMacDialogs(defaults.exec, "darwin", lang);
+  assert.equal(defaults.calls.length, 0, "building the dialogs does not either");
+  await run(["apply"], h.deps);
+  assert.equal(h.human.dialogs.length, 2, "the apply dialog and the hidden prompt");
+  assert.equal(defaults.calls.length, 1, "found once for every dialog of the process");
+  assert.equal(defaults.calls[0]!.command, "/usr/bin/defaults");
+  assert.match(h.human.dialogs[0]!.title, /aprobar/, "in Spanish");
+  assert.equal(await human.approve("t", ["a"]), false);
+  assert.equal(defaults.calls.filter((c) => c.command === "/usr/bin/defaults").length, 1, "never looked up twice");
+});
+
+/** osacompile + osadecompile of `script` (no dialog is shown); null where the tools do not exist. */
+function decompiled(script: string): string | null {
+  if (process.platform !== "darwin" || !existsSync("/usr/bin/osacompile") || !existsSync("/usr/bin/osadecompile")) return null;
+  const dir = mkdtempSync(join(tmpdir(), "zks-osa-"));
+  try {
+    writeFileSync(join(dir, "dialog.applescript"), script);
+    const compiled = spawnSync("/usr/bin/osacompile", ["-o", join(dir, "dialog.scpt"), join(dir, "dialog.applescript")], { encoding: "utf8" });
+    assert.equal(compiled.status, 0, `${compiled.stderr}\n${script}`);
+    const out = spawnSync("/usr/bin/osadecompile", [join(dir, "dialog.scpt")], { encoding: "utf8" });
+    assert.equal(out.status, 0, out.stderr);
+    return out.stdout;
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+}
+
+const PAYLOADS = [
+  'plain', '"', '\\', '\\"', '"\\', 'say "hi"', '" & (do shell script "id") & "', '"\nend tell\ndo shell script "id"\n"',
+  '\\" & quit & "', "it's", "line one\nline two", "cr\rcr", "tab\tstop", "\u2028\u2029", "\u202e rtl \u2066x\u2069", "\u200b\ufeff",
+  "-- comment", "(* comment *)", "\u00ab\u00bb \u00ac continued", "\u00bfA\u00f1o? \u00a1S\u00ed!", "\u0000nul", "\u001b[31mred", "\u0430\u0440\u0440",
+  "a".repeat(2000), 'end tell', "tell application \"Finder\" to quit", "return \"deny\"", "on error", "} default button {", '", "Aprobar"', "set r to 1", "\\\\\\", "`id`",
+];
+
+/** Every string literal emptied: what is left is the statements of the script, which no payload may change. */
+const skeleton = (text: string): string => text.replace(/"(?:[^"\\]|\\[\s\S])*"/g, '""');
+
+for (const lang of ["en", "es"] as Lang[]) {
+  test(`${lang}: ${PAYLOADS.length} hostile payloads in the title, the lines and the prompt only ever change string literals`, async () => {
+    if (decompiled("return 1") === null) return;
+    const scriptsFor = async (title: string, line: string) => {
+      const scripts: string[] = [];
+      const human = createMacDialogs(fakeExec((call) => (scripts.push(call.input), { stdout: Buffer.from("deny\n") })).exec, "darwin", lang);
+      await human.approve(title, [line, `second ${line}`]);
+      await human.approveWithTrust(title, [line]);
+      await human.promptSecret(title, line);
+      return scripts;
+    };
+    const benign = (await scriptsFor("t", "x")).map((script) => skeleton(decompiled(script)!));
+    for (const payload of PAYLOADS) {
+      const scripts = await scriptsFor(payload, payload);
+      assert.equal(scripts.length, 3);
+      scripts.forEach((script, i) => assert.equal(skeleton(decompiled(script)!), benign[i], `${JSON.stringify(payload)} changed the script`));
+    }
+  });
+}
+
+test("an item with no recorded capture is shown as an unknown place, in both languages", () => {
+  assert.equal(UNKNOWN_PLACE, "unknown");
+  for (const [lang, text] of [["en", "an unknown place"], ["es", "un lugar desconocido"]] as const) {
+    const fill = messagesFor(lang).fillStored({ store: "a/b", origin: "https://x.example", from: UNKNOWN_PLACE, changed: false });
+    const login = messagesFor(lang).login({ origin: "https://x.example", url: "https://x.example/l", user: "u", item: "a/b", from: UNKNOWN_PLACE, changed: true, browser: { isolated: false, space: "4", page: "p1" } });
+    assert.ok(fill.lines.join("\n").includes(text) && login.lines.join("\n").includes(text), lang);
+  }
 });

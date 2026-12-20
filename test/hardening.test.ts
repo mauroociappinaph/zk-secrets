@@ -104,15 +104,14 @@ test("S5: the approval dialog shows the real destination of every write", async 
   assert.equal(out.exitCode, 3);
   assert.deepEqual(h.human.approvals[0], [
     'zks wants to save 6 values for project "hismia-web". Values are never shown here. Approve only if you asked for this.',
+    "- STRIPE_SECRET_KEY (secret) -> Vercel project prj_1 (team team_1, production + preview, branch main); value: from the Keychain hismia/stripe [NEW place]",
+    "- STRIPE_SECRET_KEY (secret) -> AWS SSM /hismia/prod/STRIPE_SECRET_KEY (sa-east-1, role w@123456789012, profile prod, key alias/hismia); value: from the Keychain hismia/stripe [NEW place]",
+    "- STRIPE_SECRET_KEY (secret) -> AWS Secrets Manager hismia/prod/STRIPE_SECRET_KEY (sa-east-1); value: from the Keychain hismia/stripe [NEW place]",
+    "- STRIPE_SECRET_KEY (secret) -> GitHub acme/web (environment production), as secret; value: from the Keychain hismia/stripe [NEW place]",
+    "- STRIPE_SECRET_KEY (secret) -> Railway project p1 (environment e1, service s1); value: from the Keychain hismia/stripe [NEW place]",
+    "- STRIPE_SECRET_KEY (secret) -> Supabase project abcdefghijklmnopqrst; value: from the Keychain hismia/stripe [NEW place]",
     "",
-    "- STRIPE_SECRET_KEY (secret) -> Vercel, project prj_1, team team_1, environments production + preview, branch main. Value: read from the Keychain (saved as hismia/stripe). [NEW place]",
-    "- STRIPE_SECRET_KEY (secret) -> AWS Parameter Store, region sa-east-1, name /hismia/prod/STRIPE_SECRET_KEY, access role arn:aws:iam::123456789012:role/w, profile prod, encryption key alias/hismia. Value: read from the Keychain (saved as hismia/stripe). [NEW place]",
-    "- STRIPE_SECRET_KEY (secret) -> AWS Secrets Manager, region sa-east-1, name hismia/prod/STRIPE_SECRET_KEY. Value: read from the Keychain (saved as hismia/stripe). [NEW place]",
-    "- STRIPE_SECRET_KEY (secret) -> GitHub, repository acme/web, environment production, saved as a secret. Value: read from the Keychain (saved as hismia/stripe). [NEW place]",
-    "- STRIPE_SECRET_KEY (secret) -> Railway, project p1, environment e1, service s1. Value: read from the Keychain (saved as hismia/stripe). [NEW place]",
-    "- STRIPE_SECRET_KEY (secret) -> Supabase, project abcdefghijklmnopqrst. Value: read from the Keychain (saved as hismia/stripe). [NEW place]",
-    "",
-    '"Always approve here": saves now and never asks again for the places marked NEW (their whole team, owner, project or AWS account), in every project. Undo it with: zks trust remove. "Approve this time" asks again next time.',
+    '"Always approve here" saves now and stops asking, in every project, for: each place marked NEW as a whole (Vercel team, AWS profile + role + region, GitHub owner, Railway project, Supabase project). Rotations and clipboard reads still ask. Undo: zks trust list, then zks trust remove <key>.',
   ]);
 });
 

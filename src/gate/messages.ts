@@ -95,7 +95,8 @@ export interface Messages {
     writes: WriteLine[];
     rotate?: { name: string; rebuilt: string[] };
     clipboard: string[];
-    anyNew: boolean;
+    /** One write per distinct place that is not trusted yet; the "Always approve here" note names what each would trust. */
+    newPlaces: Operation[];
   }): Dialog;
   run(input: RunDialogInput): Dialog;
   revokeDatabaseCredentials(input: { name: string; engine: string; database: string; host: string }): Dialog;
@@ -118,69 +119,83 @@ export type WhereInput =
   | { isolated: true; origin: string | null; profile: string }
   | { isolated: false; origin: string | null; space: string; page: string };
 
-/** Where an item came from; "unknown" is what the audit log says when no capture is recorded. */
+/** What the audit log records as the place of an item that was never captured: shown as "an unknown place". */
+export const UNKNOWN_PLACE = "unknown";
 const placeOf = (lang: Lang, from: string): string =>
-  from === "unknown" ? (lang === "es" ? "un lugar desconocido" : "an unknown place") : from;
+  from === UNKNOWN_PLACE ? (lang === "es" ? "un lugar desconocido" : "an unknown place") : from;
+
+/**
+ * The dialog size limits, in one place. A dialog lists at most MAX_WRITES_PER_DIALOG writes, one line each,
+ * plus DIALOG_OVERHEAD_LINES: up to 2 header lines (rotate), 1 blank line and up to 2 footer lines (the
+ * clipboard note and the "Always approve here" note). 20 + 5 = 25: a full rotate that reads the clipboard
+ * and writes to new places still fits. A line may hold 420 characters (long paths, AWS role/key ids) and the
+ * whole text 6000: past any limit zks refuses with dialog_too_long and shows nothing, it never cuts a line.
+ */
+export const MAX_WRITES_PER_DIALOG = 20;
+export const DIALOG_OVERHEAD_LINES = 5;
+export const MAX_DIALOG_LINES = MAX_WRITES_PER_DIALOG + DIALOG_OVERHEAD_LINES;
+export const DIALOG_LINE_LIMIT = 420;
 
 const one = (n: number, singular: string, plural: string): string => `${n} ${n === 1 ? singular : plural}`;
 
+/** arn:aws:iam::123456789012:role/path/zks-deploy -> zks-deploy@123456789012 (anything else is shown whole). */
+function shortRole(arn: string): string {
+  const m = /^arn:aws[a-z-]*:iam::(\d{12}):role\/(?:.*\/)?([^/]+)$/.exec(arn);
+  return m ? `${m[2]}@${m[1]}` : arn;
+}
+
+/** A long key id keeps its last 8 characters: enough to tell keys apart. */
+const shortKey = (id: string): string => (id.length <= 24 ? id : `...${id.slice(-8)}`);
+
 function generateText(lang: Lang, source: GenerateSource): string {
-  const format = source.format ?? "random";
   const en = lang === "en";
-  switch (format) {
+  switch (source.format ?? "random") {
     case "random":
-      return en
-        ? `a NEW random value made by zks (${source.bytes ?? 32} bytes), different every time`
-        : `un valor aleatorio NUEVO creado por zks (${source.bytes ?? 32} bytes), distinto cada vez`;
+      return en ? `a NEW random value (${source.bytes ?? 32} bytes)` : `un valor aleatorio NUEVO (${source.bytes ?? 32} bytes)`;
     case "password":
       return en
-        ? `a NEW password made by zks (${source.length ?? PASSWORD_DEFAULT_LENGTH} characters), different every time`
-        : `una contraseña NUEVA creada por zks (${source.length ?? PASSWORD_DEFAULT_LENGTH} caracteres), distinta cada vez`;
+        ? `a NEW password (${source.length ?? PASSWORD_DEFAULT_LENGTH} characters)`
+        : `una contraseña NUEVA (${source.length ?? PASSWORD_DEFAULT_LENGTH} caracteres)`;
     case "rsa-private-key":
-      return en
-        ? `a NEW RSA private key made by zks (${source.bits ?? RSA_DEFAULT_BITS} bits), different every time`
-        : `una clave privada RSA NUEVA creada por zks (${source.bits ?? RSA_DEFAULT_BITS} bits), distinta cada vez`;
+      return en ? `a NEW RSA private key (${source.bits ?? RSA_DEFAULT_BITS} bits)` : `una clave privada RSA NUEVA (${source.bits ?? RSA_DEFAULT_BITS} bits)`;
     case "uuid":
-      return en ? "a NEW random identifier (UUID) made by zks, different every time" : "un identificador aleatorio (UUID) NUEVO creado por zks, distinto cada vez";
+      return en ? "a NEW UUID" : "un UUID NUEVO";
     case "jwt-secret":
-      return en
-        ? "a NEW signing key for login tokens (JWT) made by zks, different every time"
-        : "una clave NUEVA para firmar tokens de inicio de sesión (JWT) creada por zks, distinta cada vez";
+      return en ? "a NEW JWT signing key" : "una clave NUEVA para firmar JWT";
     case "ed25519-private-key":
-      return en
-        ? "a NEW Ed25519 private key made by zks, different every time"
-        : "una clave privada Ed25519 NUEVA creada por zks, distinta cada vez";
+      return en ? "a NEW Ed25519 private key" : "una clave privada Ed25519 NUEVA";
   }
 }
 
+/** Where the value comes from, short enough to follow "value: " on a write line. */
 function sourceText(lang: Lang, source: SourceSpec | undefined, cwd: string): string {
   const en = lang === "en";
   if (!source) return en ? "a fixed value from the policy file" : "un valor fijo del archivo de política";
   switch (source.kind) {
     case "op":
-      return en ? `read from 1Password (${source.ref})` : `leído de 1Password (${source.ref})`;
+      return en ? `from 1Password ${source.ref}` : `de 1Password ${source.ref}`;
     case "keychain":
-      return en
-        ? `read from the Keychain (saved as ${source.service}/${source.account})`
-        : `leído del Llavero (guardado como ${source.service}/${source.account})`;
+      return en ? `from the Keychain ${source.service}/${source.account}` : `del Llavero ${source.service}/${source.account}`;
     case "prompt":
       return en ? "typed by you in a hidden box" : "escrito por usted en un cuadro oculto";
     case "clipboard":
-      return en ? "taken from the clipboard (cleared afterwards if unchanged)" : "tomado del portapapeles (se borra después si no cambió)";
+      return en ? "from the clipboard (cleared afterwards)" : "del portapapeles (se borra después)";
     case "generate":
       return generateText(lang, source);
     case "dotenv": {
       const file = resolvePath(cwd, source.path);
-      return en
-        ? `read from the file ${file}${source.key ? ` (entry ${source.key})` : ""}`
-        : `leído del archivo ${file}${source.key ? ` (entrada ${source.key})` : ""}`;
+      const entry = source.key ? ` (${en ? "entry" : "entrada"} ${source.key})` : "";
+      return en ? `from the file ${file}${entry}` : `del archivo ${file}${entry}`;
     }
     case "db-credential": {
       const engine = source.engine ?? "postgres";
-      const port = source.port ? `:${source.port}` : "";
+      const db = `${engine} ${source.database}@${source.host}${source.port ? `:${source.port}` : ""}`;
+      const ttl = source.ttl ?? "1h";
+      const grants = source.grants ?? "read";
+      const tls = source.tls ?? "require";
       return en
-        ? `a NEW temporary database login (${engine} ${source.database} on ${source.host}${port}, admin ${source.username}, valid ${source.ttl ?? "1h"}, ${source.grants ?? "read"} access, encryption ${source.tls ?? "require"})`
-        : `un acceso NUEVO y temporal a la base de datos (${engine} ${source.database} en ${source.host}${port}, admin ${source.username}, vigente ${source.ttl ?? "1h"}, acceso ${source.grants ?? "read"}, cifrado ${source.tls ?? "require"})`;
+        ? `a NEW temporary database login (${db}, admin ${source.username}, ${ttl}, ${grants}, encryption ${tls})`
+        : `un acceso temporal NUEVO a la base de datos (${db}, admin ${source.username}, ${ttl}, ${grants}, cifrado ${tls})`;
     }
     case "public-key":
       return en ? `the public key of ${source.of}` : `la clave pública de ${source.of}`;
@@ -189,60 +204,188 @@ function sourceText(lang: Lang, source: SourceSpec | undefined, cwd: string): st
   }
 }
 
+const parts = (...items: Array<string | false | undefined>): string => items.filter((i): i is string => typeof i === "string" && i !== "").join(", ");
+
+/** The place, with every identifier the human needs to recognise it, as short as possible. */
 function destinationText(lang: Lang, op: Operation): string {
   const en = lang === "en";
   const target = op.target;
   switch (target.provider) {
     case "vercel": {
-      const envs = target.environments.join(" + ");
-      return en
-        ? `Vercel, project ${target.projectId}${target.teamId ? `, team ${target.teamId}` : ""}, ${target.environments.length === 1 ? "environment" : "environments"} ${envs}${target.gitBranch ? `, branch ${target.gitBranch}` : ""}`
-        : `Vercel, proyecto ${target.projectId}${target.teamId ? `, equipo ${target.teamId}` : ""}, ${target.environments.length === 1 ? "entorno" : "entornos"} ${envs}${target.gitBranch ? `, rama ${target.gitBranch}` : ""}`;
+      const detail = parts(
+        target.teamId && (en ? `team ${target.teamId}` : `equipo ${target.teamId}`),
+        target.environments.join(" + "),
+        target.gitBranch && (en ? `branch ${target.gitBranch}` : `rama ${target.gitBranch}`),
+      );
+      return en ? `Vercel project ${target.projectId} (${detail})` : `Vercel, proyecto ${target.projectId} (${detail})`;
     }
     case "aws-ssm":
     case "aws-sm": {
-      const service = target.provider === "aws-ssm" ? "AWS Parameter Store" : "AWS Secrets Manager";
-      return en
-        ? `${service}, region ${target.region}, name ${target.prefix}${op.name}` +
-            `${target.roleArn ? `, access role ${target.roleArn}` : ""}${target.profile ? `, profile ${target.profile}` : ""}` +
-            `${target.kmsKeyId ? `, encryption key ${target.kmsKeyId}` : ""}`
-        : `${service}, región ${target.region}, nombre ${target.prefix}${op.name}` +
-            `${target.roleArn ? `, rol de acceso ${target.roleArn}` : ""}${target.profile ? `, perfil ${target.profile}` : ""}` +
-            `${target.kmsKeyId ? `, clave de cifrado ${target.kmsKeyId}` : ""}`;
+      const service = target.provider === "aws-ssm" ? "AWS SSM" : "AWS Secrets Manager";
+      const detail = parts(
+        target.region,
+        target.roleArn && (en ? `role ${shortRole(target.roleArn)}` : `rol ${shortRole(target.roleArn)}`),
+        target.profile && (en ? `profile ${target.profile}` : `perfil ${target.profile}`),
+        target.kmsKeyId && (en ? `key ${shortKey(target.kmsKeyId)}` : `clave ${shortKey(target.kmsKeyId)}`),
+      );
+      return `${service} ${target.prefix}${op.name} (${detail})`;
     }
     case "github": {
-      const sensitive = op.variable.sensitive;
-      return en
-        ? `GitHub, repository ${target.repo}${target.environment ? `, environment ${target.environment}` : ""}, saved as a ${sensitive ? "secret" : "variable"}`
-        : `GitHub, repositorio ${target.repo}${target.environment ? `, entorno ${target.environment}` : ""}, guardado como ${sensitive ? "secreto" : "variable"}`;
+      const kind = op.variable.sensitive ? (en ? "secret" : "secreto") : "variable";
+      const env = target.environment ? ` (${en ? "environment" : "entorno"} ${target.environment})` : "";
+      return `GitHub ${target.repo}${env}, ${en ? "as" : "como"} ${kind}`;
     }
-    case "railway":
-      return en
-        ? `Railway, project ${target.projectId}, environment ${target.environmentId}${target.serviceId ? `, service ${target.serviceId}` : ""}`
-        : `Railway, proyecto ${target.projectId}, entorno ${target.environmentId}${target.serviceId ? `, servicio ${target.serviceId}` : ""}`;
+    case "railway": {
+      const detail = parts(
+        en ? `environment ${target.environmentId}` : `entorno ${target.environmentId}`,
+        target.serviceId && (en ? `service ${target.serviceId}` : `servicio ${target.serviceId}`),
+      );
+      return en ? `Railway project ${target.projectId} (${detail})` : `Railway, proyecto ${target.projectId} (${detail})`;
+    }
     case "supabase":
-      return en ? `Supabase, project ${target.projectRef}` : `Supabase, proyecto ${target.projectRef}`;
-    case "netlify":
-      return en
-        ? `Netlify, account ${target.accountId}${target.siteId ? `, site ${target.siteId}` : ""}, context ${target.context}`
-        : `Netlify, cuenta ${target.accountId}${target.siteId ? `, sitio ${target.siteId}` : ""}, contexto ${target.context}`;
+      return en ? `Supabase project ${target.projectRef}` : `Supabase, proyecto ${target.projectRef}`;
+    case "netlify": {
+      const detail = parts(target.siteId && (en ? `site ${target.siteId}` : `sitio ${target.siteId}`), en ? `context ${target.context}` : `contexto ${target.context}`);
+      return en ? `Netlify account ${target.accountId} (${detail})` : `Netlify, cuenta ${target.accountId} (${detail})`;
+    }
     case "docker-swarm":
       return en
-        ? `Docker Swarm, secret ${op.name} on ${target.host}${target.replace === true ? " (replaces an existing one)" : ""}`
+        ? `Docker Swarm secret ${op.name} at ${target.host}${target.replace === true ? " (replaces an existing one)" : ""}`
         : `Docker Swarm, secreto ${op.name} en ${target.host}${target.replace === true ? " (reemplaza uno existente)" : ""}`;
     case "compose":
-      return en
-        ? `the Docker Compose secret file ${join(target.dir, op.name)} (plain text on this Mac)`
-        : `el archivo de secreto de Docker Compose ${join(target.dir, op.name)} (texto sin cifrar en este Mac)`;
+      return en ? `Compose secret file ${join(target.dir, op.name)} (plain text)` : `archivo de secreto de Compose ${join(target.dir, op.name)} (texto sin cifrar)`;
     case "dotenv":
-      return en
-        ? `file ${target.path} (plain text .env file)`
-        : `archivo ${target.path} (archivo .env en texto sin cifrar)`;
+      return en ? `file ${target.path} (plain text .env)` : `archivo ${target.path} (.env en texto sin cifrar)`;
     case "cpanel":
       return en
-        ? `cPanel server ${target.origin}, file ${target.path}, account ${target.user}`
-        : `servidor cPanel ${target.origin}, archivo ${target.path}, cuenta ${target.user}`;
+        ? `cPanel file ${target.path} on ${target.origin} (account ${target.user})`
+        : `cPanel, archivo ${target.path} en ${target.origin} (cuenta ${target.user})`;
   }
+}
+
+/** What "Always approve here" trusts for the place of `op` (the same scope as its trust key, see policy/trust.ts). */
+function scopeText(lang: Lang, op: Operation): string {
+  const en = lang === "en";
+  const target = op.target;
+  switch (target.provider) {
+    case "vercel":
+      if (target.teamId === undefined) return en ? "your personal Vercel account (all its projects)" : "su cuenta personal de Vercel (todos sus proyectos)";
+      return en ? `Vercel team ${target.teamId} (all its projects)` : `el equipo ${target.teamId} de Vercel (todos sus proyectos)`;
+    case "github": {
+      const owner = (target.repo.split("/")[0] as string).toLowerCase();
+      return en ? `GitHub owner ${owner} (all its repositories)` : `el dueño ${owner} de GitHub (todos sus repositorios)`;
+    }
+    case "aws-ssm":
+    case "aws-sm": {
+      const profile = target.profile ?? "default";
+      const role = target.roleArn ? shortRole(target.roleArn) : "";
+      return en
+        ? `AWS profile ${profile}, ${role ? `role ${role}` : "no role"}, region ${target.region} (any name)`
+        : `AWS perfil ${profile}, ${role ? `rol ${role}` : "sin rol"}, región ${target.region} (cualquier nombre)`;
+    }
+    case "railway":
+      return en ? `Railway project ${target.projectId}` : `el proyecto ${target.projectId} de Railway`;
+    case "supabase":
+      return en ? `Supabase project ${target.projectRef}` : `el proyecto ${target.projectRef} de Supabase`;
+    case "netlify":
+      return en ? `Netlify account ${target.accountId} (all its sites)` : `la cuenta ${target.accountId} de Netlify (todos sus sitios)`;
+    case "docker-swarm":
+      return en ? `Docker Swarm at ${target.host}` : `Docker Swarm en ${target.host}`;
+    case "compose":
+      return en ? `the folder ${target.dir}` : `la carpeta ${target.dir}`;
+    case "dotenv":
+      return en ? `the file ${target.path}` : `el archivo ${target.path}`;
+    case "cpanel":
+      return en
+        ? `the cPanel file ${target.path} on ${target.origin} (account ${target.user})`
+        : `el archivo cPanel ${target.path} en ${target.origin} (cuenta ${target.user})`;
+  }
+}
+
+/** The kind of thing "Always approve here" trusts for the place of `op`, without its name. */
+function kindText(lang: Lang, op: Operation): string {
+  const en = lang === "en";
+  const target = op.target;
+  switch (target.provider) {
+    case "vercel":
+      return target.teamId === undefined ? (en ? "personal Vercel account" : "cuenta personal de Vercel") : en ? "Vercel team" : "equipo de Vercel";
+    case "github":
+      return en ? "GitHub owner" : "dueño de GitHub";
+    case "aws-ssm":
+    case "aws-sm":
+      return en ? "AWS profile + role + region" : "AWS perfil + rol + región";
+    case "railway":
+      return en ? "Railway project" : "proyecto de Railway";
+    case "supabase":
+      return en ? "Supabase project" : "proyecto de Supabase";
+    case "netlify":
+      return en ? "Netlify account" : "cuenta de Netlify";
+    case "docker-swarm":
+      return en ? "Docker Swarm host" : "host de Docker Swarm";
+    case "compose":
+      return en ? "Compose folder" : "carpeta de Compose";
+    case "dotenv":
+      return en ? ".env file" : "archivo .env";
+    case "cpanel":
+      return en ? "cPanel file" : "archivo cPanel";
+  }
+}
+
+/** The line under the writes that explains "Always approve here"; one line, within the limit. */
+function alwaysNote(lang: Lang, buttons: Buttons, places: Operation[]): string {
+  const en = lang === "en";
+  const head = en
+    ? `"${buttons.approveAlways}" saves now and stops asking, in every project, for: `
+    : `"${buttons.approveAlways}" guarda ahora y deja de preguntar, en todos los proyectos, por: `;
+  const tail = en
+    ? ". Rotations and clipboard reads still ask. Undo: zks trust list, then zks trust remove <key>."
+    : ". Las rotaciones y las lecturas del portapapeles siguen preguntando. Deshacer: zks trust list y luego zks trust remove <clave>.";
+  const scopes = [...new Set(places.map((op) => scopeText(lang, op)))].join("; ");
+  // Too many places to name each one: say which kind of thing is trusted as a whole for the ones marked NEW.
+  const kinds = [...new Set(places.map((op) => kindText(lang, op)))].join(", ");
+  const generic = en ? `each place marked NEW as a whole (${kinds})` : `cada lugar marcado como NUEVO, completo (${kinds})`;
+  const bare = en ? "each place marked NEW as a whole" : "cada lugar marcado como NUEVO, completo";
+  const room = DIALOG_LINE_LIMIT - 20 - head.length - tail.length;
+  return head + [scopes, generic, bare].find((text) => text.length <= room)! + tail;
+}
+
+/** The lines of an apply or rotate dialog: header, one line per write, a blank line and the notes. */
+function writesLines(lang: Lang, buttons: Buttons, input: Parameters<Messages["writes"]>[0]): string[] {
+  const en = lang === "en";
+  const { project, writes, rotate, clipboard, newPlaces } = input;
+  let header: string[];
+  if (rotate) {
+    const rebuilt = rotate.rebuilt.join(", ");
+    header = en
+      ? [
+          `zks wants to rotate ${rotate.name} in project "${project}": a NEW value replaces the current one in ${one(writes.length, "place", "places")}.` +
+            (rebuilt ? ` Values built from it (${rebuilt}) are rebuilt with the new value.` : ""),
+          "The old value is NOT cancelled at the services: if it leaked, cancel it there too.",
+        ]
+      : [
+          `zks quiere rotar ${rotate.name} en el proyecto "${project}": un valor NUEVO reemplaza al actual en ${one(writes.length, "lugar", "lugares")}.` +
+            (rebuilt ? ` Los valores armados con él (${rebuilt}) se rehacen con el valor nuevo.` : ""),
+          "El valor anterior NO se anula en los servicios: si se filtró, también hay que anularlo allí.",
+        ];
+  } else {
+    header = [
+      en
+        ? `zks wants to save ${one(writes.length, "value", "values")} for project "${project}". Values are never shown here. Approve only if you asked for this.`
+        : `zks quiere guardar ${one(writes.length, "valor", "valores")} del proyecto "${project}". Aquí nunca se muestran los valores. Aprobar solo si fue usted quien lo pidió.`,
+    ];
+  }
+  const lines = [...header];
+  for (const w of writes) {
+    lines.push(
+      en
+        ? `- ${w.name} (${w.secret ? "secret" : "not secret"}) -> ${w.destination}; value: ${w.source}${w.isNew ? " [NEW place]" : ""}`
+        : `- ${w.name} (${w.secret ? "secreto" : "no secreto"}) -> ${w.destination}; valor: ${w.source}${w.isNew ? " [LUGAR NUEVO]" : ""}`,
+    );
+  }
+  const footer: string[] = [];
+  if (clipboard.length > 0) footer.push(en ? `This reads the clipboard: ${clipboard.join(", ")}.` : `Esto lee el portapapeles: ${clipboard.join(", ")}.`);
+  if (newPlaces.length > 0) footer.push(alwaysNote(lang, buttons, newPlaces));
+  return footer.length > 0 ? [...lines, "", ...footer] : lines;
 }
 
 const EN: Messages = {
@@ -257,29 +400,10 @@ const EN: Messages = {
   andMore: (n) => `and ${n} more`,
   destination: (op) => destinationText("en", op),
   source: (source, cwd) => sourceText("en", source, cwd),
-  writes({ project, writes, rotate, clipboard, anyNew }) {
-    const header = rotate
-      ? [
-          `zks wants to rotate ${rotate.name} in project "${project}": a NEW value replaces the current one in ${one(writes.length, "place", "places")}.` +
-            (rotate.rebuilt.length > 0 ? ` Values built from it (${rotate.rebuilt.join(", ")}) are rebuilt with the new value.` : ""),
-          "The old value is NOT cancelled at the services: if it leaked, cancel it there too.",
-        ]
-      : [
-          `zks wants to save ${one(writes.length, "value", "values")} for project "${project}". Values are never shown here. Approve only if you asked for this.`,
-        ];
-    const lines = [...header, ""];
-    for (const w of writes) {
-      lines.push(`- ${w.name} (${w.secret ? "secret" : "not secret"}) -> ${w.destination}. Value: ${w.source}.${w.isNew ? " [NEW place]" : ""}`);
-    }
-    if (clipboard.length > 0) lines.push("", `This reads the clipboard: ${clipboard.join(", ")}.`);
-    if (anyNew) {
-      lines.push(
-        "",
-        `"${EN.buttons.approveAlways}": saves now and never asks again for the places marked NEW (their whole team, owner, project or AWS account), in every project. Undo it with: zks trust remove. "${EN.buttons.approveOnce}" asks again next time.`,
-      );
-    }
-    return { title: rotate ? "zks: approve a secret rotation" : "zks: approve saving secrets", lines };
-  },
+  writes: (input) => ({
+    title: input.rotate ? "zks: approve a secret rotation" : "zks: approve saving secrets",
+    lines: writesLines("en", EN.buttons, input),
+  }),
   run({ project, command, args, dir, variables }) {
     return {
       title: "zks: approve running a command with secrets",
@@ -290,7 +414,7 @@ const EN: Messages = {
         args,
         `Folder: ${dir}`,
         "Values it will receive:",
-        ...variables.map((v) => `- ${v.name} (${v.secret ? "secret" : "not secret"}): ${v.source}`),
+        ...variables.map((v) => `- ${v.name} (${v.secret ? "secret" : "not secret"}); value: ${v.source}`),
         "",
         `Risk: the command, and every program it starts, can read these values. zks asks every time. Approve only if you recognize the command; otherwise choose "${EN.buttons.deny}".`,
       ],
@@ -453,29 +577,10 @@ const ES: Messages = {
   andMore: (n) => `y ${n} más`,
   destination: (op) => destinationText("es", op),
   source: (source, cwd) => sourceText("es", source, cwd),
-  writes({ project, writes, rotate, clipboard, anyNew }) {
-    const header = rotate
-      ? [
-          `zks quiere rotar ${rotate.name} en el proyecto "${project}": un valor NUEVO reemplaza al actual en ${one(writes.length, "lugar", "lugares")}.` +
-            (rotate.rebuilt.length > 0 ? ` Los valores armados con él (${rotate.rebuilt.join(", ")}) se rehacen con el valor nuevo.` : ""),
-          "El valor anterior NO se anula en los servicios: si se filtró, también hay que anularlo allí.",
-        ]
-      : [
-          `zks quiere guardar ${one(writes.length, "valor", "valores")} del proyecto "${project}". Aquí nunca se muestran los valores. Aprobar solo si fue usted quien lo pidió.`,
-        ];
-    const lines = [...header, ""];
-    for (const w of writes) {
-      lines.push(`- ${w.name} (${w.secret ? "secreto" : "no secreto"}) -> ${w.destination}. Valor: ${w.source}.${w.isNew ? " [LUGAR NUEVO]" : ""}`);
-    }
-    if (clipboard.length > 0) lines.push("", `Esto lee el portapapeles: ${clipboard.join(", ")}.`);
-    if (anyNew) {
-      lines.push(
-        "",
-        `"${ES.buttons.approveAlways}": guarda ahora y no vuelve a preguntar por los lugares marcados como NUEVO (todo su equipo, dueño, proyecto o cuenta de AWS), en todos los proyectos. Se deshace con: zks trust remove. "${ES.buttons.approveOnce}" vuelve a preguntar la próxima vez.`,
-      );
-    }
-    return { title: rotate ? "zks: aprobar la rotación de un secreto" : "zks: aprobar el guardado de secretos", lines };
-  },
+  writes: (input) => ({
+    title: input.rotate ? "zks: aprobar la rotación de un secreto" : "zks: aprobar el guardado de secretos",
+    lines: writesLines("es", ES.buttons, input),
+  }),
   run({ project, command, args, dir, variables }) {
     return {
       title: "zks: aprobar ejecutar un comando con secretos",
@@ -486,7 +591,7 @@ const ES: Messages = {
         args,
         `Carpeta: ${dir}`,
         "Valores que recibirá:",
-        ...variables.map((v) => `- ${v.name} (${v.secret ? "secreto" : "no secreto"}): ${v.source}`),
+        ...variables.map((v) => `- ${v.name} (${v.secret ? "secreto" : "no secreto"}); valor: ${v.source}`),
         "",
         `Riesgo: el comando, y todo programa que inicie, puede leer estos valores. zks pregunta cada vez. Aprobar solo si se reconoce el comando; si no, elegir "${ES.buttons.deny}".`,
       ],
@@ -512,16 +617,16 @@ const ES: Messages = {
   }),
   importAudit(i) {
     return {
-      title: "zks: aprobar agregar registros de auditoría",
+      title: "zks: aprobar agregar entradas de auditoría",
       lines: [
-        `zks quiere agregar ${one(i.count, "registro", "registros")} de un archivo a su registro de auditoría (la lista de lo que hizo zks).`,
+        `zks quiere agregar ${one(i.count, "entrada", "entradas")} de un archivo a su historial de auditoría (la lista de lo que hizo zks).`,
         `Proyectos: ${i.projects}`,
         `Hecho por: ${i.actors}`,
         `Período: de ${i.from} a ${i.to}`,
         `Acciones: ${i.actions}`,
         `Cómo dice el archivo que se aprobaron: ${i.approvals}`,
-        "El archivo continúa el registro actual sin huecos ni cambios.",
-        `Riesgo: los registros se agregan tal cual. Aprobar solo un archivo de confianza; si no, elegir "${ES.buttons.deny}".`,
+        "El archivo continúa el historial actual sin huecos ni cambios.",
+        `Riesgo: las entradas se agregan tal cual. Aprobar solo un archivo de confianza; si no, elegir "${ES.buttons.deny}".`,
       ],
     };
   },
@@ -529,18 +634,18 @@ const ES: Messages = {
     return {
       title: "zks: aprobar restaurar una copia de seguridad",
       lines: [
-        "zks quiere REEMPLAZAR su registro de auditoría, su lista de lugares siempre aprobados y su control contra alteraciones por los de una copia de seguridad.",
+        "zks quiere REEMPLAZAR su historial de auditoría, su lista de lugares siempre aprobados y su control contra alteraciones por los de una copia de seguridad.",
         ...(i.divergenceAt
           ? [
-              `ADVERTENCIA: la historia de la copia difiere de este registro en el registro ${i.divergenceAt.record}. Al aprobar se descartan los registros locales desde ese punto (${i.divergenceAt.lost} de ${i.divergenceAt.total}).`,
+              `ADVERTENCIA: el historial de la copia difiere del actual desde la entrada ${i.divergenceAt.record}. Al aprobar se descartan las entradas locales desde ese punto (${i.divergenceAt.lost} de ${i.divergenceAt.total}).`,
             ]
           : []),
-        ...(i.compareFailed ? ["ADVERTENCIA: no se pudo comparar el registro local con la copia. Al aprobar podrían descartarse registros locales."] : []),
-        ...(i.backupOlder ? ["ADVERTENCIA: la copia es MÁS ANTIGUA que el registro local. Se perderán algunos registros."] : []),
-        `Copia: ${one(i.backupRecords, "registro de auditoría", "registros de auditoría")} y ${one(i.placesCount, "lugar siempre aprobado", "lugares siempre aprobados")}:`,
+        ...(i.compareFailed ? ["ADVERTENCIA: no se pudo comparar el historial local con la copia. Al aprobar podrían descartarse entradas locales."] : []),
+        ...(i.backupOlder ? ["ADVERTENCIA: la copia es MÁS ANTIGUA que el historial local. Se perderán algunas entradas."] : []),
+        `Copia: ${one(i.backupRecords, "entrada de auditoría", "entradas de auditoría")} y ${one(i.placesCount, "lugar siempre aprobado", "lugares siempre aprobados")}:`,
         ...i.places.map((p) => `  ${p}`),
         ...(i.morePlaces > 0 ? [`  y ${i.morePlaces} más`] : []),
-        `Ahora: ${one(i.currentRecords, "registro de auditoría", "registros de auditoría")}.`,
+        `Ahora: ${one(i.currentRecords, "entrada de auditoría", "entradas de auditoría")}.`,
         `Riesgo: esto no se puede deshacer. Aprobar solo si la copia fue elegida a conciencia; si no, elegir "${ES.buttons.deny}".`,
       ],
     };
@@ -560,14 +665,14 @@ const ES: Messages = {
         return {
           title,
           lines: [
-            `zks quiere enviar una copia de su registro de auditoría (nombres, lugares y horas, nunca valores) a esta dirección de Google Sheets: ${change.value}`,
+            `zks quiere enviar una copia de su historial de auditoría (nombres, lugares y horas, nunca valores) a esta dirección de Google Sheets: ${change.value}`,
             `Aprobar solo si la dirección es propia; si no, elegir "${ES.buttons.deny}".`,
           ],
         };
       case "unset-capture-profile":
         return { title, lines: ["zks quiere dejar de usar un perfil de navegador separado para las capturas (ajuste capture-profile)."] };
       case "unset-sheets-webhook":
-        return { title, lines: ["zks quiere dejar de enviar una copia de su registro de auditoría a Google Sheets (ajuste sheets-webhook)."] };
+        return { title, lines: ["zks quiere dejar de enviar una copia de su historial de auditoría a Google Sheets (ajuste sheets-webhook)."] };
     }
   },
   replaceFromClipboard: (store) => ({
@@ -636,6 +741,18 @@ const ES: Messages = {
   },
 };
 
+/** A language, or a function that finds it the first time a dialog needs it (see memoizedLanguage). */
+export type LangSource = Lang | (() => Promise<Lang>);
+
+export async function resolveLang(source: LangSource | undefined): Promise<Lang> {
+  return typeof source === "function" ? source() : (source ?? "en");
+}
+
+/** The messages in the language of `source`; the language is looked up only now, when a dialog is about to be shown. */
+export async function resolveMessages(source: LangSource | undefined): Promise<Messages> {
+  return messagesFor(await resolveLang(source));
+}
+
 export function messagesFor(lang: Lang | undefined): Messages {
   return lang === "es" ? ES : EN;
 }
@@ -657,4 +774,10 @@ export async function detectLanguage(exec: Exec): Promise<Lang> {
   } catch {
     return "en";
   }
+}
+
+/** Detects the language on first use and remembers it: `defaults` runs at most once per process, and never for a command without a dialog. */
+export function memoizedLanguage(exec: Exec): () => Promise<Lang> {
+  let found: Promise<Lang> | undefined;
+  return () => (found ??= detectLanguage(exec));
 }

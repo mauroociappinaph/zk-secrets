@@ -7,7 +7,7 @@ import type { GenerateSource, SourceSpec, VariableSpec } from "../policy/types.t
 import { parseTemplate } from "../policy/template.ts";
 import { PASSWORD_DEFAULT_LENGTH, RSA_DEFAULT_BITS } from "../policy/validate.ts";
 import type { HumanChannel } from "../gate/dialog.ts";
-import { messagesFor, type Lang } from "../gate/messages.ts";
+import { resolveMessages, type LangSource } from "../gate/messages.ts";
 import type { Exec } from "../platform/exec.ts";
 import type { Keychain } from "../platform/keychain.ts";
 import type { ToolPaths } from "../platform/tools.ts";
@@ -21,7 +21,7 @@ export interface SourceDeps {
   keychain: Keychain;
   human: HumanChannel;
   /** Language of the dialogs; English when absent. */
-  lang?: Lang;
+  lang?: LangSource;
   cwd: string;
   readFile?: (path: string) => Promise<Buffer>;
   randomBytes?: (size: number) => Buffer;
@@ -62,7 +62,7 @@ async function resolveSource(name: string, source: SourceSpec, deps: SourceDeps)
       return value;
     }
     case "prompt": {
-      const dialog = messagesFor(deps.lang).promptValue(name);
+      const dialog = (await resolveMessages(deps.lang)).promptValue(name);
       const value = await deps.human.promptSecret(dialog.title, dialog.lines.join("\n"));
       if (!value) throw new SourceError("source_cancelled", `no value entered for ${name}`);
       return value;

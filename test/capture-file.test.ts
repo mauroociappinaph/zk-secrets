@@ -281,8 +281,8 @@ test("S1: usage — needs --store and PATH, refuses the zks service, other flags
 
 test("S1: a path too long for one dialog line is refused before the dialog and the file is kept", async () => {
   const { h, counts } = setup();
-  const deep = join(h.dir, "keys", "d".repeat(200));
-  mkdirSync(deep);
+  const deep = join(h.dir, "keys", "d".repeat(200), "e".repeat(200));
+  mkdirSync(deep, { recursive: true });
   const file = join(deep, NAME);
   writeFileSync(file, CONTENT);
   const out = await run(cmd(file), h.deps);

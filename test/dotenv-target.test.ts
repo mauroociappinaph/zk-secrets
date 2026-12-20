@@ -173,7 +173,7 @@ test("S13 S1 S5: apply from a dotenv source to a dotenv target asks first, resol
 
   const out = await run(["apply"], h.deps);
   assert.equal(out.exitCode, 0, out.stdout);
-  assert.ok(h.human.approvals[0]!.some((line) => line.includes(`file ${path} (plain text .env file`) && line.includes("[NEW place]")));
+  assert.ok(h.human.approvals[0]!.some((line) => line.includes(`file ${path} (plain text .env)`) && line.includes("[NEW place]")));
   assert.equal(readFileSync(path, "utf8"), `API_KEY="${CANARY}"\n`);
   assert.ok(!out.stdout.includes(CANARY));
   assert.ok(!h.human.approvals.flat().join("\n").includes(CANARY));

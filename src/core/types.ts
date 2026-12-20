@@ -1,6 +1,6 @@
 import type { AuditStore, Mirror } from "../audit/types.ts";
 import type { HumanChannel } from "../gate/dialog.ts";
-import type { Lang } from "../gate/messages.ts";
+import { DIALOG_LINE_LIMIT, MAX_WRITES_PER_DIALOG, type LangSource } from "../gate/messages.ts";
 import type { Exec, SpawnInherited } from "../platform/exec.ts";
 import type { FileIo } from "../platform/files.ts";
 import type { Keychain } from "../platform/keychain.ts";
@@ -21,8 +21,8 @@ export const EXIT_USAGE = 2;
 export const EXIT_DENIED = 3;
 
 /** One dialog must show every write in full; larger applies are refused, never truncated. */
-export const MAX_OPERATIONS_PER_APPROVAL = 20;
-export const MAX_DIALOG_LINE = 300;
+export const MAX_OPERATIONS_PER_APPROVAL = MAX_WRITES_PER_DIALOG;
+export const MAX_DIALOG_LINE = DIALOG_LINE_LIMIT;
 export const MAX_DIALOG_TEXT = 6000;
 
 export const TOKEN_ACCOUNTS = ["vercel", "railway", "supabase", "netlify", "sheets-hmac"] as const;
@@ -49,8 +49,8 @@ export interface Deps {
   tools: ToolPaths;
   keychain: Keychain;
   human: HumanChannel;
-  /** Language of the approval dialogs (the Mac's language, detected once in main.ts); English when absent. */
-  lang?: Lang;
+  /** Language of the approval dialogs (the Mac's language, found the first time a dialog is shown, see memoizedLanguage); English when absent. */
+  lang?: LangSource;
   fetch: typeof fetch;
   aws: AwsClientFactory;
   sinks: Record<Provider, Sink>;
