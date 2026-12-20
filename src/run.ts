@@ -1331,8 +1331,8 @@ async function dbCredential(deps: Deps, sub: string | undefined, name: string | 
   if (source?.kind !== "db-credential") throw new UsageError(`${name} is not a db-credential variable in the policy`);
   const all = flags.has("--all");
   const engine = source.engine ?? "postgres";
-  // Metadata only: never a password, URL or user name. Housekeeping sweeps inside apply are not audited.
-  const entry = (result: AuditResult, errorCode: string): AuditEntryInput => ({
+  // Metadata only: never a password or URL; the zks user name goes in providerVersion as user=<name>. Housekeeping sweeps inside apply are not audited.
+  const entry = (result: AuditResult, errorCode: string, user = ""): AuditEntryInput => ({
     ts: deps.now().toISOString(),
     actorHuman: deps.user,
     actorAgent: deps.agentId,
@@ -1345,7 +1345,8 @@ async function dbCredential(deps: Deps, sub: string | undefined, name: string | 
     sensitive: false,
     sourceKind: "db-credential",
     result,
-    providerVersion: "",
+    // The generated zks user name (not a secret) the record is about; "" for a denied dialog.
+    providerVersion: user ? `user=${user}` : "",
     errorCode,
     ...(all ? { approval: "dialog" as const } : {}),
   });
@@ -1374,8 +1375,8 @@ async function dbCredential(deps: Deps, sub: string | undefined, name: string | 
       let store: AuditStore | undefined;
       try {
         store = deps.openAudit();
-        for (let i = 0; i < dropped.length; i++) store.append(entry("applied", ""));
-        for (const f of failed) store.append(entry("failed", f.code));
+        for (const user of dropped) store.append(entry("applied", "", user));
+        for (const f of failed) store.append(entry("failed", f.code, f.user));
         anchorError = await saveAnchor(deps, store);
       } catch {
         auditError = { code: "audit_failed", message: "the sweep ran but its audit records could not be written" };

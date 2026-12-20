@@ -548,11 +548,13 @@ describe("CLI", () => {
         assert.equal(r.actorHuman, "tester");
         assert.equal(r.actorAgent, "pi:test-session");
       }
-      assert.deepEqual(records.map((r) => [r.result, r.errorCode]).sort(), [["applied", ""], ["failed", "42501"]]);
+      assert.deepEqual(records.map((r) => [r.result, r.errorCode, r.providerVersion]).sort(), [["applied", "", `user=${VAR_OLD}`], ["failed", "42501", `user=${other}`]]);
       await anchorOk(h);
       assert.ok(h.keychain.store.has("zks/audit-head"));
       const bytes = await auditBytes(h.auditDb);
-      for (const secret of [ADMIN_PASSWORD, VAR_OLD, other]) assert.ok(!bytes.includes(secret), "no secret or user name in the audit bytes");
+      for (const user of [VAR_OLD, other]) assert.ok(bytes.includes(user), "the user name is in the audit bytes");
+      assert.ok(!bytes.includes(ADMIN_PASSWORD), "no admin password in the audit bytes");
+      assert.ok(!/postgres(ql)?:\/\/|mysql:\/\//.test(bytes), "no connection URL in the audit bytes");
     });
 
     test("an expired-only sweep records environment expired and needs no dialog", async () => {
@@ -564,6 +566,7 @@ describe("CLI", () => {
       assert.equal(records.length, 1);
       assert.equal(records[0]!.environment, "expired");
       assert.equal(records[0]!.result, "applied");
+      assert.equal(records[0]!.providerVersion, `user=${VAR_OLD}`);
       await anchorOk(h);
     });
 
@@ -577,8 +580,23 @@ describe("CLI", () => {
       assert.equal(db.connects.length, 0);
       const records = audited(h);
       assert.equal(records.length, 1);
-      assert.deepEqual([records[0]!.action, records[0]!.result, records[0]!.errorCode, records[0]!.environment, records[0]!.target], ["revoke", "denied", "not_approved", "all", TARGET]);
+      assert.deepEqual([records[0]!.action, records[0]!.result, records[0]!.errorCode, records[0]!.environment, records[0]!.target, records[0]!.providerVersion], ["revoke", "denied", "not_approved", "all", TARGET, ""]);
       await anchorOk(h);
+    });
+
+    test("an audit write failing after the sweep: ok false, audit_failed, exit 1, the drops are still reported", async () => {
+      const h = harness({ policy: sweepPolicy, keychain: { "db-admin/app": ADMIN_PASSWORD } });
+      h.deps.dbConnect = fakeDb({ roles: [VAR_OLD] }).connect;
+      h.deps.openAudit = () => {
+        throw new Error("disk full");
+      };
+      const out = await run(["db-credential", "sweep", "DATABASE_URL"], h.deps);
+      assert.equal(out.exitCode, 1, out.stdout);
+      const body = parse(out.stdout);
+      assert.equal(body.ok, false);
+      assert.equal(body.error.code, "audit_failed");
+      assert.deepEqual(body.dropped, [VAR_OLD]);
+      assert.ok(!out.stdout.includes("disk full"));
     });
 
     test("a sweep that finds nothing, and housekeeping inside resolve, write no record", async () => {

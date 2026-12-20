@@ -23,7 +23,7 @@ export interface AuditEntryInput {
    * "capture" for `zks capture login`, whose target is the origin and variableName the item "<service>/<account>"
    * (never the username).
    * "database" for `zks db-credential sweep`, whose target is "<engine>:<database>@<host>", variableName the policy
-   * variable and environment "all" or "expired" (never a user name or password).
+   * variable and environment "all" or "expired", providerVersion "user=<generated zks user>" (never a password or URL).
    */
   provider: Provider | "keychain" | "run" | "capture" | "audit" | "database";
   target: string;
