@@ -40,7 +40,6 @@ import { detectPolicy } from "./init/detect.ts";
 import { bashCompletion, zshCompletion, fishCompletion } from "./completions/index.ts";
 import { SourceError, clearClipboard, createResolver } from "./sources/resolve.ts";
 import { sweepDbCredentials } from "./sources/db-credential.ts";
-import { mcpStdio } from "./mcp/server.ts";
 import { CAPTURE_PROFILE, capture } from "./services/capture-service.ts";
 
 export { PINNED_CAPTURE_ORIGINS } from "./services/capture-service.ts";
@@ -455,7 +454,8 @@ async function dispatch(argv: string[], deps: Deps, redactor: Redactor): Promise
       throw new UsageError("usage: zks completions <bash|zsh|fish>");
     }
     case "mcp": {
-      return { exitCode: await mcpStdio({ home: deps.home, user: deps.user, agentId: deps.agentId }), stdout: "" };
+      if (deps.mcpStdio === undefined) throw new Error("the MCP server is not available in this build");
+      return { exitCode: await deps.mcpStdio({ home: deps.home, user: deps.user, agentId: deps.agentId }), stdout: "" };
     }
     case "doctor": {
       if (!flags.has("--fix")) return json(EXIT_OK, { ok: true, ...(await deps.doctor()) });

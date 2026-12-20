@@ -1,4 +1,4 @@
-import type { RunOutput } from "../run.ts";
+import type { RunOutput } from "../core/types.ts";
 import { mcpRun, type Deps } from "./deps.ts";
 
 /** JSON body of an MCP tool response. */

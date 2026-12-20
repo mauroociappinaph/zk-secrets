@@ -72,6 +72,8 @@ export interface Deps {
   home: string;
   /** `zks capture file`: lstat, realpath, no-follow read and unlink. */
   fileIo: FileIo;
+  /** `zks mcp`: starts the MCP stdio server. main.ts injects it, so run.ts never imports mcp/ (mcp/deps.ts imports run()). */
+  mcpStdio?: (identity: { home: string; user: string; agentId: string }) => Promise<number>;
   /** `zks where`: most files read (default WHERE_MAX_FILES); tests lower it. */
   whereMaxFiles?: number;
 }
