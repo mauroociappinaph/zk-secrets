@@ -477,8 +477,13 @@ describe("S9: policy validation", () => {
     }
   });
 
-  test("MySQL with TLS accepts an IP-literal host (valid in 3.1.0; the connection verifies it)", async () => {
-    assert.deepEqual(await issues({ engine: "mysql", host: "10.0.0.5" }), []);
+  test("A1: MySQL with TLS needs a DNS host name; mysql2 cannot verify an IP address before login", async () => {
+    const message = `${at}.host: MySQL TLS cannot verify an IP address before login (mysql2 compares it with "localhost"); use the DNS name in the server certificate`;
+    assert.deepEqual(await issues({ engine: "mysql", host: "10.0.0.5" }), [message]);
+    assert.deepEqual(await issues({ engine: "mysql", host: "10.0.0.5", tls: "require" }), [message]);
+    assert.deepEqual(await issues({ engine: "mysql", host: "db.example.com" }), []);
+    assert.deepEqual(await issues({ engine: "mysql", host: "127.0.0.1", tls: "disable" }), []);
+    assert.deepEqual(await issues({ engine: "postgres", host: "10.0.0.5" }), []);
   });
 
   test("A5: with tls require, urlParams must keep verified TLS", async () => {

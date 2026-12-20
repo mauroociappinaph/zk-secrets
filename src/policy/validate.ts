@@ -1,3 +1,4 @@
+import { isIP } from "node:net";
 import { resolve as resolvePath } from "node:path";
 import { MAX_TEMPLATE_LENGTH, TemplateSyntaxError, parseTemplate, templateRefs } from "./template.ts";
 import {
@@ -481,6 +482,9 @@ function validateDbCredential(path: string, source: Json, issues: string[]): voi
     issues.push(`${path}.tls: must be "require" or "disable"`);
   } else if (source.tls === "disable" && !LOCAL_HOSTS.includes(String(source.host))) {
     issues.push(`${path}.tls: "disable" is only allowed for ${LOCAL_HOSTS.join(" or ")}`);
+  }
+  if ((source.engine ?? "postgres") === "mysql" && source.tls !== "disable" && typeof source.host === "string" && isIP(source.host.replace(/^\[|\]$/g, ""))) {
+    issues.push(`${path}.host: MySQL TLS cannot verify an IP address before login (mysql2 compares it with "localhost"); use the DNS name in the server certificate`);
   }
   if (source.ca !== undefined) {
     if (typeof source.ca !== "string" || !DB_CA_PATH.test(source.ca) || source.ca.split("/").some((part) => part === "." || part === "..")) {

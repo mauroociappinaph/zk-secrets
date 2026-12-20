@@ -249,7 +249,7 @@ On every `apply` zks reads the admin password from the Keychain, drops the zks u
 | Prisma (MySQL) | `{ "sslaccept": "strict" }` |
 | mysql2 | `{ "ssl": "{\"rejectUnauthorized\":true,\"verifyIdentity\":true}" }` (mysql2 parses the value as JSON into its TLS options; without `verifyIdentity` it does **not** check the host name) |
 
-On MySQL with `tls: "require"` and an IP-literal `host`, zks checks the certificate against that address itself (mysql2 would compare it with `localhost`): the certificate needs an IP SAN for it.
+MySQL with `tls: "require"` needs a DNS `host`, not an IP literal: mysql2 cannot verify an IP address before login (it compares it with `localhost`). In 3.1.0 such a policy was checked the same way, so a real certificate failed and a `DNS:localhost` certificate was accepted; the policy is now refused with "use the DNS name in the server certificate".
 
 
 
