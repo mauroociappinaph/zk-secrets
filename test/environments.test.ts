@@ -1,3 +1,4 @@
+import { readFileSync } from "node:fs";
 import assert from "node:assert/strict";
 import { test } from "node:test";
 import { run } from "../src/run.ts";
@@ -111,16 +112,18 @@ test("CLI: plan accepts --env", async () => {
 });
 
 /** The shared policy with the dev dotenv target moved into an existing temp dir (the sink does not create parent dirs). */
-function policyWithWritableDev(base: Policy): Policy {
-  return { ...base, targets: { ...base.targets, dev: { provider: "dotenv", path: join(tempDir(), ".env.local") } } };
+function policyWithWritableDev(base: Policy, path = join(tempDir(), ".env.local")): Policy {
+  return { ...base, targets: { ...base.targets, dev: { provider: "dotenv", path } } };
 }
 
 test("CLI: apply accepts --env", async () => {
-  const h = harness({ policy: policyWithWritableDev(policy), keychain: { ...tokens, "app/api": CANARY, "app/db": CANARY } });
+  const devPath = join(tempDir(), ".env.local");
+  const h = harness({ policy: policyWithWritableDev(policy, devPath), keychain: { ...tokens, "app/api": CANARY, "app/db": CANARY } });
   const out = await run(["apply", "--env", "dev"], h.deps);
   assert.equal(out.exitCode, 0, out.stdout);
   const body = parse(out.stdout);
   assert.equal(body.results.length, 2);
+  assert.ok(readFileSync(devPath, "utf8").includes(CANARY), "the dotenv sink wrote the value");
 });
 
 test("CLI: rotate accepts --env", async () => {
