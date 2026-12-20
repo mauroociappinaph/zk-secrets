@@ -3,7 +3,8 @@ import { test } from "node:test";
 import { run } from "../src/run.ts";
 import type { Policy, VariableSpec, TargetConfig } from "../src/policy/types.ts";
 import { PolicyError, planOperations, validatePolicy } from "../src/policy/validate.ts";
-import { CANARY, fakeHuman, harness, parse } from "./helpers.ts";
+import { CANARY, fakeHuman, harness, parse, tempDir } from "./helpers.ts";
+import { join } from "node:path";
 
 const tokens = { "zks/vercel": "tok-vercel-1" };
 
@@ -109,8 +110,13 @@ test("CLI: plan accepts --env", async () => {
   assert.equal(body.operations.length, 2);
 });
 
+/** The shared policy with the dev dotenv target moved into an existing temp dir (the sink does not create parent dirs). */
+function policyWithWritableDev(base: Policy): Policy {
+  return { ...base, targets: { ...base.targets, dev: { provider: "dotenv", path: join(tempDir(), ".env.local") } } };
+}
+
 test("CLI: apply accepts --env", async () => {
-  const h = harness({ policy, keychain: { ...tokens, "app/api": CANARY, "app/db": CANARY } });
+  const h = harness({ policy: policyWithWritableDev(policy), keychain: { ...tokens, "app/api": CANARY, "app/db": CANARY } });
   const out = await run(["apply", "--env", "dev"], h.deps);
   assert.equal(out.exitCode, 0, out.stdout);
   const body = parse(out.stdout);
@@ -119,7 +125,7 @@ test("CLI: apply accepts --env", async () => {
 
 test("CLI: rotate accepts --env", async () => {
   const policyWithGenerate: Policy = {
-    ...policy,
+    ...policyWithWritableDev(policy),
     variables: {
       ...policy.variables,
       GENERATED_KEY: { sensitive: true, source: { kind: "generate", format: "jwt-secret" }, targets: ["dev", "staging"] },
