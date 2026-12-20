@@ -1,85 +1,571 @@
 import assert from "node:assert/strict";
+import { join } from "node:path";
+import { readFile } from "node:fs/promises";
 import { test, describe } from "node:test";
 import {
-  parseTTL,
-  generateDbUser,
+  connectionUrl,
   generateDbPassword,
+  generateDbUser,
+  isZksUserOf,
+  mysqlEventName,
+  mysqlTlsOptions,
+  pgTlsOptions,
+  userPrefix,
+  parseTTL,
   resolveDBCredential,
+  sweepDbCredentials,
+  type DbConnect,
+  type DbConnectOptions,
+  type DbCredentialSource,
 } from "../src/sources/db-credential.ts";
 import { SourceError } from "../src/sources/resolve.ts";
+import { run } from "../src/run.ts";
+import { fakeKeychain, harness, parse } from "./helpers.ts";
+
+const ADMIN_PASSWORD = "admin-pw-CANARY-7731";
+const NOW = Date.parse("2026-12-20T12:00:00.000Z");
+const APP = userPrefix("app");
+const OLD = `${APP}aaaaaaaaaaaa`;
+/** What the CLI uses: the variable DATABASE_URL scopes the user names. */
+const VAR_APP = userPrefix("app", "DATABASE_URL");
+const VAR_OLD = `${VAR_APP}aaaaaaaaaaaa`;
+
+function pgSource(extra: Partial<DbCredentialSource> = {}): DbCredentialSource {
+  return {
+    kind: "db-credential",
+    database: "app",
+    host: "db.example.com",
+    username: "postgres",
+    admin: { service: "db-admin", account: "app" },
+    ...extra,
+  };
+}
+
+/** A fake SQL server: records every statement and answers the few SELECTs zks sends. */
+function fakeDb(options: { scheduler?: string; roles?: string[]; users?: string[]; events?: string[]; sessions?: number[]; failOn?: RegExp } = {}) {
+  const sql: string[] = [];
+  const connects: DbConnectOptions[] = [];
+  let ended = 0;
+  const connect: DbConnect = async (opts) => {
+    connects.push(opts);
+    return {
+      async query(q) {
+        sql.push(q);
+        if (options.failOn?.test(q)) throw Object.assign(new Error(`driver says: ${q}`), { code: "42501" });
+        if (q.includes("event_scheduler")) return [{ scheduler: options.scheduler ?? "ON" }];
+        if (q.includes("FROM pg_roles")) return (options.roles ?? []).map((rolname) => ({ rolname }));
+        if (q.includes("FROM mysql.user")) return (options.users ?? []).map((user) => ({ user }));
+        if (q.includes("information_schema.EVENTS")) return (options.events ?? []).map((name) => ({ name }));
+        if (q.includes("information_schema.PROCESSLIST")) return (options.sessions ?? []).map((id) => ({ id }));
+        return [];
+      },
+      async end() {
+        ended++;
+      },
+    };
+  };
+  return { connect, sql, connects, ended: () => ended };
+}
+
+function deps(db: ReturnType<typeof fakeDb>, items: Record<string, string> = { "db-admin/app": ADMIN_PASSWORD }) {
+  return { keychain: fakeKeychain(items).keychain, connect: db.connect, now: () => NOW };
+}
+
+/** Runs fn while capturing everything written to stdout, stderr and console. */
+async function captureOutput<T>(fn: () => Promise<T>): Promise<{ result?: T; error?: unknown; output: string }> {
+  const chunks: string[] = [];
+  const out = process.stdout.write.bind(process.stdout);
+  const err = process.stderr.write.bind(process.stderr);
+  const methods = ["log", "info", "warn", "error", "debug"] as const;
+  const saved = methods.map((m) => console[m]);
+  const sink = (chunk: unknown) => {
+    chunks.push(String(chunk));
+    return true;
+  };
+  process.stdout.write = sink as typeof process.stdout.write;
+  process.stderr.write = sink as typeof process.stderr.write;
+  for (const m of methods) console[m] = (...args: unknown[]) => chunks.push(args.map(String).join(" "));
+  try {
+    return { result: await fn(), output: chunks.join("") };
+  } catch (error) {
+    return { error, output: chunks.join("") };
+  } finally {
+    process.stdout.write = out;
+    process.stderr.write = err;
+    methods.forEach((m, i) => (console[m] = saved[i]!));
+  }
+}
 
 describe("parseTTL", () => {
-  test("parses seconds", () => {
-    assert.equal(parseTTL("90s"), 90 * 1000);
+  test("parses s, m, h and d", () => {
+    assert.equal(parseTTL("90s"), 90_000);
+    assert.equal(parseTTL("30m"), 1_800_000);
+    assert.equal(parseTTL("1h"), 3_600_000);
+    assert.equal(parseTTL("1d"), 86_400_000);
   });
 
-  test("parses minutes", () => {
-    assert.equal(parseTTL("30m"), 30 * 60 * 1000);
-  });
-
-  test("parses hours", () => {
-    assert.equal(parseTTL("1h"), 60 * 60 * 1000);
-  });
-
-  test("parses days", () => {
-    assert.equal(parseTTL("1d"), 24 * 60 * 60 * 1000);
-  });
-
-  test("rejects invalid TTL", () => {
-    assert.throws(() => parseTTL("invalid"), SourceError);
-    assert.throws(() => parseTTL("abc"), SourceError);
-    assert.throws(() => parseTTL("1x"), SourceError);
+  test("rejects invalid or zero TTLs", () => {
+    for (const ttl of ["invalid", "1x", "0h", ""]) assert.throws(() => parseTTL(ttl), SourceError, ttl);
   });
 });
 
-describe("generateDbUser", () => {
-  test("generates a prefixed username", () => {
-    const user = generateDbUser("myapp");
-    assert.match(user, /^zks_myapp_[0-9a-f]{12}$/);
+describe("generated names", () => {
+  test("user names are zks_<db, 8 chars><6 hex tag>_<12 hex>, at most 32 characters (MySQL limit)", () => {
+    assert.match(generateDbUser("myapp"), /^zks_myapp[0-9a-f]{6}_[0-9a-f]{12}$/);
+    assert.match(generateDbUser(), /^zks_db[0-9a-f]{6}_[0-9a-f]{12}$/);
+    const long = generateDbUser("a_really_long_database_name_here");
+    assert.ok(long.length <= 32, long);
+    assert.notEqual(generateDbUser("x"), generateDbUser("x"));
   });
 
-  test("generates a default username when no database given", () => {
-    const user = generateDbUser();
-    assert.match(user, /^zks_db_[0-9a-f]{12}$/);
+  test("S10: two variables on the same database never match each other's users", () => {
+    const write = `${userPrefix("app", "DATABASE_URL_WRITE")}0123456789ab`;
+    assert.ok(isZksUserOf("app", write, "DATABASE_URL_WRITE"));
+    assert.ok(!isZksUserOf("app", write, "DATABASE_URL"));
   });
 
-  test("generates different users on each call", () => {
-    const u1 = generateDbUser("test");
-    const u2 = generateDbUser("test");
-    assert.notEqual(u1, u2);
+  test("S10: a database's users never match another database, even one sharing its start or differing in case", () => {
+    assert.notEqual(userPrefix("customer_portal_prod"), userPrefix("customer_portal_staging"));
+    assert.notEqual(userPrefix("App"), userPrefix("app"));
+    assert.ok(isZksUserOf("app", `${APP}0123456789ab`));
+    assert.ok(!isZksUserOf("app", `${userPrefix("app_x")}0123456789ab`));
+    assert.ok(!isZksUserOf("app", `${APP}x_0123456789ab`));
+    assert.ok(!isZksUserOf("app", `${APP}0123456789ab; DROP`));
+  });
+
+  test("passwords are base64url", () => {
+    assert.match(generateDbPassword(), /^[A-Za-z0-9_-]{43}$/);
+    assert.match(generateDbPassword(16), /^[A-Za-z0-9_-]{22}$/);
   });
 });
 
-describe("generateDbPassword", () => {
-  test("generates a base64url password of default length", () => {
-    const pw = generateDbPassword();
-    assert.match(pw, /^[A-Za-z0-9_-]{43,44}$/); // 32 bytes = 43 or 44 base64url chars
+describe("S1: nothing is printed", () => {
+  test("a PostgreSQL resolve writes nothing to stdout, stderr or console", async () => {
+    const db = fakeDb();
+    const { result, output } = await captureOutput(() => resolveDBCredential(pgSource(), deps(db)));
+    assert.ok(result);
+    assert.equal(output, "");
   });
 
-  test("generates custom length", () => {
-    const pw = generateDbPassword(16);
-    assert.match(pw, /^[A-Za-z0-9_-]{22}$/); // 16 bytes = 22 base64url chars
+  test("a driver error is reported without the SQL, the password or the driver text", async () => {
+    const db = fakeDb({ failOn: /^GRANT/ });
+    const { error, output } = await captureOutput(() => resolveDBCredential(pgSource(), deps(db)));
+    assert.equal(output, "");
+    assert.ok(error instanceof SourceError);
+    assert.equal(error.code, "source_failed");
+    assert.equal(error.message, "db-credential for app: creating the credential failed (42501)");
+    const create = db.sql.find((q) => q.startsWith("CREATE ROLE"))!;
+    const password = /PASSWORD '([^']+)'/.exec(create)![1]!;
+    assert.ok(!error.message.includes(password));
   });
 });
 
-describe("resolveDBCredential (PostgreSQL)", () => {
-  const testPolicy = {
-    kind: "db-credential" as const,
-    database: "engram_cloud",
-    host: "localhost",
-    port: 5433,
-    username: "engram",
-    password: "engram_dev",
-    ttl: "1h",
+describe("S4: the admin password comes only from the Keychain", () => {
+  test("the Keychain item named by admin is the connection password", async () => {
+    const db = fakeDb();
+    await resolveDBCredential(pgSource({ port: 6543, username: "postgres.abcd" }), deps(db));
+    assert.deepEqual(db.connects, [
+      { engine: "postgres", host: "db.example.com", port: 6543, database: "app", user: "postgres.abcd", password: ADMIN_PASSWORD, tls: "require" },
+    ]);
+  });
+
+  test("a missing Keychain item fails before connecting", async () => {
+    const db = fakeDb();
+    await assert.rejects(resolveDBCredential(pgSource(), deps(db, {})), (e: unknown) => {
+      assert.ok(e instanceof SourceError);
+      assert.equal(e.code, "source_missing");
+      assert.equal(e.message, "db-credential for app: Keychain item db-admin/app with the admin password not found");
+      return true;
+    });
+    assert.equal(db.connects.length, 0);
+  });
+
+  test("environment variables are not a fallback", async () => {
+    process.env.DB_ADMIN_USER = "env-user";
+    process.env.DB_ADMIN_PASSWORD = "env-password";
+    try {
+      const db = fakeDb();
+      await assert.rejects(resolveDBCredential(pgSource(), deps(db, {})), SourceError);
+      assert.equal(db.connects.length, 0);
+    } finally {
+      delete process.env.DB_ADMIN_USER;
+      delete process.env.DB_ADMIN_PASSWORD;
+    }
+  });
+});
+
+describe("PostgreSQL", () => {
+  test("creates a NOINHERIT login role valid until the TTL, with read grants and a verify-full URL", async () => {
+    const db = fakeDb();
+    const result = await resolveDBCredential(pgSource({ ttl: "30m" }), deps(db));
+    assert.ok(isZksUserOf("app", result.username), result.username);
+    assert.equal(result.ttlMs, 1_800_000);
+    assert.equal(result.expiresAt.toISOString(), "2026-12-20T12:30:00.000Z");
+    const role = `"${result.username}"`;
+    const statements = db.sql.filter((q) => !q.startsWith("SELECT"));
+    assert.equal(statements.length, 4);
+    assert.match(statements[0]!, new RegExp(`^CREATE ROLE ${role} WITH LOGIN NOINHERIT PASSWORD '[A-Za-z0-9_-]{43}' VALID UNTIL '2026-12-20T12:30:00Z'$`));
+    assert.deepEqual(statements.slice(1), [
+      `GRANT CONNECT ON DATABASE "app" TO ${role}`,
+      `GRANT USAGE ON SCHEMA public TO ${role}`,
+      `GRANT SELECT ON ALL TABLES IN SCHEMA public TO ${role}`,
+    ]);
+    const password = /PASSWORD '([^']+)'/.exec(statements[0]!)![1]!;
+    assert.equal(result.url, `postgresql://${result.username}:${password}@db.example.com:5432/app?sslmode=verify-full`);
+    assert.equal(db.ended(), 1);
+  });
+
+  test("S10: write grants add DML and sequences", async () => {
+    const db = fakeDb();
+    const result = await resolveDBCredential(pgSource({ grants: "write" }), deps(db));
+    const role = `"${result.username}"`;
+    assert.ok(db.sql.includes(`GRANT SELECT, INSERT, UPDATE, DELETE ON ALL TABLES IN SCHEMA public TO ${role}`));
+    assert.ok(db.sql.includes(`GRANT USAGE, SELECT ON ALL SEQUENCES IN SCHEMA public TO ${role}`));
+  });
+
+  test("S10: expired zks roles are dropped before the new one is created; other names are never touched", async () => {
+    const db = fakeDb({ roles: [OLD, `${userPrefix("app_x")}aaaaaaaaaaaa`, `${APP}evil; DROP`, "postgres"] });
+    await resolveDBCredential(pgSource(), deps(db));
+    const select = db.sql.find((q) => q.includes("FROM pg_roles"))!;
+    assert.equal(select, `SELECT rolname FROM pg_roles WHERE starts_with(rolname, '${APP}') AND rolvaliduntil IS NOT NULL AND rolvaliduntil < now()`);
+    const drops = db.sql.filter((q) => /OWNED|DROP ROLE|terminate|TO CURRENT_USER/.test(q));
+    assert.deepEqual(drops, [
+      `SELECT pg_terminate_backend(pid) FROM pg_stat_activity WHERE usename = '${OLD}'`,
+      `GRANT "${OLD}" TO CURRENT_USER`,
+      `DROP OWNED BY "${OLD}"`,
+      `DROP ROLE IF EXISTS "${OLD}"`,
+    ]);
+    assert.ok(db.sql.indexOf(drops[3]!) < db.sql.findIndex((q) => q.startsWith("CREATE ROLE")));
+    // Objects of an expired role are dropped, never handed to the admin (a planted SECURITY DEFINER
+    // function would then run with the admin's privileges).
+    assert.ok(!db.sql.some((q) => q.includes("REASSIGN")));
+  });
+
+  test("S10: a failing housekeeping sweep does not block the new credential", async () => {
+    const db = fakeDb({ failOn: /FROM pg_roles/ });
+    const result = await resolveDBCredential(pgSource(), deps(db));
+    assert.ok(db.sql.some((q) => q.startsWith(`CREATE ROLE "${result.username}"`)));
+  });
+
+  test("a failed grant drops the role it just created", async () => {
+    const db = fakeDb({ failOn: /^GRANT USAGE/ });
+    await assert.rejects(resolveDBCredential(pgSource(), deps(db)), SourceError);
+    const user = /CREATE ROLE "([^"]+)"/.exec(db.sql.find((q) => q.startsWith("CREATE ROLE"))!)![1]!;
+    assert.ok(db.sql.includes(`DROP ROLE IF EXISTS "${user}"`));
+  });
+
+  test("S10: tls disable is passed to the driver and the URL", async () => {
+    const db = fakeDb();
+    const result = await resolveDBCredential(pgSource({ host: "127.0.0.1", tls: "disable" }), deps(db));
+    assert.equal(db.connects[0]!.tls, "disable");
+    assert.ok(result.url.endsWith("@127.0.0.1:5432/app?sslmode=disable"));
+  });
+});
+
+describe("S2: MySQL", () => {
+  const mysqlSource = (extra: Partial<DbCredentialSource> = {}) => pgSource({ engine: "mysql", username: "root", ...extra });
+
+  test("quotes with backticks and 'user'@'%', schedules the drop on the server clock before creating the user, requires SSL", async () => {
+    const db = fakeDb();
+    const result = await resolveDBCredential(mysqlSource({ ttl: "2h" }), deps(db));
+    const user = result.username;
+    const statements = db.sql.filter((q) => !q.startsWith("SELECT"));
+    assert.equal(
+      statements[0],
+      `CREATE EVENT \`app\`.\`zks_expire_${user}\` ON SCHEDULE AT CURRENT_TIMESTAMP + INTERVAL 7200 SECOND ON COMPLETION NOT PRESERVE DO DROP USER IF EXISTS '${user}'@'%'`,
+    );
+    assert.match(statements[1]!, new RegExp(`^CREATE USER '${user}'@'%' IDENTIFIED BY '[A-Za-z0-9_-]{43}' REQUIRE SSL$`));
+    assert.deepEqual(statements.slice(2), [`GRANT SELECT ON \`app\`.* TO '${user}'@'%'`]);
+    assert.ok(!db.sql.some((q) => /"/.test(q)), "no double-quoted identifiers");
+    const password = /BY '([^']+)'/.exec(statements[1]!)![1]!;
+    assert.equal(result.url, `mysql://${user}:${password}@db.example.com:3306/app?ssl-mode=VERIFY_IDENTITY`);
+    assert.equal(db.connects[0]!.port, 3306);
+  });
+
+  test("fails closed when the event scheduler is off: no user is created", async () => {
+    const db = fakeDb({ scheduler: "OFF" });
+    await assert.rejects(resolveDBCredential(mysqlSource(), deps(db)), (e: unknown) => {
+      assert.ok(e instanceof SourceError);
+      assert.equal(e.code, "db_expiry_unavailable");
+      return true;
+    });
+    assert.ok(!db.sql.some((q) => q.startsWith("CREATE")));
+  });
+
+  test("a failed event creates no user; a failed grant drops the user and its event", async () => {
+    const noEvent = fakeDb({ failOn: /^CREATE EVENT/ });
+    await assert.rejects(resolveDBCredential(mysqlSource(), deps(noEvent)), SourceError);
+    assert.ok(!noEvent.sql.some((q) => q.startsWith("CREATE USER") || q.startsWith("GRANT")));
+    const noGrant = fakeDb({ failOn: /^GRANT/ });
+    await assert.rejects(resolveDBCredential(mysqlSource(), deps(noGrant)), SourceError);
+    const user = /CREATE USER '([^']+)'/.exec(noGrant.sql.find((q) => q.startsWith("CREATE USER"))!)![1]!;
+    assert.ok(noGrant.sql.includes(`DROP EVENT IF EXISTS \`app\`.\`zks_expire_${user}\``));
+    assert.ok(noGrant.sql.includes(`DROP USER IF EXISTS '${user}'@'%'`));
+  });
+
+  test("S10: the grant escapes _ and % so only this database matches", async () => {
+    const db = fakeDb();
+    const result = await resolveDBCredential(mysqlSource({ database: "app_x" }), deps(db));
+    assert.ok(db.sql.includes(`GRANT SELECT ON \`app\\_x\`.* TO '${result.username}'@'%'`));
+  });
+
+  test("S10: write grants match PostgreSQL's DML", async () => {
+    const db = fakeDb();
+    const result = await resolveDBCredential(mysqlSource({ grants: "write" }), deps(db));
+    assert.ok(db.sql.includes(`GRANT SELECT, INSERT, UPDATE, DELETE ON \`app\`.* TO '${result.username}'@'%'`));
+  });
+
+  test("S10: sweep drops only this database's zks users whose expiry event is gone, and ends their sessions", async () => {
+    const live = `${APP}bbbbbbbbbbbb`;
+    const expired = OLD;
+    const other = `${userPrefix("app_x")}cccccccccccc`;
+    const db = fakeDb({ users: [live, expired, other, "root"], events: [mysqlEventName(live)], sessions: [41, 42] });
+    const result = await sweepDbCredentials(mysqlSource(), deps(db));
+    assert.deepEqual(result, { dropped: [expired], failed: [] });
+    assert.ok(db.sql.includes(`SELECT ID AS id FROM information_schema.PROCESSLIST WHERE USER = '${expired}'`));
+    assert.deepEqual(db.sql.filter((q) => q.startsWith("KILL")), ["KILL 41", "KILL 42"]);
+    assert.ok(!db.sql.some((q) => q.startsWith("DROP") && q.includes(other)));
+    assert.ok(db.sql.includes(`DROP USER IF EXISTS '${expired}'@'%'`));
+    assert.ok(!db.sql.some((q) => q.includes(`DROP USER IF EXISTS '${live}'`)));
+  });
+});
+
+test("the Supabase pooler login carries the admin's .<ref> suffix; a direct host does not", async () => {
+  const pooled = await resolveDBCredential(pgSource({ host: "aws-0-us-east-1.pooler.supabase.com", port: 6543, username: "postgres.abcdefgh" }), deps(fakeDb()));
+  assert.ok(new URL(pooled.url).username === `${pooled.username}.abcdefgh`, pooled.url);
+  const upper = await resolveDBCredential(pgSource({ host: "AWS-0-US-EAST-1.Pooler.Supabase.com", username: "postgres.abcdefgh" }), deps(fakeDb()));
+  assert.equal(new URL(upper.url).username, `${upper.username}.abcdefgh`);
+  const direct = await resolveDBCredential(pgSource({ host: "db.abcdefgh.supabase.co", username: "postgres.abcdefgh" }), deps(fakeDb()));
+  assert.equal(new URL(direct.url).username, direct.username);
+});
+
+test("S10: TLS verifies the host name on both drivers", () => {
+  assert.deepEqual(mysqlTlsOptions("require"), { ssl: { rejectUnauthorized: true, verifyIdentity: true } });
+  assert.deepEqual(pgTlsOptions("db.example.com", "require"), { ssl: { rejectUnauthorized: true, servername: "db.example.com" } });
+  assert.deepEqual(pgTlsOptions("10.0.0.5", "require"), { ssl: { rejectUnauthorized: true } });
+  assert.deepEqual(pgTlsOptions("127.0.0.1", "disable"), { ssl: false });
+});
+
+test("connection URLs percent-encode and bracket IPv6 hosts", () => {
+  assert.equal(connectionUrl("postgres", "::1", 5432, "app", "u", "p/w", "disable"), "postgresql://u:p%2Fw@[::1]:5432/app?sslmode=disable");
+});
+
+describe("S9: policy validation", () => {
+  const policy = (source: Record<string, unknown>) => ({
+    version: 1,
+    project: "demo",
+    targets: { dev: { provider: "dotenv", path: ".env.local" } },
+    variables: { DATABASE_URL: { sensitive: true, source: { kind: "db-credential", database: "app", host: "db.example.com", username: "postgres", admin: { service: "db-admin", account: "app" }, ...source }, targets: ["dev"] } },
+  });
+  const issues = async (source: Record<string, unknown>): Promise<string[]> => {
+    const h = harness({ policy: policy(source) });
+    const out = await run(["validate"], h.deps);
+    return out.exitCode === 0 ? [] : (parse(out.stdout).error.issues as string[]);
+  };
+  const at = "variables.DATABASE_URL.source";
+
+  test("a complete source is valid, including a Supabase pooler user and integer port", async () => {
+    assert.deepEqual(await issues({ username: "postgres.abcdefgh", port: 6543, engine: "postgres", ttl: "15m", grants: "write", tls: "require" }), []);
+  });
+
+  test("password is refused with the replacement", async () => {
+    assert.deepEqual(await issues({ password: "x" }), [
+      `${at}.password: not allowed; store the admin password in the Keychain and name it with "admin": { "service", "account" }`,
+    ]);
+  });
+
+  test("port must be an integer from 1 to 65535", async () => {
+    for (const port of ["5432", 0, 70000, 1.5]) assert.deepEqual(await issues({ port }), [`${at}.port: must be an integer from 1 to 65535`], String(port));
+  });
+
+  test("engine, grants, tls and unknown fields are checked", async () => {
+    assert.deepEqual(await issues({ engine: "oracle" }), [`${at}.engine: must be "postgres" or "mysql"`]);
+    assert.deepEqual(await issues({ grants: "admin" }), [`${at}.grants: must be "read" or "write"`]);
+    assert.deepEqual(await issues({ tls: "maybe" }), [`${at}.tls: must be "require" or "disable"`]);
+    assert.deepEqual(await issues({ sslmode: "off" }), [`${at}.sslmode: unknown field`]);
+  });
+
+  test("admin must name a Keychain item outside the reserved zks service", async () => {
+    assert.deepEqual(await issues({ admin: undefined }), [`${at}.admin: must be the Keychain item with the admin password: { "service", "account" }`]);
+    assert.deepEqual(await issues({ admin: { service: "zks", account: "a" } }), [`${at}.admin.service: "zks" is reserved for zks provider tokens`]);
+    assert.deepEqual(await issues({ admin: { service: "s", account: "a", password: "x" } }), [`${at}.admin.password: unknown field`]);
+  });
+
+  test("plan describes the source without connecting or reading the Keychain", async () => {
+    const h = harness({ policy: policy({ port: 6543 }) });
+    let connected = false;
+    h.deps.dbConnect = async () => {
+      connected = true;
+      throw new Error("plan must not connect");
+    };
+    const out = await run(["plan"], h.deps);
+    assert.equal(out.exitCode, 0, out.stdout);
+    const op = (parse(out.stdout).operations as Array<Record<string, unknown>>)[0]!;
+    assert.equal(op.source, "db-credential postgres app@db.example.com:6543 admin=postgres ttl=1h grants=read tls=require");
+    assert.equal(connected, false);
+  });
+
+  test("tls disable is only allowed for localhost", async () => {
+    assert.deepEqual(await issues({ tls: "disable" }), [`${at}.tls: "disable" is only allowed for localhost or 127.0.0.1`]);
+    assert.deepEqual(await issues({ tls: "disable", host: "127.0.0.1" }), []);
+  });
+});
+
+describe("CLI", () => {
+  const sweepPolicy = {
+    version: 1,
+    project: "demo",
+    targets: { dev: { provider: "dotenv", path: ".env.local" } },
+    variables: {
+      DATABASE_URL: { sensitive: true, source: { kind: "db-credential", database: "app", host: "db.example.com", username: "postgres", admin: { service: "db-admin", account: "app" } }, targets: ["dev"] },
+      OTHER: { sensitive: true, source: { kind: "prompt" }, targets: ["dev"] },
+    },
   };
 
-  test("creates a temporary PostgreSQL role", async () => {
-    const result = await resolveDBCredential(testPolicy);
-
-    assert.match(result.username, /^zks_engram_cloud_[0-9a-f]{12}$/);
-    assert.match(result.password, /^[A-Za-z0-9_-]{43,44}$/);
-    assert.equal(result.ttlMs, 60 * 60 * 1000);
-    assert.ok(result.expiresAt instanceof Date);
-    assert.ok(result.expiresAt.getTime() > Date.now());
+  test("S10: sweep drops expired roles and prints only their names", async () => {
+    const h = harness({ policy: sweepPolicy, keychain: { "db-admin/app": ADMIN_PASSWORD } });
+    const db = fakeDb({ roles: [VAR_OLD] });
+    h.deps.dbConnect = db.connect;
+    const out = await run(["db-credential", "sweep", "DATABASE_URL"], h.deps);
+    assert.equal(out.exitCode, 0, out.stdout);
+    assert.deepEqual(parse(out.stdout), { ok: true, variable: "DATABASE_URL", engine: "postgres", database: "app", all: false, dropped: [VAR_OLD], failed: [] });
+    assert.ok(!out.stdout.includes(ADMIN_PASSWORD));
+    assert.equal(h.human.approvals.length, 0);
   });
+
+  test("S10: sweep --all asks first; a denial exits 3 and connects to nothing", async () => {
+    const h = harness({ policy: sweepPolicy, keychain: { "db-admin/app": ADMIN_PASSWORD }, approve: false });
+    const db = fakeDb();
+    h.deps.dbConnect = db.connect;
+    const out = await run(["db-credential", "sweep", "DATABASE_URL", "--all"], h.deps);
+    assert.equal(out.exitCode, 3, out.stdout);
+    assert.equal(parse(out.stdout).error.code, "not_approved");
+    assert.equal(db.connects.length, 0);
+    assert.equal(h.human.approvals.length, 1);
+  });
+
+  test("S10: an approved sweep --all drops unexpired roles too, never another variable's on the same database", async () => {
+    const h = harness({ policy: sweepPolicy, keychain: { "db-admin/app": ADMIN_PASSWORD } });
+    const otherVariable = `${userPrefix("app", "DATABASE_URL_WRITE")}dddddddddddd`;
+    const db = fakeDb({ roles: [`${VAR_APP}cccccccccccc`, otherVariable] });
+    h.deps.dbConnect = db.connect;
+    const out = await run(["db-credential", "sweep", "DATABASE_URL", "--all"], h.deps);
+    assert.equal(out.exitCode, 0, out.stdout);
+    assert.deepEqual(parse(out.stdout).dropped, [`${VAR_APP}cccccccccccc`]);
+    assert.ok(!db.sql.some((q) => q.includes(otherVariable) && !q.includes("FROM pg_roles")));
+    assert.equal(db.sql.find((q) => q.includes("FROM pg_roles")), `SELECT rolname FROM pg_roles WHERE starts_with(rolname, '${VAR_APP}')`);
+  });
+
+  test("S10: a user that could not be dropped is reported and the sweep exits 1", async () => {
+    const h = harness({ policy: sweepPolicy, keychain: { "db-admin/app": ADMIN_PASSWORD } });
+    const db = fakeDb({ roles: [VAR_OLD], failOn: /^GRANT "/ });
+    h.deps.dbConnect = db.connect;
+    const out = await run(["db-credential", "sweep", "DATABASE_URL", "--all"], h.deps);
+    assert.equal(out.exitCode, 1, out.stdout);
+    assert.deepEqual(parse(out.stdout), { ok: false, variable: "DATABASE_URL", engine: "postgres", database: "app", all: true, dropped: [], failed: [{ user: VAR_OLD, code: "42501" }] });
+  });
+
+  test("sweep refuses a variable that is not a db-credential and bad usage", async () => {
+    const h = harness({ policy: sweepPolicy });
+    const other = await run(["db-credential", "sweep", "OTHER"], h.deps);
+    assert.equal(other.exitCode, 2);
+    assert.equal(parse(other.stdout).error.message, "OTHER is not a db-credential variable in the policy");
+    const usage = await run(["db-credential", "sweep"], h.deps);
+    assert.equal(usage.exitCode, 2);
+    assert.equal(parse(usage.stdout).error.message, "usage: zks db-credential sweep NAME [--all] [--policy FILE]");
+  });
+
+  test("S1: apply writes the URL to the target and never to stdout", async () => {
+    const h = harness({ keychain: { "db-admin/app": ADMIN_PASSWORD } });
+    const envPath = join(h.dir, ".env.local");
+    const policy = structuredClone(sweepPolicy) as typeof sweepPolicy;
+    policy.targets.dev.path = envPath;
+    h.files.set(join(h.dir, "zks.policy.json"), JSON.stringify({ ...policy, variables: { DATABASE_URL: policy.variables.DATABASE_URL } }));
+    const db = fakeDb();
+    h.deps.dbConnect = db.connect;
+    const out = await run(["apply"], h.deps);
+    assert.equal(out.exitCode, 0, out.stdout);
+    const written = await readFile(envPath, "utf8");
+    const url = /^DATABASE_URL=(.*)$/m.exec(written)![1]!.replace(/^"|"$/g, "");
+    assert.match(url, new RegExp(`^postgresql://${VAR_APP}[0-9a-f]{12}:[A-Za-z0-9_-]{43}@db\\.example\\.com:5432/app\\?sslmode=verify-full$`));
+    const password = /:([A-Za-z0-9_-]{43})@/.exec(url)![1]!;
+    assert.ok(!out.stdout.includes(password));
+    assert.ok(!out.stdout.includes(ADMIN_PASSWORD));
+  });
+});
+
+/**
+ * S11: opt-in integration against throwaway containers, never a shared database:
+ *   ZKS_TEST_PG_URL=postgres://ADMIN:PASSWORD@127.0.0.1:PORT/DB
+ *   ZKS_TEST_MYSQL_URL=mysql://root:PASSWORD@127.0.0.1:PORT/DB   (server started with --event-scheduler=ON)
+ * Each test drops every user it created.
+ */
+function integrationSource(envName: string, engine: "postgres" | "mysql") {
+  const raw = process.env[envName];
+  if (!raw) return null;
+  const url = new URL(raw);
+  return {
+    source: {
+      kind: "db-credential",
+      engine,
+      database: url.pathname.slice(1),
+      host: url.hostname,
+      port: Number(url.port),
+      username: decodeURIComponent(url.username),
+      admin: { service: "itest", account: engine },
+      ttl: "5m",
+      tls: "disable",
+    } as DbCredentialSource,
+    keychain: fakeKeychain({ [`itest/${engine}`]: decodeURIComponent(url.password) }).keychain,
+  };
+}
+
+test("S11: PostgreSQL integration (ZKS_TEST_PG_URL)", { skip: !process.env.ZKS_TEST_PG_URL && "ZKS_TEST_PG_URL not set" }, async () => {
+  const { source, keychain } = integrationSource("ZKS_TEST_PG_URL", "postgres")!;
+  const created = await resolveDBCredential(source, { keychain });
+  try {
+    const { default: pg } = await import("pg");
+    const client = new pg.Client({ connectionString: created.url.replace("?sslmode=disable", ""), ssl: false });
+    await client.connect();
+    const row = (await client.query("SELECT current_user AS u")).rows[0];
+    await client.end();
+    assert.equal(row.u, created.username);
+  } finally {
+    const { dropped } = await sweepDbCredentials(source, { keychain }, true);
+    assert.ok(dropped.includes(created.username));
+  }
+});
+
+test("S11: MySQL integration (ZKS_TEST_MYSQL_URL)", { skip: !process.env.ZKS_TEST_MYSQL_URL && "ZKS_TEST_MYSQL_URL not set" }, async () => {
+  const { source, keychain } = integrationSource("ZKS_TEST_MYSQL_URL", "mysql")!;
+  const created = await resolveDBCredential(source, { keychain });
+  try {
+    const mysql = await import("mysql2/promise");
+    const url = new URL(created.url);
+    const conn = await mysql.createConnection({
+      host: url.hostname,
+      port: Number(url.port),
+      user: decodeURIComponent(url.username),
+      password: decodeURIComponent(url.password),
+      database: url.pathname.slice(1),
+      allowPublicKeyRetrieval: true,
+    });
+    const [rows] = await conn.query("SELECT CURRENT_USER() AS u");
+    await conn.end();
+    assert.equal((rows as Array<{ u: string }>)[0]!.u, `${created.username}@%`);
+    const adminUrl = new URL(process.env.ZKS_TEST_MYSQL_URL!);
+    const admin = await mysql.createConnection({
+      host: adminUrl.hostname,
+      port: Number(adminUrl.port),
+      user: decodeURIComponent(adminUrl.username),
+      password: decodeURIComponent(adminUrl.password),
+      allowPublicKeyRetrieval: true,
+    });
+    const [events] = await admin.query("SELECT EVENT_NAME AS n FROM information_schema.EVENTS WHERE EVENT_NAME = ?", [mysqlEventName(created.username)]);
+    await admin.end();
+    assert.equal((events as unknown[]).length, 1, "the expiry event exists");
+  } finally {
+    const { dropped } = await sweepDbCredentials(source, { keychain }, true);
+    assert.ok(dropped.includes(created.username));
+  }
 });

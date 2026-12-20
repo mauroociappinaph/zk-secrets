@@ -23,12 +23,12 @@ export interface AuditEntryInput {
    * "capture" for `zks capture login`, whose target is the origin and variableName the item "<service>/<account>"
    * (never the username).
    */
-  provider: Provider | "keychain" | "run" | "capture";
+  provider: Provider | "keychain" | "run" | "capture" | "audit";
   target: string;
   environment: string;
   variableName: string;
   /** "rotate": a write made by `zks rotate`; "run": a value injected into a `zks run` command. */
-  action: "set" | "rotate" | "capture" | "run";
+  action: "set" | "rotate" | "capture" | "run" | "import" | "restore";
   sensitive: boolean;
   sourceKind: SourceKind | CaptureSourceKind;
   result: AuditResult;
@@ -70,6 +70,13 @@ export interface WrittenDestination {
 
 export interface AuditStore {
   append(entry: AuditEntryInput): AuditRecord;
+  /**
+   * Inserts records exactly as given (auditId, ts, actors, prevHash, hash, mirroredAt), in one transaction.
+   * Throws, inserting nothing, unless they form a valid chain that starts at the current head.
+   */
+  appendChain(records: AuditRecord[]): void;
+  /** Folds the write-ahead log into audit.db, so a copy of the file alone holds every record. False when a reader blocked it. */
+  checkpoint(): boolean;
   list(options?: { limit?: number; project?: string }): AuditRecord[];
   head(): AuditAnchor;
   /** With an anchor, also fails with brokenAt "truncated" when records up to the anchor are missing. */

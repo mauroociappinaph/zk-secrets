@@ -10,7 +10,8 @@ import type { Exec } from "../platform/exec.ts";
 import type { Keychain } from "../platform/keychain.ts";
 import type { ToolPaths } from "../platform/tools.ts";
 import { SecretBuffer } from "../secret/secret-buffer.ts";
-import { resolveDBCredential, type DbCredentialSource } from "./db-credential.ts";
+import { SourceError } from "./source-error.ts";
+import { resolveDBCredential, type DbConnect } from "./db-credential.ts";
 
 export interface SourceDeps {
   exec: Exec;
@@ -21,17 +22,13 @@ export interface SourceDeps {
   readFile?: (path: string) => Promise<Buffer>;
   randomBytes?: (size: number) => Buffer;
   realpath?: (path: string) => Promise<string>;
+  /** Opens a database connection for db-credential; tests inject a fake. */
+  dbConnect?: DbConnect;
   /** Leave the clipboard as is after reading it; the caller clears it (apply, once every write succeeded). */
   keepClipboard?: boolean;
 }
 
-export class SourceError extends Error {
-  readonly code: string;
-  constructor(code: string, message: string) {
-    super(message);
-    this.code = code;
-  }
-}
+export { SourceError } from "./source-error.ts";
 
 /** Resolves the value of one variable. The returned buffer must be disposed by the caller. */
 export async function resolveValue(name: string, spec: VariableSpec, deps: SourceDeps): Promise<SecretBuffer> {
@@ -94,9 +91,8 @@ async function resolveSource(name: string, source: SourceSpec, deps: SourceDeps)
       return SecretBuffer.fromString(value);
     }
     case "db-credential": {
-      return SecretBuffer.fromString(
-        (await resolveDBCredential(source as DbCredentialSource)).password,
-      );
+      // The URL is the secret; it goes to the targets and is never printed.
+      return SecretBuffer.fromString((await resolveDBCredential(source, { keychain: deps.keychain, connect: deps.dbConnect, scope: name })).url);
     }
   }
 }

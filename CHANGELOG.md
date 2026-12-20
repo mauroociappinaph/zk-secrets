@@ -7,6 +7,47 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [3.1.0] - 2026-12-20
+
+Fixes from the 2026-12-20 audit of 3.0.0. Upgrade from 3.0.0 is required: 3.0.0 printed generated database passwords.
+
+### Security
+- `db-credential` no longer prints its SQL. 3.0.0 wrote `CREATE ROLE ... PASSWORD '<generated password>'` to stdout on every PostgreSQL credential.
+- `db-credential` reads the admin password only from the Keychain item named by `"admin": { "service", "account" }`. The policy `password` field and the `DB_ADMIN_USER`/`DB_ADMIN_PASSWORD` fallback are removed.
+- MySQL credentials now expire: a one-shot event, scheduled on the server clock, drops the user at the TTL. zks refuses to create the user when `event_scheduler` is off.
+- TLS is on by default for `db-credential`, with certificate and host-name verification (`verifyIdentity` on mysql2). `tls: "disable"` is allowed only for localhost.
+- The MySQL `GRANT` escapes `_` and `%`. In 3.0.0's model, a grant on `app_x` also matched `appyx`.
+- Expired PostgreSQL roles are removed with `DROP OWNED` and their objects are never reassigned to the admin, so a short-lived role cannot plant a `SECURITY DEFINER` function that later runs as the admin.
+- Sweeps are scoped to the exact database and policy variable: revoking one variable never drops another variable's live users.
+- `zks audit import` refuses files that are not a valid hash chain continuing the local head, asks the human first, and audits the import. 3.0.0 re-chained any records it was given, so fabricated history verified.
+- `zks audit restore` checks two things before touching anything:
+  - the backup's chain against its anchor;
+  - `trust.json` against this machine's Keychain key.
+
+  It then rebuilds the log with the canonical schema and warns when the backup's history diverges. It asks first and rolls back each store separately on failure. 3.0.0 copied `audit.db` and `trust.json` after only `PRAGMA integrity_check`.
+- `zks audit backup` stages the anchor in a private temp dir instead of the fixed `/tmp/zks-audit-anchor.json`. It refuses when the database and the anchor disagree.
+
+### Changed (breaking for `db-credential` sources)
+- `username` and `admin` are required. `password` is a validation error that names the replacement.
+- The delivered value is a connection URL (`postgresql://…?sslmode=verify-full`, `mysql://…?ssl-mode=VERIFY_IDENTITY`). 3.0.0 delivered a password for a generated user name nobody received.
+- User names are `zks_<8 chars of the database><6-hex tag of the database and variable>_<12 hex>`. Through Supabase's pooler (`*.pooler.supabase.com`) the URL carries the admin user's `.<ref>` suffix.
+- Validation matches the type: integer port 1-65535, `engine`, `grants`, `tls`, `admin`, Supabase pooler users (`postgres.<ref>`), unknown fields rejected.
+
+### Added
+- `zks db-credential sweep NAME [--all]`: drops expired zks users of a variable's database and ends their sessions; `--all` revokes every one after a dialog. Failed drops are listed and exit 1.
+- `grants: "read" | "write"`, the same privileges on PostgreSQL and MySQL.
+- Opt-in integration tests against throwaway containers (`ZKS_TEST_PG_URL`, `ZKS_TEST_MYSQL_URL`).
+
+### Fixed
+- CI fails whenever a step fails: pipes no longer hide exit codes. A job named `check` reports the status the `main`/`develop` rulesets require. 3.0.0 shipped with a green CI and 2 failing tests; 2.3.0 and 2.4.0 shipped with a red CI.
+- The CI release job is removed. It created tags named `v<commit sha>` with a hardcoded body. Releases are cut by hand (RELEASE_POLICY.md).
+- The `CLI: apply/rotate accepts --env` tests wrote into a directory that does not exist.
+
+### Notes
+- Roles and users created by 3.0.0 (`zks_<database>_<12 hex>`) are not matched by `sweep`. PostgreSQL ones cannot log in after their `VALID UNTIL`. Drop them by hand: `SELECT rolname FROM pg_roles WHERE rolname LIKE 'zks\_%'`, then `DROP OWNED BY <role>; DROP ROLE <role>;`. On MySQL, 3.0.0 never managed to grant anything; drop any `zks_%` accounts with `DROP USER`.
+- The `v3.0.0` tag was deleted and recreated on 2a8ea28 on 2026-12-18. A clone that fetched it earlier may hold the old target: run `git fetch --tags --force`.
+- The stale `v3.0.1` tag (bd56e19, an incomplete commit, never a release) is deleted.
+
 ## [3.0.0] - 2026-12-17
 
 ### Added
