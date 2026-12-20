@@ -465,6 +465,9 @@ function validateDbCredential(path: string, source: Json, issues: string[]): voi
       requireString(`${path}.admin.service`, source.admin.service, KEYCHAIN_ID, issues);
     }
     requireString(`${path}.admin.account`, source.admin.account, KEYCHAIN_ID, issues);
+    for (const key of Object.keys(source.admin)) {
+      if (key !== "service" && key !== "account") issues.push(`${path}.admin.${key}: unknown field`);
+    }
   }
   optionalString(`${path}.ttl`, source.ttl, DB_TTL, issues);
   if (source.grants !== undefined && source.grants !== "read" && source.grants !== "write") {

@@ -1,4 +1,5 @@
 import { createHash, randomBytes } from "node:crypto";
+import { isIP } from "node:net";
 import type { Keychain } from "../platform/keychain.ts";
 import type { DbCredentialSource, DbEngine } from "../policy/types.ts";
 import { SourceError } from "./source-error.ts";
@@ -126,37 +127,34 @@ export function postgresDropSql(user: string): string[] {
   return [`GRANT ${role} TO CURRENT_USER`, `REASSIGN OWNED BY ${role} TO CURRENT_USER`, `DROP OWNED BY ${role}`, `DROP ROLE IF EXISTS ${role}`];
 }
 
-/** MySQL DATETIME literal in UTC, for an event scheduled with time_zone '+00:00'. */
-function mysqlUtc(date: Date): string {
-  return date.toISOString().replace("T", " ").replace(/\.\d{3}Z$/, "");
-}
-
 export function mysqlEventName(user: string): string {
   return `zks_expire_${user}`;
 }
 
 /**
- * The SQL that creates a MySQL user and the one-shot event that drops it at `expiresAt`.
- * MySQL has no time-based account expiry, so the event is what enforces the TTL.
+ * The SQL that creates the one-shot event dropping a MySQL user after `ttlSeconds` (server clock,
+ * so a skewed zks clock cannot schedule it in the past), then the user and its grants. MySQL has
+ * no time-based account expiry, so the event is what enforces the TTL; it exists before the user.
  */
 export function mysqlCreateSql(
   database: string,
   user: string,
   password: string,
-  expiresAt: Date,
+  ttlSeconds: number,
   grants: "read" | "write",
   tls: "require" | "disable",
-): { user: string[]; event: string[]; grants: string[] } {
+): { event: string[]; user: string[]; grants: string[] } {
   const account = mysqlAccount(user);
   const tables = grants === "write" ? "SELECT, INSERT, UPDATE, DELETE" : "SELECT";
+  // In GRANT ... ON db.*, _ and % are wildcards: escape them so only this database matches.
+  const grantDb = mysqlIdent(database.replace(/[_%]/g, "\\$&"));
   return {
-    user: [`CREATE USER ${account} IDENTIFIED BY ${mysqlLiteral(password)}${tls === "require" ? " REQUIRE SSL" : ""}`],
     event: [
-      "SET time_zone = '+00:00'",
-      `CREATE EVENT ${mysqlIdent(database)}.${mysqlIdent(mysqlEventName(user))} ON SCHEDULE AT ${mysqlLiteral(mysqlUtc(expiresAt))} ` +
+      `CREATE EVENT ${mysqlIdent(database)}.${mysqlIdent(mysqlEventName(user))} ON SCHEDULE AT CURRENT_TIMESTAMP + INTERVAL ${ttlSeconds} SECOND ` +
         `ON COMPLETION NOT PRESERVE DO DROP USER IF EXISTS ${account}`,
     ],
-    grants: [`GRANT ${tables} ON ${mysqlIdent(database)}.* TO ${account}`],
+    user: [`CREATE USER ${account} IDENTIFIED BY ${mysqlLiteral(password)}${tls === "require" ? " REQUIRE SSL" : ""}`],
+    grants: [`GRANT ${tables} ON ${grantDb}.* TO ${account}`],
   };
 }
 
@@ -175,6 +173,19 @@ export function connectionUrl(engine: DbEngine, host: string, port: number, data
   return `postgresql://${auth}@${at}?sslmode=${tls === "require" ? "verify-full" : "disable"}`;
 }
 
+/** mysql2 checks the host name only with verifyIdentity; rejectUnauthorized alone accepts any trusted certificate. */
+export function mysqlTlsOptions(tls: "require" | "disable"): Record<string, unknown> {
+  // Without TLS, MySQL 8's caching_sha2_password sends the password RSA-encrypted with a key the
+  // server hands over; that is only acceptable because tls "disable" is limited to localhost.
+  return tls === "require" ? { ssl: { rejectUnauthorized: true, verifyIdentity: true } } : { allowPublicKeyRetrieval: true };
+}
+
+/** pg verifies the host name by default; SNI (servername) is only valid for a DNS name. */
+export function pgTlsOptions(host: string, tls: "require" | "disable"): { ssl: false | Record<string, unknown> } {
+  if (tls === "disable") return { ssl: false };
+  return { ssl: isIP(host) ? { rejectUnauthorized: true } : { rejectUnauthorized: true, servername: host } };
+}
+
 /** Connects with the pg or mysql2 driver. TLS verifies the certificate and the host name. */
 export const defaultConnect: DbConnect = async (options) => {
   if (options.engine === "mysql") {
@@ -186,9 +197,7 @@ export const defaultConnect: DbConnect = async (options) => {
       user: options.user,
       password: options.password,
       multipleStatements: false,
-      // Without TLS, MySQL 8's caching_sha2_password sends the password RSA-encrypted with a key the
-      // server hands over; that is only acceptable because tls "disable" is limited to localhost.
-      ...(options.tls === "require" ? { ssl: { rejectUnauthorized: true } } : { allowPublicKeyRetrieval: true }),
+      ...mysqlTlsOptions(options.tls),
     });
     return {
       async query(sql) {
@@ -205,7 +214,7 @@ export const defaultConnect: DbConnect = async (options) => {
     database: options.database,
     user: options.user,
     password: options.password,
-    ssl: options.tls === "require" ? { rejectUnauthorized: true, servername: options.host } : false,
+    ...pgTlsOptions(options.host, options.tls),
   });
   await client.connect();
   return {
@@ -295,6 +304,9 @@ async function dropUsers(client: DbClient, source: DbCredentialSource, users: st
         await runAll(client, postgresDropSql(user));
       } else {
         await runAll(client, mysqlDropSql(source.database, user));
+        // DROP USER leaves open sessions running; end them (best effort, needs CONNECTION_ADMIN).
+        const sessions = await client.query(`SELECT ID AS id FROM information_schema.PROCESSLIST WHERE USER = ${mysqlLiteral(user)}`).catch(() => []);
+        for (const s of sessions) await client.query(`KILL ${Number(s.id)}`).catch(() => undefined);
       }
       result.dropped.push(user);
     } catch (error) {
@@ -348,17 +360,20 @@ export async function resolveDBCredential(source: DbCredentialSource, deps: DbCr
         );
       }
     }
-    await dropUsers(client, source, await sweepable(client, source, false));
+    // Housekeeping: an admin allowed to create users but not to list them still gets its credential.
+    await sweepable(client, source, false)
+      .then((users) => dropUsers(client!, source, users))
+      .catch(() => undefined);
     if (engine === "postgres") {
       const [create, ...grantSql] = postgresCreateSql(source.database, user, password, expiresAt, grants);
       await client.query(create!);
       created = true;
       await runAll(client, grantSql);
     } else {
-      const sql = mysqlCreateSql(source.database, user, password, expiresAt, grants, tls);
-      await runAll(client, sql.user);
-      created = true;
+      const sql = mysqlCreateSql(source.database, user, password, ttlMs / 1000, grants, tls);
       await runAll(client, sql.event);
+      created = true;
+      await runAll(client, sql.user);
       await runAll(client, sql.grants);
     }
     const port = source.port ?? (engine === "mysql" ? 3306 : 5432);
