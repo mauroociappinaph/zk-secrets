@@ -2098,23 +2098,27 @@ async function audit(deps: Deps, sub: string | undefined, flags: Map<string, str
           const previousTrust = await deps.readTrust();
           // No file is swapped: the rows are replaced inside one write transaction on the live database, so
           // another zks process with audit.db open keeps writing to the same database and waits for the lock.
-          // The transaction is also the rollback of this step: a failure leaves the old rows and triggers.
-          let previousRecords: AuditRecord[];
+          // The Keychain anchor and trust.json are written while that transaction is still open and COMMIT
+          // comes last: if either write (or the COMMIT) fails, the transaction rolls back, the old rows and
+          // triggers (and anything other processes appended meanwhile) stay exactly as they were, and only
+          // the anchor/trust already written are put back.
+          let previousHead: { count: number; hash: string } = current;
+          let anchorTouched = false;
+          let trustTouched = false;
           try {
-            previousRecords = store.replaceChain(verified, { expectedHead: anchor });
-          } catch (error) {
-            const message = error instanceof Error ? error.message : String(error);
-            if (/locked|busy/i.test(message)) throw new UsageError("restore: the local audit log is busy; nothing was changed, try again");
-            throw error;
-          }
-          try {
-            // trust.json goes last: it cannot be removed through deps, so nothing may fail after it is written.
-            await writeAuditAnchor(deps.keychain, anchor);
-            await deps.writeTrust(trustFile);
+            await store.replaceChain(verified, {
+              expectedHead: anchor,
+              beforeCommit: async (info) => {
+                previousHead = info.previousHead;
+                // trust.json goes last: it cannot be removed through deps, so nothing may fail after it is written.
+                anchorTouched = true;
+                await writeAuditAnchor(deps.keychain, anchor);
+                trustTouched = true;
+                await deps.writeTrust(trustFile);
+              },
+            });
           } catch (error) {
             // Every rollback step runs on its own; the original error is kept and the leftovers are named.
-            // The previous rows are put back the same way they were replaced (one transaction). Records another
-            // process appended after the restore committed and before this rollback are discarded with them.
             const notRolledBack: string[] = [];
             const step = async (name: string, undo: () => void | Promise<unknown>) => {
               try {
@@ -2123,25 +2127,24 @@ async function audit(deps: Deps, sub: string | undefined, flags: Map<string, str
                 notRolledBack.push(name);
               }
             };
-            await step("audit.db", () => {
-              store.replaceChain(previousRecords, { expectedHead: current });
-            });
-            if (previousTrust) await step("trust.json", () => deps.writeTrust(previousTrust));
-            await step(
-              "Keychain anchor",
-              () => (previousAnchor ? writeAuditAnchor(deps.keychain, previousAnchor) : deps.keychain.remove(ZKS_KEYCHAIN_SERVICE, AUDIT_ANCHOR_ACCOUNT)),
-            );
-            // Everything rolled back: the original error (and its exit code) stands.
-            if (notRolledBack.length === 0) throw error;
+            if (trustTouched && previousTrust) await step("trust.json", () => deps.writeTrust(previousTrust));
+            if (anchorTouched) {
+              await step(
+                "Keychain anchor",
+                () => (previousAnchor ? writeAuditAnchor(deps.keychain, previousAnchor) : deps.keychain.remove(ZKS_KEYCHAIN_SERVICE, AUDIT_ANCHOR_ACCOUNT)),
+              );
+            }
             const message = error instanceof Error ? error.message : String(error);
-            throw new Error(`${message}; could not be rolled back: ${notRolledBack.join(", ")}`, { cause: error });
+            if (notRolledBack.length > 0) throw new Error(`${message}; could not be rolled back: ${notRolledBack.join(", ")}`, { cause: error });
+            if (!anchorTouched && /locked|busy/i.test(message)) throw new UsageError("restore: the local audit log is busy; nothing was changed, try again");
+            throw error;
           }
           // The restore is committed: from here on problems are warnings, never a failed restore.
           let count = backupHead.count;
           let warning: string | undefined;
           let anchorError: { anchorError?: string } = {};
           try {
-            store.append(auditMeta(deps, "restore", "applied", `${backupHead.count} records`, "", "dialog", `previous ${current.count}:${current.hash}`));
+            store.append(auditMeta(deps, "restore", "applied", `${backupHead.count} records`, "", "dialog", `previous ${previousHead.count}:${previousHead.hash}`));
             anchorError = await saveAnchor(deps, store);
             count = store.head().count;
           } catch (error) {

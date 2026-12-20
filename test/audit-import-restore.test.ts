@@ -671,39 +671,7 @@ test("restore: when every rollback step succeeds the original error and its exit
   assert.deepEqual(snapshot(h), before);
 });
 
-test("restore: when the audit.db rollback fails it is named with the original error", async () => {
-  const { h, paths } = setup();
-  await seedLocal(h, 1);
-  const realSet = h.deps.keychain.set;
-  let anchorFailed = false;
-  h.deps.keychain = {
-    ...h.deps.keychain,
-    set: async (service, account, value) => {
-      // Only the restore's own anchor write fails; the rollback's write goes through.
-      if (account === "audit-head" && !anchorFailed) {
-        anchorFailed = true;
-        throw new Error("keychain locked");
-      }
-      return realSet(service, account, value);
-    },
-  };
-  h.deps.openAudit = () => {
-    const store = openAuditStore(paths.auditDb);
-    const original = store.replaceChain.bind(store);
-    let calls = 0;
-    store.replaceChain = (records, options) => {
-      // The first call is the restore; the second is its rollback.
-      if (++calls === 2) throw new Error("rollback refused");
-      return original(records, options);
-    };
-    return store;
-  };
-  const out = await restoreFrom(h, makeArchive({ records: 2 }));
-  assert.equal(out.exitCode, 1);
-  assert.equal(out.body.error.message, "keychain locked; could not be rolled back: audit.db");
-});
-
-test("restore: an anchor failure after the commit puts the previous rows and triggers back", async () => {
+test("restore: an anchor failure rolls the transaction back and keeps the previous rows and triggers", async () => {
   const { h, paths } = setup();
   await seedLocal(h, 2);
   const before = snapshot(h);

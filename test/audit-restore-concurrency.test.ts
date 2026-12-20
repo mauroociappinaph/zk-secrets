@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import { spawn, spawnSync } from "node:child_process";
 import { createHmac } from "node:crypto";
-import { existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, readFileSync, statSync, writeFileSync } from "node:fs";
 import { dirname, join } from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
 import { DatabaseSync } from "node:sqlite";
@@ -116,7 +116,6 @@ test("restore: a second connection (another zks process) keeps writing into the 
 test("restore: the audit.db file is not swapped (same inode) and no WAL is removed", async () => {
   const { h, paths } = setup();
   await seedLocal(h, 1);
-  const { statSync } = await import("node:fs");
   const before = statSync(paths.auditDb).ino;
   const out = await restoreFrom(h, makeArchive(2));
   assert.equal(out.exitCode, 0);
@@ -178,7 +177,7 @@ store.close();`,
   store.close();
 });
 
-test("replaceChain: a failure inside it leaves rows, head and triggers unchanged", () => {
+test("replaceChain: a failure inside it leaves rows, head and triggers unchanged", async () => {
   const dir = tempDir();
   const dbPath = join(dir, "audit.db");
   const store: AuditStore = openAuditStore(dbPath);
@@ -193,9 +192,9 @@ test("replaceChain: a failure inside it leaves rows, head and triggers unchanged
   assert.equal(triggersBefore.length, 3);
 
   const tampered = good.map((r, i) => (i === 2 ? { ...r, variableName: "EVIL" } : r));
-  assert.throws(() => store.replaceChain(tampered), /does not continue/);
-  assert.throws(() => store.replaceChain(good, { beforeCommit: () => { throw new Error("boom"); } }), /boom/);
-  assert.throws(() => store.replaceChain(good, { expectedHead: { count: 9, hash: "0".repeat(64) } }), /does not match the expected head/);
+  await assert.rejects(async () => store.replaceChain(tampered), /does not continue/);
+  await assert.rejects(async () => store.replaceChain(good, { beforeCommit: async () => { throw new Error("boom"); } }), /boom/);
+  await assert.rejects(async () => store.replaceChain(good, { expectedHead: { count: 9, hash: "0".repeat(64) } }), /does not match the expected head/);
 
   assert.deepEqual(store.list({ limit: 10 }), rowsBefore);
   assert.deepEqual(store.head(), headBefore);
@@ -209,7 +208,7 @@ test("replaceChain: a failure inside it leaves rows, head and triggers unchanged
   store.close();
 });
 
-test("replaceChain: on success it returns the replaced records and restores the canonical triggers", () => {
+test("replaceChain: on success it hands beforeCommit the replaced head and restores the canonical triggers", async () => {
   const dir = tempDir();
   const dbPath = join(dir, "audit.db");
   const store = openAuditStore(dbPath);
@@ -219,8 +218,131 @@ test("replaceChain: on success it returns the replaced records and restores the 
   for (let i = 0; i < 3; i++) source.append(entry(`S${i}`));
   const next = source.list({ limit: 10 }).reverse();
   source.close();
-  assert.deepEqual(store.replaceChain(next, { expectedHead: { count: 3, hash: next[2]!.hash } }), old);
+  await store.replaceChain(next, { expectedHead: { count: 3, hash: next[2]!.hash }, beforeCommit: ({ previousHead }) => { assert.deepEqual(previousHead, { count: 2, hash: old[1]!.hash }); } });
   assert.deepEqual(store.list({ limit: 10 }).reverse(), next);
   assert.deepEqual(triggerNames(dbPath), ["audit_no_delete", "audit_no_update", "audit_no_update_approval"]);
   store.close();
+});
+
+/** Fails the Nth-first write of the named kind once; every later call goes through (so rollbacks succeed). */
+function failOnce(h: TestHarness, what: "trust" | "anchor") {
+  if (what === "trust") {
+    const realWrite = h.deps.writeTrust;
+    let failed = false;
+    h.deps.writeTrust = async (file) => {
+      if (!failed) {
+        failed = true;
+        throw new Error("trust write failed");
+      }
+      return realWrite(file);
+    };
+    return "trust write failed";
+  }
+  const realSet = h.deps.keychain.set;
+  let failed = false;
+  h.deps.keychain = {
+    ...h.deps.keychain,
+    set: async (service, account, value) => {
+      if (account === "audit-head" && !failed) {
+        failed = true;
+        throw new Error("anchor write failed");
+      }
+      return realSet(service, account, value);
+    },
+  };
+  return "anchor write failed";
+}
+
+for (const what of ["trust", "anchor"] as const) {
+  test(`restore: a ${what} write failure after a concurrent append during the dialog keeps every record and the anchor verifies`, async () => {
+    const { h, paths } = setup();
+    await seedLocal(h, 3);
+    const inodeBefore = statSync(paths.auditDb).ino;
+    const message = failOnce(h, what);
+    const approve = h.deps.human.approve;
+    h.deps.human.approve = async (title, lines) => {
+      // Another zks process appends while the dialog is open (after the restore read its "Now" line).
+      const other = openAuditStore(paths.auditDb);
+      other.append(entry("DURING-DIALOG"));
+      await writeAuditAnchor(h.deps.keychain, other.head());
+      other.close();
+      return approve(title, lines);
+    };
+    const out = await restoreFrom(h, makeArchive(2));
+    assert.equal(out.exitCode, 1);
+    assert.equal(out.body.error.message, message);
+    assert.equal(statSync(paths.auditDb).ino, inodeBefore);
+    const store = h.deps.openAudit();
+    assert.deepEqual(store.list({ limit: 10 }).map((r) => r.variableName).reverse(), ["L0", "L1", "L2", "DURING-DIALOG"]);
+    assert.deepEqual(store.verify(), { ok: true, count: 4 });
+    const db = new DatabaseSync(paths.auditDb);
+    assert.throws(() => db.exec("DELETE FROM audit"), /append-only/);
+    db.close();
+    store.close();
+    const verify = await run(["audit", "verify"], h.deps);
+    assert.equal(verify.exitCode, 0);
+    assert.equal(h.trust, null);
+  });
+}
+
+test("restore: two writer processes appending in a loop never lose a record committed after the restore", async () => {
+  const { h, paths } = setup();
+  await seedLocal(h, 2);
+  const inodeBefore = statSync(paths.auditDb).ino;
+  const dir = tempDir();
+  const WRITES = 15;
+  const script = join(dir, "writer.ts");
+  writeFileSync(
+    script,
+    `import { appendFileSync, writeFileSync } from "node:fs";
+import { openAuditStore } from ${JSON.stringify(STORE_URL)};
+const [dbPath, name, ready, log] = process.argv.slice(2);
+const store = openAuditStore(dbPath);
+writeFileSync(ready, "ready");
+for (let i = 0; i < ${WRITES}; i++) {
+  const entry = { ts: "2026-11-04T12:00:00.000Z", actorHuman: "w", actorAgent: "w", project: "web", provider: "vercel", target: "t", environment: "e", variableName: name + i, action: "set", sensitive: false, sourceKind: "op", result: "applied", providerVersion: "", errorCode: "" };
+  store.append(entry);
+  appendFileSync(log, name + i + "\\n");
+}
+store.close();`,
+  );
+  const writers = ["W1-", "W2-"].map((name) => {
+    const ready = join(dir, `${name}ready`);
+    const log = join(dir, `${name}log`);
+    writeFileSync(log, "");
+    let stderr = "";
+    const child = spawn(process.execPath, ["--disable-warning=ExperimentalWarning", script, paths.auditDb, name, ready, log]);
+    child.stderr.on("data", (d) => (stderr += String(d)));
+    const exited = new Promise<number | null>((resolve) => child.on("close", resolve));
+    return { ready, log, exited, stderr: () => stderr };
+  });
+  // Restore only once both writers hold open connections; they then race the restore for the lock.
+  const deadline = Date.now() + 20000;
+  while (!writers.every((w) => existsSync(w.ready))) {
+    if (Date.now() > deadline) throw new Error("writers never started: " + writers.map((w) => w.stderr()).join("|"));
+    await new Promise((resolve) => setImmediate(resolve));
+  }
+  const out = await restoreFrom(h, makeArchive(3));
+  assert.equal(out.exitCode, 0);
+  for (const w of writers) assert.equal(await w.exited, 0, w.stderr());
+  const store = h.deps.openAudit();
+  const names = new Set(store.list({ limit: 1000 }).map((r) => r.variableName));
+  const all = store.list({ limit: 1000 }).reverse();
+  const restoreAt = all.findIndex((r) => r.action === "restore");
+  assert.ok(restoreAt >= 0);
+  // Every record a writer reported as committed after the restore committed (those after the restore record
+  // in the log) is present; records committed before the restore are legitimately replaced by it.
+  const afterRestore = new Set(all.slice(restoreAt + 1).map((r) => r.variableName));
+  for (const w of writers) {
+    const reported = readFileSync(w.log, "utf8").split("\n").filter(Boolean);
+    const surviving = reported.filter((n) => names.has(n));
+    // The reported ones that survived are contiguous at the end of the loop: nothing after the restore is missing.
+    const firstAfter = reported.findIndex((n) => afterRestore.has(n));
+    if (firstAfter >= 0) assert.deepEqual(reported.slice(firstAfter), surviving.slice(surviving.indexOf(reported[firstAfter]!)));
+    assert.ok(reported.length === WRITES);
+  }
+  assert.deepEqual(store.verify(), { ok: true, count: store.head().count });
+  assert.equal(statSync(paths.auditDb).ino, inodeBefore);
+  store.close();
+  assert.equal((await run(["audit", "verify"], h.deps)).exitCode, 0);
 });

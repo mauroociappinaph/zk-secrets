@@ -163,11 +163,11 @@ export function openAuditStore(dbPath: string): AuditStore {
   };
 
   const store: AuditStore = {
-    replaceChain(records, options = {}) {
+    async replaceChain(records, options = {}) {
       // BEGIN IMMEDIATE waits (busy_timeout) for other writers, then blocks them until COMMIT/ROLLBACK.
       db.exec("BEGIN IMMEDIATE");
       try {
-        const previous = (db.prepare("SELECT * FROM audit ORDER BY seq ASC").all() as Row[]).map(fromRow);
+        const previousHead = store.head();
         // Dropping the append-only triggers is safe only here: it happens in this same transaction,
         // after the human approved the restore, and the canonical triggers are re-created before
         // COMMIT. Any failure rolls the whole transaction back, which brings the triggers back with it.
@@ -177,17 +177,20 @@ export function openAuditStore(dbPath: string): AuditStore {
         insertChain(records, GENESIS_HASH);
         db.exec(SCHEMA);
         db.exec(APPROVAL_TRIGGER);
-        options.beforeCommit?.();
         const head = store.head();
         if (options.expectedHead && (head.count !== options.expectedHead.count || head.hash !== options.expectedHead.hash)) {
           throw new Error("the replaced audit log does not match the expected head");
         }
         const verification = store.verify(head);
         if (!verification.ok) throw new Error(`the replaced audit log does not verify (${verification.brokenAt ?? "broken"})`);
+        // Awaited with the lock still held (node:sqlite keeps the transaction open across awaits on
+        // this connection): the caller's other writes (Keychain, trust.json) happen before COMMIT, and if
+        // any of them throws, the ROLLBACK leaves rows, triggers and every concurrent writer's records untouched.
+        await options.beforeCommit?.({ previousHead });
         db.exec("COMMIT");
-        return previous;
       } catch (error) {
-        db.exec("ROLLBACK");
+        // An error SQLite already rolled back itself (e.g. SQLITE_FULL) leaves no transaction: do not mask the original error.
+        if (db.isTransaction) db.exec("ROLLBACK");
         throw error;
       }
     },
@@ -197,7 +200,7 @@ export function openAuditStore(dbPath: string): AuditStore {
         insertChain(records, String((lastHash.get() as Row | undefined)?.hash ?? GENESIS_HASH));
         db.exec("COMMIT");
       } catch (error) {
-        db.exec("ROLLBACK");
+        if (db.isTransaction) db.exec("ROLLBACK");
         throw error;
       }
     },
@@ -216,7 +219,7 @@ export function openAuditStore(dbPath: string): AuditStore {
         db.exec("COMMIT");
         return record;
       } catch (error) {
-        db.exec("ROLLBACK");
+        if (db.isTransaction) db.exec("ROLLBACK");
         throw error;
       }
     },
@@ -281,7 +284,7 @@ export function openAuditStore(dbPath: string): AuditStore {
         for (const id of auditIds) update.run(ts, id);
         db.exec("COMMIT");
       } catch (error) {
-        db.exec("ROLLBACK");
+        if (db.isTransaction) db.exec("ROLLBACK");
         throw error;
       }
     },
