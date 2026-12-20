@@ -76,7 +76,7 @@ test("S5: apply refuses a dialog line over 300 characters before any dialog or a
 });
 
 test("S5: apply refuses a dialog over 6000 characters even when every line fits", async () => {
-  const names = Array.from({ length: 20 }, (_, i) => `V${String(i).padStart(2, "0")}_${"N".repeat(96)}`);
+  const names = Array.from({ length: 20 }, (_, i) => `V${String(i).padStart(2, "0")}_${"N".repeat(87)}`);
   const targets = { t: { provider: "aws-ssm", region: "sa-east-1", prefix: "/a/b/" } };
 
   const one = harness({ policy: base(targets, { [names[0]!]: prompt(["t"]) }), approve: false });
@@ -111,7 +111,7 @@ test("S5: plan and the approval dialog show the absolute dotenv path resolved ag
   const out = await run(["apply"], h.deps);
   assert.equal(out.exitCode, 3, out.stdout);
   assert.ok(
-    h.human.approvals[0]!.includes("- D -> github acme/web secret [secret; dotenv /Users/x/.env#K] (target gh) [NEW destination]"),
+    h.human.approvals[0]!.includes("- D (secret) -> GitHub, repository acme/web, saved as a secret. Value: read from the file /Users/x/.env (entry K). [NEW place]"),
     h.human.approvals[0]!.join("\n"),
   );
 });

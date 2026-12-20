@@ -69,7 +69,7 @@ test("S10: describeTrustKey explains the scope of each key", () => {
   assert.equal(describeTrustKey("nope"), "unknown destination");
 });
 
-test("S10: Always allow persists the new destinations and the next apply opens no dialog", async () => {
+test("S10: Always approve here persists the new destinations and the next apply opens no dialog", async () => {
   const h = harness({ policy, keychain, decision: "always" });
 
   const first = await run(["apply", "--agent", "codex:1"], h.deps);
@@ -114,18 +114,17 @@ test("S10: a mixed apply shows every write and marks only the new destinations",
 
   assert.equal(out.exitCode, 0, out.stdout);
   assert.deepEqual(h.human.approvals[0], [
-    "Project: web",
-    "Write 3 value(s):",
+    'zks wants to save 3 values for project "web". Values are never shown here. Approve only if you asked for this.',
     "",
-    "- STRIPE -> github acme/web env production secret [secret; Keychain app/stripe] (target gh)",
-    "- STRIPE -> github ACME/api secret [secret; Keychain app/stripe] (target gh2)",
-    "- STRIPE -> aws-ssm sa-east-1 /app/STRIPE role arn:aws:iam::123456789012:role/w profile prod [secret; Keychain app/stripe] (target ssm) [NEW destination]",
+    "- STRIPE (secret) -> GitHub, repository acme/web, environment production, saved as a secret. Value: read from the Keychain (saved as app/stripe).",
+    "- STRIPE (secret) -> GitHub, repository ACME/api, saved as a secret. Value: read from the Keychain (saved as app/stripe).",
+    "- STRIPE (secret) -> AWS Parameter Store, region sa-east-1, name /app/STRIPE, access role arn:aws:iam::123456789012:role/w, profile prod. Value: read from the Keychain (saved as app/stripe). [NEW place]",
     "",
-    "Always allow: trust every [NEW destination] (whole GitHub owner, Vercel team, AWS profile+role+region or project) for all projects.",
+    '"Always approve here": saves now and never asks again for the places marked NEW (their whole team, owner, project or AWS account), in every project. Undo it with: zks trust remove. "Approve this time" asks again next time.',
   ]);
 });
 
-test("S10: Approve once writes but persists nothing", async () => {
+test("S10: Approve this time writes but persists nothing", async () => {
   const h = harness({ policy, keychain, decision: "once" });
 
   const out = await run(["apply", "--target", "supa"], h.deps);
@@ -177,7 +176,7 @@ test("S10: a tampered trust file is treated as empty and reported invalid", asyn
 
     assert.equal(out.exitCode, 0, out.stdout);
     assert.equal(h.human.approvals.length, 1, `tampering ${i}: dialog shown`);
-    assert.ok(h.human.approvals[0]!.some((l) => l.endsWith("(target gh) [NEW destination]")), `tampering ${i}`);
+    assert.ok(h.human.approvals[0]!.some((l) => l.endsWith("[NEW place]")), `tampering ${i}`);
     assert.equal(parse(out.stdout).trust, "invalid", `tampering ${i}`);
   }
 });
@@ -226,23 +225,23 @@ test("S10: trust remove drops a key without a dialog; an unknown key is a usage 
 
 test("S10: the three-button dialog maps only explicit answers; everything else denies", async () => {
   const answer = (stdout: string, code = 0) => fakeExec(() => ({ code, stdout: Buffer.from(stdout) }));
-  const once = answer("Approve once\n");
+  const once = answer("once\n");
   assert.equal(await createMacDialogs(once.exec, "darwin").approveWithTrust("t", ["a"]), "once");
   const script = once.calls[0]!.input;
   assert.equal(once.calls[0]!.command, "/usr/bin/osascript");
-  assert.ok(script.includes('buttons {"Deny", "Approve once", "Always allow"} default button "Deny" cancel button "Deny"'), script);
-  assert.equal(await createMacDialogs(answer("Always allow\n").exec, "darwin").approveWithTrust("t", ["a"]), "always");
-  for (const stdout of ["Deny\n", "timeout\n", "", "Approve\n"]) {
+  assert.ok(script.includes('buttons {"Deny", "Approve this time", "Always approve here"} default button "Deny" cancel button "Deny"'), script);
+  assert.equal(await createMacDialogs(answer("always\n").exec, "darwin").approveWithTrust("t", ["a"]), "always");
+  for (const stdout of ["deny\n", "timeout\n", "", "approve\n"]) {
     assert.equal(await createMacDialogs(answer(stdout).exec, "darwin").approveWithTrust("t", ["a"]), "deny", stdout);
   }
-  assert.equal(await createMacDialogs(answer("Always allow\n", 1).exec, "darwin").approveWithTrust("t", ["a"]), "deny");
+  assert.equal(await createMacDialogs(answer("always\n", 1).exec, "darwin").approveWithTrust("t", ["a"]), "deny");
   const failing = createMacDialogs(async () => {
     throw new Error("spawn failed");
   }, "darwin");
   assert.equal(await failing.approveWithTrust("t", ["a"]), "deny");
-  const linux = answer("Always allow\n");
+  const linux = answer("always\n");
   assert.equal(await createMacDialogs(linux.exec, "linux").approveWithTrust("t", ["a"]), "deny");
-  const big = answer("Always allow\n");
+  const big = answer("always\n");
   assert.equal(await createMacDialogs(big.exec, "darwin").approveWithTrust("t", Array(26).fill("x")), "deny");
   assert.equal(linux.calls.length + big.calls.length, 0);
 });

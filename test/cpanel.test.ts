@@ -250,14 +250,14 @@ test("S2: zks auth set and delete take a cPanel token account", async () => {
   assert.equal(stored.exitCode, 0, stored.stdout);
   assert.deepEqual(parse(stored.stdout), { ok: true, stored: ACCOUNT });
   assert.equal(set.keychain.store.has(`zks/${ACCOUNT}`), true);
-  assert.deepEqual(set.human.prompts, [`Paste the ${ACCOUNT} token. It goes straight to the macOS Keychain.`]);
+  assert.deepEqual(set.human.prompts, [`Paste the ${ACCOUNT} token. It is saved in the macOS Keychain and never shown again.`]);
 
   const del = harness({ keychain: { [`zks/${ACCOUNT}`]: "tok" } });
   const removed = await run(["auth", "delete", ACCOUNT], del.deps);
   assert.equal(removed.exitCode, 0, removed.stdout);
   assert.deepEqual(parse(removed.stdout), { ok: true, removed: true });
   assert.equal(del.keychain.store.has(`zks/${ACCOUNT}`), false);
-  assert.deepEqual(del.human.approvals, [[`Delete the ${ACCOUNT} token from the Keychain?`]]);
+  assert.deepEqual(del.human.approvals, [[`zks wants to delete the saved ${ACCOUNT} token from the Keychain. Until you save it again (zks auth set ${ACCOUNT}), zks cannot use ${ACCOUNT}.`]]);
 });
 
 test("S2: zks auth set and delete still refuse an unknown provider", async () => {

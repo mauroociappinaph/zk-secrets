@@ -65,7 +65,7 @@ test("S1: stores the exact bytes after one dialog, deletes the file, reports met
   assert.equal(h.keychain.store.get("app/key"), CONTENT, "stored exactly, trailing newline kept");
   assert.equal(existsSync(file), false, "the file was deleted");
   assert.deepEqual(h.human.approvals, [
-    [`Store the file ${real} (${Buffer.byteLength(CONTENT)} bytes) in the Keychain item app/key?`, "zks deletes the file afterwards"],
+    [`zks wants to save the contents of the file ${real} (${Buffer.byteLength(CONTENT)} bytes) in the Keychain as app/key.`, "zks deletes the file afterwards."],
   ]);
   assert.deepEqual(counts, { reads: 1, unlinks: 1 });
   await assertNoContents(h, out.stdout);
@@ -109,7 +109,7 @@ test("S1: an existing item uses the replace wording in the single dialog", async
   assert.equal(out.exitCode, 0, out.stdout);
   assert.equal(h.keychain.store.get("app/key"), CONTENT);
   assert.deepEqual(h.human.approvals, [
-    ["Replace the Keychain item app/key?", `New value: the file ${real} (${Buffer.byteLength(CONTENT)} bytes), which zks then deletes`],
+    [`zks wants to REPLACE the secret saved in the Keychain as app/key with the contents of the file ${real} (${Buffer.byteLength(CONTENT)} bytes).`, "The current value is overwritten. zks deletes the file afterwards."],
   ]);
 });
 

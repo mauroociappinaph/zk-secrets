@@ -136,9 +136,9 @@ test("S2: the dialog shows the executable, arguments, directory and names, and a
   const lines = h.human.approvals[0] as string[];
   assert.ok(lines.includes(`Command: ${child}`), lines.join("\n"));
   assert.ok(lines.includes(`${out} 0 "with space"`), lines.join("\n"));
-  assert.ok(lines.includes(`Directory: ${h.dir}`), lines.join("\n"));
-  assert.ok(lines.some((l) => l.startsWith("- DATABASE_URL [secret; Keychain app/db]")), lines.join("\n"));
-  assert.ok(lines.some((l) => l.startsWith("- LOG_LEVEL [plain; literal]")), lines.join("\n"));
+  assert.ok(lines.includes(`Folder: ${h.dir}`), lines.join("\n"));
+  assert.ok(lines.some((l) => l.startsWith("- DATABASE_URL (secret): read from the Keychain (saved as app/db)")), lines.join("\n"));
+  assert.ok(lines.some((l) => l.startsWith("- LOG_LEVEL (not secret): a fixed value from the policy file")), lines.join("\n"));
   assert.ok(!lines.some((l) => l.includes("STRIPE_SECRET_KEY")));
   assert.ok(!lines.join("\n").includes(CANARY));
 });
@@ -413,7 +413,7 @@ test("PRESERVE: -- is still an unknown option for other commands", async () => {
 
 test("PRESERVE: the dialog replaces every character outside printable ASCII, so the script stays ASCII", async () => {
   assert.equal(sanitizeLine("a\nb‮c…"), "a?b?c?");
-  const exec = fakeExec(() => ({ stdout: Buffer.from("Approve\n") }));
+  const exec = fakeExec(() => ({ stdout: Buffer.from("approve\n") }));
   assert.equal(await createMacDialogs(exec.exec, "darwin").approve("t", ["args …"]), true);
   const script = exec.calls[0]?.input as string;
   assert.ok(script.includes("args ?"), script);

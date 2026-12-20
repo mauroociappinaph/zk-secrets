@@ -1,5 +1,6 @@
 import type { AuditStore, Mirror } from "../audit/types.ts";
 import type { HumanChannel } from "../gate/dialog.ts";
+import type { Lang } from "../gate/messages.ts";
 import type { Exec, SpawnInherited } from "../platform/exec.ts";
 import type { FileIo } from "../platform/files.ts";
 import type { Keychain } from "../platform/keychain.ts";
@@ -48,6 +49,8 @@ export interface Deps {
   tools: ToolPaths;
   keychain: Keychain;
   human: HumanChannel;
+  /** Language of the approval dialogs (the Mac's language, detected once in main.ts); English when absent. */
+  lang?: Lang;
   fetch: typeof fetch;
   aws: AwsClientFactory;
   sinks: Record<Provider, Sink>;

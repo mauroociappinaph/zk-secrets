@@ -28,7 +28,7 @@ test("S3/S5: stores the clipboard in a new Keychain item after asking and clears
   assert.equal(body.length, CANARY.length);
   assert.equal(body.clipboardCleared, true);
   assert.equal(h.keychain.store.get("app/key"), CANARY);
-  assert.deepEqual(h.human.approvals, [["Store the clipboard in the Keychain item app/key?", "zks clears the clipboard afterwards"]]);
+  assert.deepEqual(h.human.approvals, [["zks wants to save what is on the clipboard in the Keychain as app/key.", "zks clears the clipboard afterwards."]]);
   assert.deepEqual(h.exec.calls.map((c) => [c.command, c.input]), [[PBPASTE, ""], [PBPASTE, ""], [PBCOPY, ""]]);
   assert.ok(!out.stdout.includes(CANARY));
   const audit = await auditBytes(h.auditDb);
@@ -51,7 +51,7 @@ test("S3: an approved replacement stores the new value", async () => {
   const out = await run(CMD, h.deps);
   assert.equal(out.exitCode, 0, out.stdout);
   assert.equal(h.keychain.store.get("app/key"), CANARY);
-  assert.deepEqual(h.human.approvals, [["Replace the Keychain item app/key?", "New value: read from the clipboard, which zks then clears"]]);
+  assert.deepEqual(h.human.approvals, [["zks wants to REPLACE the secret saved in the Keychain as app/key with what is on the clipboard.", "The current value is overwritten. zks clears the clipboard afterwards."]]);
 });
 
 test("S3: an empty clipboard writes nothing", async () => {
@@ -152,7 +152,7 @@ test("S5: a denied capture of a new item reads nothing, exits 3 and is audited d
   const body = parse(out.stdout);
   assert.equal(body.error.code, "not_approved");
   assert.equal(body.error.message, "storing the clipboard was not approved; the clipboard was not read");
-  assert.deepEqual(h.human.approvals, [["Store the clipboard in the Keychain item app/key?", "zks clears the clipboard afterwards"]]);
+  assert.deepEqual(h.human.approvals, [["zks wants to save what is on the clipboard in the Keychain as app/key.", "zks clears the clipboard afterwards."]]);
   assert.deepEqual(h.exec.calls, []);
   assert.equal(h.keychain.store.has("app/key"), false);
   const [record] = records(h);

@@ -525,7 +525,7 @@ test("S5: replacing an existing Keychain item asks first; deny runs nothing and 
   const body = parse(out.stdout);
   assert.equal(body.error.code, "not_approved");
   assert.deepEqual(h.human.approvals, [
-    ["Replace the Keychain item app/key?", `New value: read from ${ORIGIN} (TaskSpace 4, page p1)`],
+    ["zks wants to REPLACE the secret saved in the Keychain as app/key.", `The new value is read from ${ORIGIN} (browser window 4, page p1).`],
   ]);
   assert.equal(egoCalls(h).length, 0);
   assert.equal(h.keychain.store.get("app/key"), "old");
@@ -539,7 +539,7 @@ test("S5: an approved replacement runs the capture and records approval dialog",
   const out = await run(READ, h.deps);
   assert.equal(out.exitCode, 0, out.stdout);
   assert.deepEqual(h.human.approvals, [
-    ["Replace the Keychain item app/key?", "New value: read from the current page, origin not checked (TaskSpace 4, page p1)"],
+    ["zks wants to REPLACE the secret saved in the Keychain as app/key.", "The new value is read from the current page (website not checked) (browser window 4, page p1)."],
   ]);
   assert.equal(records(h)[0]!.approval, "dialog");
 });
@@ -581,7 +581,7 @@ test("S5: fill --generate over an existing item needs approval", async () => {
   const out = await run(replace(GENERATE, "--origin", "https://example.com"), h.deps);
   assert.equal(out.exitCode, 3);
   assert.deepEqual(h.human.approvals, [
-    ["Replace the Keychain item app/password?", "New value: a random password zks generates, filled into https://example.com (TaskSpace 4, page p1)"],
+    ["zks wants to REPLACE the secret saved in the Keychain as app/password.", "The new value is a random password made by zks and typed into https://example.com (browser window 4, page p1)."],
   ]);
   assert.equal(h.keychain.store.get("app/password"), "old");
   assert.equal(egoCalls(h).length, 0);
@@ -644,7 +644,7 @@ test("S11: fill --from into another origin asks first; deny is exit 3, audited, 
   assert.equal(out.exitCode, 3, out.stdout);
   const body = parse(out.stdout);
   assert.deepEqual(body.error, { code: "not_approved", message: "filling the stored item into this origin was not approved" });
-  assert.deepEqual(h.human.approvals, [[`Fill app/password into ${other}?`, `It was captured from ${ORIGIN}.`]]);
+  assert.deepEqual(h.human.approvals, [[`zks wants to type the secret saved as app/password into the website ${other}.`, `It was saved from ${ORIGIN}. Approve only if you expect it on this website.`]]);
   assert.equal(egoCalls(h).length, 0);
   const [record] = records(h);
   assert.deepEqual([record!.result, record!.errorCode, record!.approval, record!.environment], ["denied", "not_approved", "dialog", other]);
@@ -668,12 +668,12 @@ test("S11: an approved fill --from runs, records approval dialog and does not ma
 test("S11: fill --from of an item with no capture record, or one read without --origin, asks with origin unknown", async () => {
   const none = harness({ exec: OK(14), keychain: { "app/password": "stored" }, approve: false });
   assert.equal((await run(FROM, none.deps)).exitCode, 3);
-  assert.deepEqual(none.human.approvals, [[`Fill app/password into ${ORIGIN}?`, "It was captured from unknown."]]);
+  assert.deepEqual(none.human.approvals, [[`zks wants to type the secret saved as app/password into the website ${ORIGIN}.`, "It was saved from an unknown place. Approve only if you expect it on this website."]]);
 
   const blank = harness({ exec: OK(14), keychain: { "app/password": "stored" }, approve: false });
   capturedFrom(blank, "", "capture-read");
   assert.equal((await run(FROM, blank.deps)).exitCode, 3);
-  assert.deepEqual(blank.human.approvals, [[`Fill app/password into ${ORIGIN}?`, "It was captured from unknown."]]);
+  assert.deepEqual(blank.human.approvals, [[`zks wants to type the secret saved as app/password into the website ${ORIGIN}.`, "It was saved from an unknown place. Approve only if you expect it on this website."]]);
 
   // A previous fill of the item is not where it came from.
   const filled = harness({ exec: OK(14), keychain: { "app/password": "stored" }, approve: false });
@@ -907,7 +907,7 @@ test("S1 (N2): fill --from asks again when the Keychain item changed after its r
   h.keychain.modified.set("app/password", new Date("2026-11-04T11:30:00.000Z"));
   const out = await run(FROM, h.deps);
   assert.equal(out.exitCode, 3, out.stdout);
-  assert.deepEqual(h.human.approvals, [[`Fill app/password into ${ORIGIN}?`, `It was captured from ${ORIGIN}, but the item changed after that capture.`]]);
+  assert.deepEqual(h.human.approvals, [[`zks wants to type the secret saved as app/password into the website ${ORIGIN}.`, `It was saved from ${ORIGIN}, but it was changed after that. Approve only if you expect it on this website.`]]);
   assert.equal(egoCalls(h).length, 0);
 
   const unknown = harness({ exec: OK(14), keychain: { "app/password": "stored" }, approve: false });

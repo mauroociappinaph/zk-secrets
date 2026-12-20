@@ -123,7 +123,12 @@ test("S3: config set capture-profile asks first and stores the profile id", asyn
   const out = await run(["config", "set", "capture-profile", PROFILE], h.deps);
   assert.equal(out.exitCode, 0, out.stdout);
   assert.deepEqual(parse(out.stdout), { ok: true, config: { capture: { profileId: PROFILE } } });
-  assert.deepEqual(h.human.approvals, [[`Run isolated captures in the ego-browser profile ${PROFILE} (set capture-profile)?`]]);
+  assert.deepEqual(h.human.approvals, [
+    [
+      `zks wants to do its website captures in the separate browser profile "${PROFILE}" (setting capture-profile).`,
+      'Approve only if you made that profile for zks; otherwise choose "Deny".',
+    ],
+  ]);
   assert.deepEqual(h.config, { capture: { profileId: PROFILE } });
   assert.deepEqual(parse((await run(["config", "show"], h.deps)).stdout), { ok: true, config: { capture: { profileId: PROFILE } } });
 
@@ -159,7 +164,7 @@ test("S3: config unset capture-profile asks first and removes only the profile",
   h.config = { sheets: { webhookUrl: url }, capture: { profileId: PROFILE } };
   const out = await run(["config", "unset", "capture-profile"], h.deps);
   assert.equal(out.exitCode, 0, out.stdout);
-  assert.deepEqual(h.human.approvals, [["Stop isolated captures (unset capture-profile)?"]]);
+  assert.deepEqual(h.human.approvals, [["zks wants to stop using a separate browser profile for captures (setting capture-profile)."]]);
   assert.deepEqual(h.config, { sheets: { webhookUrl: url }, capture: {} });
 
   const denied = harness({ approve: false });
@@ -352,7 +357,7 @@ test("S3: replacing an item from an isolated capture names the profile in the di
   const h = configured({ exec: ego('ZKS_RESULT {"ok":true,"length":4}'), keychain: { "app/key": "old" }, approve: false });
   const out = await run(ISO_READ, h.deps);
   assert.equal(out.exitCode, 3, out.stdout);
-  assert.deepEqual(h.human.approvals, [["Replace the Keychain item app/key?", `New value: read from ${ORIGIN} (isolated ego-browser profile ${PROFILE})`]]);
+  assert.deepEqual(h.human.approvals, [["zks wants to REPLACE the secret saved in the Keychain as app/key.", `The new value is read from ${ORIGIN} (separate browser profile ${PROFILE}).`]]);
   assert.equal(egoCalls(h).length, 0);
   assert.equal(h.keychain.store.get("app/key"), "old");
   assert.deepEqual([records(h)[0]!.result, records(h)[0]!.errorCode], ["denied", "not_approved"]);
