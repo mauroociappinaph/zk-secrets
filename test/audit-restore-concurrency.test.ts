@@ -426,19 +426,30 @@ test("restore: writer processes gated behind the restore all land after it and n
   const inodeBefore = statSync(paths.auditDb).ino;
   const dir = tempDir();
   const go = join(dir, "go");
+  const fire = join(dir, "fire");
   const WRITES = 10;
   const script = join(dir, "writer.ts");
   writeFileSync(
     script,
     `import { existsSync, writeFileSync } from "node:fs";
 import { openAuditStore } from ${JSON.stringify(STORE_URL)};
-const [dbPath, name, opened, go, ready] = process.argv.slice(2);
+const [dbPath, name, opened, go, ready, fire] = process.argv.slice(2);
+// Sleeping poll (no CPU spin); the 30 s deadline is only a safety net.
+const waitFor = (file, what) => {
+  const deadline = Date.now() + 30000;
+  while (!existsSync(file)) {
+    if (Date.now() > deadline) throw new Error("never saw " + what);
+    Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 5);
+  }
+};
 const store = openAuditStore(dbPath);
 writeFileSync(opened, "opened");
-const deadline = Date.now() + 20000;
-while (!existsSync(go)) if (Date.now() > deadline) throw new Error("never told to go");
+waitFor(go, "go");
+// Armed: this writer is about to append. It starts only on "fire", so its 5 s busy budget never
+// includes the time the restore waits for the other writer to start up.
+writeFileSync(ready, "ready");
+waitFor(fire, "fire");
 for (let i = 0; i < ${WRITES}; i++) {
-  if (i === 0) writeFileSync(ready, "ready");
   const entry = { ts: "2026-11-04T12:00:00.000Z", actorHuman: "w", actorAgent: "w", project: "web", provider: "vercel", target: "t", environment: "e", variableName: name + i, action: "set", sensitive: false, sourceKind: "op", result: "applied", providerVersion: "", errorCode: "" };
   store.append(entry);
 }
@@ -449,7 +460,7 @@ store.close();`,
     const opened = join(dir, `${name}opened`);
     const ready = join(dir, `${name}ready`);
     let stderr = "";
-    const child = spawn(process.execPath, ["--disable-warning=ExperimentalWarning", script, paths.auditDb, name, opened, go, ready]);
+    const child = spawn(process.execPath, ["--disable-warning=ExperimentalWarning", script, paths.auditDb, name, opened, go, ready, fire]);
     child.stderr.on("data", (d) => (stderr += String(d)));
     const exited = new Promise<number | null>((resolve) => child.on("close", resolve));
     return { opened, ready, exited, stderr: () => stderr };
@@ -463,8 +474,15 @@ store.close();`,
   // is committed after the restore committed and must be present afterwards.
   hookReplaceChain(h, paths, () => {
     writeFileSync(go, "go");
-    const limit = Date.now() + 20000;
-    while (!writers.every((w) => existsSync(w.ready))) if (Date.now() > limit) throw new Error("writers never reached their appends");
+    const limit = Date.now() + 30000;
+    while (!writers.every((w) => existsSync(w.ready))) {
+      if (Date.now() > limit) throw new Error("writers never got armed");
+      Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 5);
+    }
+    // Both writers are armed: release them together while the lock is still held, and keep it a little
+    // longer so their first appends are issued against it (their order after COMMIT is not fixed).
+    writeFileSync(fire, "fire");
+    Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 150);
   });
   const out = await restoreFrom(h, makeArchive(3));
   assert.equal(out.exitCode, 0);
@@ -551,4 +569,36 @@ test("restore: no full-chain verification runs while the write lock is held (S1)
   assert.equal(out.exitCode, 0);
   assert.ok(verifiesBefore >= 1, "the live chain is still verified, before the lock");
   assert.equal(verifiesLocked, 0);
+});
+
+test("openAuditStore: processes opening the same log at the same instant all succeed (busy timeout is set before the WAL pragma)", async () => {
+  const dir = tempDir();
+  const dbPath = join(dir, "audit.db");
+  const seed = openAuditStore(dbPath);
+  seed.append(entry("SEED"));
+  seed.close(); // no connection is left open, so every child below is a first opener of the WAL
+  const go = join(dir, "go");
+  const script = join(dir, "opener.ts");
+  writeFileSync(
+    script,
+    `import { existsSync } from "node:fs";
+import { openAuditStore } from ${JSON.stringify(STORE_URL)};
+const [dbPath, go] = process.argv.slice(2);
+const deadline = Date.now() + 30000;
+while (!existsSync(go)) {
+  if (Date.now() > deadline) throw new Error("never told to go");
+  Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 1);
+}
+openAuditStore(dbPath).close();`,
+  );
+  const children = Array.from({ length: 8 }, () => {
+    const child = spawn(process.execPath, ["--disable-warning=ExperimentalWarning", script, dbPath, go]);
+    let stderr = "";
+    child.stderr.on("data", (d) => (stderr += String(d)));
+    return { exited: new Promise<number | null>((resolve) => child.on("close", resolve)), stderr: () => stderr };
+  });
+  // Let every child finish starting and spin on the gate, then release them together.
+  await new Promise((resolve) => setTimeout(resolve, 1500));
+  writeFileSync(go, "go");
+  for (const c of children) assert.equal(await c.exited, 0, c.stderr());
 });

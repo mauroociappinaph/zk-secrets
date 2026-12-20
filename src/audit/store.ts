@@ -115,7 +115,8 @@ export function openAuditStore(dbPath: string): AuditStore {
   mkdirSync(dirname(dbPath), { recursive: true, mode: 0o700 });
   const db = new DatabaseSync(dbPath);
   chmodSync(dbPath, 0o600);
-  db.exec("PRAGMA journal_mode=WAL; PRAGMA busy_timeout=5000;");
+  // The busy timeout comes first: switching to WAL takes locks, and processes opening the log at the same instant would otherwise fail with "database is locked".
+  db.exec("PRAGMA busy_timeout=5000; PRAGMA journal_mode=WAL;");
   db.exec(SCHEMA);
   const columns = (db.prepare("PRAGMA table_info(audit)").all() as Row[]).map((c) => String(c.name));
   if (!columns.includes("approval")) db.exec(APPROVAL_MIGRATION);
