@@ -38,7 +38,7 @@ const HOST_PATTERN = /^[A-Za-z0-9][A-Za-z0-9.-]{1,253}$/;
 /** Admin user of a database: Supabase pooler users carry the project ref after a dot (postgres.<ref>). */
 const DB_USER = /^[A-Za-z0-9_][A-Za-z0-9_.@-]{0,62}$/;
 const DB_TTL = /^[1-9][0-9]{0,5}[smhd]$/;
-const DB_CREDENTIAL_FIELDS = ["kind", "engine", "database", "host", "port", "username", "admin", "ttl", "grants", "tls", "ca", "urlParams"];
+const DB_CREDENTIAL_FIELDS = ["kind", "engine", "database", "host", "port", "username", "admin", "ttl", "grants", "tls", "ca", "urlParams", "client"];
 const DB_CA_PATH = /^(?=.{1,200}$)[A-Za-z0-9_][A-Za-z0-9_.-]*(?:\/[A-Za-z0-9_][A-Za-z0-9_.-]*)*$/;
 /**
  * The only urlParams keys (exact, case-sensitive) per engine. Closed on purpose: clients copy unknown
@@ -502,6 +502,11 @@ function validateDbCredential(path: string, source: Json, issues: string[]): voi
       issues.push(`${path}.ca: is only valid with tls "require"`);
     }
   }
+  if (source.client !== undefined && source.client !== "prisma") {
+    issues.push(`${path}.client: must be "prisma"`);
+  } else if (source.client === "prisma" && source.engine === "mysql") {
+    issues.push(`${path}.client: "prisma" only changes the PostgreSQL TLS form; MySQL urlParams already cover Prisma (sslaccept=strict)`);
+  }
   if (source.urlParams !== undefined) {
     if (!isObject(source.urlParams)) {
       issues.push(`${path}.urlParams: must be an object of string values`);
@@ -518,11 +523,14 @@ function validateDbCredential(path: string, source: Json, issues: string[]): voi
           issues.push(`${path}.urlParams.${key}: must be printable ASCII without "&", "#" or spaces, at most 256 characters`);
         }
       }
-      if (issues.length === before && source.tls !== "disable" && !keepsVerifiedTls(source.engine === "mysql", source.urlParams as Record<string, string>)) {
+      const prisma = source.client === "prisma";
+      if (issues.length === before && source.tls !== "disable" && !keepsVerifiedTls(source.engine === "mysql", prisma, source.urlParams as Record<string, string>)) {
         issues.push(
           source.engine === "mysql"
             ? `${path}.urlParams: must keep verified TLS: ssl-mode=VERIFY_IDENTITY, sslaccept=strict, or ssl={"rejectUnauthorized":true,"verifyIdentity":true}`
-            : `${path}.urlParams: must keep verified TLS: sslmode=verify-full, or for Prisma sslmode=require with sslaccept=strict`,
+            : prisma
+              ? `${path}.urlParams: must keep verified TLS: for client "prisma", sslmode=require with sslaccept=strict (or sslmode=verify-full)`
+              : `${path}.urlParams: must keep verified TLS: sslmode=verify-full (with sslaccept=strict if sslaccept is given); Prisma's sslmode=require form needs "client": "prisma"`,
         );
       }
     }
@@ -733,12 +741,13 @@ export function describeSource(source: SourceSpec | undefined, cwd: string): str
  * name): every TLS key present must verify, and at least one must be present. Keys are exact (the
  * caller already refused case variants).
  */
-function keepsVerifiedTls(mysql: boolean, params: Record<string, string>): boolean {
+function keepsVerifiedTls(mysql: boolean, prisma: boolean, params: Record<string, string>): boolean {
   if (!mysql) {
-    // libpq/node-postgres verify with sslmode=verify-full. Prisma's CLI treats verify-full as "prefer"
-    // (no checks); it verifies the chain and host name only with sslmode=require plus sslaccept=strict.
+    // libpq/node-postgres verify with sslmode=verify-full. Prisma's Rust engine treats verify-full as
+    // "prefer" (no checks); it verifies the chain and host name only with sslmode=require plus
+    // sslaccept=strict. libpq does NOT verify with require, so that form needs the explicit client "prisma".
     if (params.sslmode === "verify-full") return params.sslaccept === undefined || params.sslaccept === "strict";
-    return params.sslmode === "require" && params.sslaccept === "strict";
+    return prisma && params.sslmode === "require" && params.sslaccept === "strict";
   }
   const ssl = (() => {
     try {

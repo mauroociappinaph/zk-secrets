@@ -489,7 +489,7 @@ describe("S9: policy validation", () => {
   test("A5: with tls require, every TLS key in urlParams must verify, and one must be present", async () => {
     const keep = (engine: "postgres" | "mysql") =>
       engine === "postgres"
-        ? `${at}.urlParams: must keep verified TLS: sslmode=verify-full, or for Prisma sslmode=require with sslaccept=strict`
+        ? `${at}.urlParams: must keep verified TLS: sslmode=verify-full (with sslaccept=strict if sslaccept is given); Prisma's sslmode=require form needs "client": "prisma"`
         : `${at}.urlParams: must keep verified TLS: ssl-mode=VERIFY_IDENTITY, sslaccept=strict, or ssl={"rejectUnauthorized":true,"verifyIdentity":true}`;
     for (const urlParams of [{}, { sslmode: "verify-ca" }, { sslmode: "no-verify" }, { sslmode: "require" }, { sslmode: "disable" }, { application_name: "x" }, { sslrootcert: "system" }]) {
       assert.deepEqual(await issues({ urlParams }), [keep("postgres")], JSON.stringify(urlParams));
@@ -510,13 +510,20 @@ describe("S9: policy validation", () => {
     assert.deepEqual(await issues({ host: "localhost", tls: "disable", urlParams: { sslmode: "disable" } }), []);
   });
 
-  test("S2 (3.2.1): Prisma's PostgreSQL form sslmode=require&sslaccept=strict keeps verified TLS; require alone does not", async () => {
-    assert.deepEqual(await issues({ urlParams: { sslmode: "require", sslaccept: "strict" } }), []);
-    assert.deepEqual(await issues({ urlParams: { sslmode: "require", sslaccept: "strict", sslcert: "./ca.pem" } }), []);
-    const keep = `${at}.urlParams: must keep verified TLS: sslmode=verify-full, or for Prisma sslmode=require with sslaccept=strict`;
-    assert.deepEqual(await issues({ urlParams: { sslmode: "require" } }), [keep]);
-    assert.deepEqual(await issues({ urlParams: { sslmode: "require", sslaccept: "accept_invalid_certs" } }), [keep]);
-    assert.deepEqual(await issues({ urlParams: { sslmode: "prefer", sslaccept: "strict" } }), [keep]);
+  test("S2 (3.2.1): Prisma's PostgreSQL form sslmode=require&sslaccept=strict needs client \"prisma\"", async () => {
+    const generic = `${at}.urlParams: must keep verified TLS: sslmode=verify-full (with sslaccept=strict if sslaccept is given); Prisma's sslmode=require form needs "client": "prisma"`;
+    const prisma = `${at}.urlParams: must keep verified TLS: for client "prisma", sslmode=require with sslaccept=strict (or sslmode=verify-full)`;
+    // Without the explicit client, require is refused: libpq clients would not verify the certificate.
+    assert.deepEqual(await issues({ urlParams: { sslmode: "require", sslaccept: "strict" } }), [generic]);
+    assert.deepEqual(await issues({ client: "prisma", urlParams: { sslmode: "require", sslaccept: "strict" } }), []);
+    assert.deepEqual(await issues({ client: "prisma", urlParams: { sslmode: "require", sslaccept: "strict", sslcert: "./db-root.crt" } }), []);
+    assert.deepEqual(await issues({ client: "prisma", urlParams: { sslmode: "require" } }), [prisma]);
+    assert.deepEqual(await issues({ client: "prisma", urlParams: { sslmode: "require", sslaccept: "accept_invalid_certs" } }), [prisma]);
+    assert.deepEqual(await issues({ client: "prisma", urlParams: { sslmode: "prefer", sslaccept: "strict" } }), [prisma]);
+    assert.deepEqual(await issues({ client: "psql" }), [`${at}.client: must be "prisma"`]);
+    assert.deepEqual(await issues({ engine: "mysql", host: "db.example.com", client: "prisma" }), [
+      `${at}.client: "prisma" only changes the PostgreSQL TLS form; MySQL urlParams already cover Prisma (sslaccept=strict)`,
+    ]);
   });
 
   test("urlParams accepts Prisma's sslcert and MySQL timeouts next to verified TLS", async () => {
@@ -558,7 +565,7 @@ describe("S9: policy validation", () => {
   });
 
   test("with tls require PostgreSQL also needs sslaccept, when present, to be strict", async () => {
-    const keep = `${at}.urlParams: must keep verified TLS: sslmode=verify-full, or for Prisma sslmode=require with sslaccept=strict`;
+    const keep = `${at}.urlParams: must keep verified TLS: sslmode=verify-full (with sslaccept=strict if sslaccept is given); Prisma's sslmode=require form needs "client": "prisma"`;
     assert.deepEqual(await issues({ urlParams: { sslmode: "verify-full", sslaccept: "accept_invalid_certs" } }), [keep]);
     assert.deepEqual(await issues({ urlParams: { sslaccept: "strict" } }), [keep]);
     assert.deepEqual(await issues({ urlParams: { sslmode: "verify-full", sslaccept: "strict" } }), []);

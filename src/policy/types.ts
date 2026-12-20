@@ -211,4 +211,6 @@ export interface DbCredentialSource {
   ca?: string;
   /** Query parameters of the delivered URL; replaces the default TLS parameters. Does not change how zks connects. */
   urlParams?: Record<string, string>;
+  /** The client the delivered URL is for, when its TLS parameters only verify for that client ("prisma"). */
+  client?: "prisma";
 }
