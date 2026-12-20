@@ -696,6 +696,29 @@ test("restore: when the audit.db rollback fails the rollback copy is kept and na
   chmodSync(paths.auditDb, 0o700);
 });
 
+test("restore: a rollback copy that could not be completed is never advertised as the previous audit.db", async () => {
+  const { h, paths } = setup();
+  await seedLocal(h, 1);
+  const realSet = h.deps.keychain.set;
+  h.deps.keychain = {
+    ...h.deps.keychain,
+    set: async (service, account, value) => {
+      if (account === "audit-head") {
+        // After the swap: occupy the rollback copy's path so copying the old audit.db there fails.
+        mkdirSync(`${paths.auditDb}.rollback-${process.pid}`);
+        throw new Error("keychain locked");
+      }
+      return realSet(service, account, value);
+    },
+  };
+  const out = await restoreFrom(h, makeArchive({ records: 2 }));
+  assert.equal(out.exitCode, 1);
+  const message: string = out.body.error.message;
+  assert.match(message, /^keychain locked; could not be rolled back: audit\.db/);
+  assert.doesNotMatch(message, /kept at/);
+  rmSync(`${paths.auditDb}.rollback-${process.pid}`, { recursive: true, force: true });
+});
+
 test("import: a non-empty mirroredAt in the file is dropped so the records are still mirrored locally", async () => {
   const { h } = setup();
   const head = await seedLocal(h, 1);

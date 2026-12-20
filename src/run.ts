@@ -2133,10 +2133,13 @@ async function audit(deps: Deps, sub: string | undefined, flags: Map<string, str
               }
             };
             const rollbackCopy = `${paths.auditDb}.rollback-${process.pid}`;
+            // Set only once the copy completed: a copy that failed partway may be truncated.
+            let rollbackCopyComplete = false;
             await step("audit.db", () => {
               for (const sidecar of staleSidecars) rmSync(sidecar, { force: true });
               if (hadDb) {
                 copyFileSync(saved, rollbackCopy);
+                rollbackCopyComplete = true;
                 renameSync(rollbackCopy, paths.auditDb);
               } else {
                 rmSync(paths.auditDb, { force: true });
@@ -2152,9 +2155,17 @@ async function audit(deps: Deps, sub: string | undefined, flags: Map<string, str
               rmSync(rollbackCopy, { force: true });
               throw error;
             }
-            // The copy is the only intact old audit.db when its rollback failed: keep it and say where it is.
-            const keptCopy = notRolledBack.includes("audit.db") && existsSync(rollbackCopy) ? ` (previous audit.db kept at ${rollbackCopy})` : "";
-            if (!notRolledBack.includes("audit.db")) rmSync(rollbackCopy, { force: true });
+            // A complete copy is the only intact old audit.db when its rename failed: keep it and say where it is.
+            // A partial copy is removed and never advertised.
+            const keepCopy = notRolledBack.includes("audit.db") && rollbackCopyComplete && existsSync(rollbackCopy);
+            const keptCopy = keepCopy ? ` (previous audit.db kept at ${rollbackCopy})` : "";
+            if (!keepCopy) {
+              try {
+                rmSync(rollbackCopy, { force: true });
+              } catch {
+                // Not a file we wrote (or not removable): leave it, it is never advertised.
+              }
+            }
             const message = error instanceof Error ? error.message : String(error);
             throw new Error(`${message}; could not be rolled back: ${notRolledBack.join(", ")}${keptCopy}`, { cause: error });
           }
