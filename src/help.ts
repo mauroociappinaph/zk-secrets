@@ -115,7 +115,9 @@ Usage:
   zks db-credential sweep NAME [--all] [--policy FILE]
                                               Drop the expired database users zks created for the
                                               db-credential variable NAME; --all drops every one now
-                                              (revoke, asks first). Prints user names only
+                                              (revoke, asks first). Prints user names only; audited
+                                              (action revoke, user=<name> per record, no passwords). The
+                                              housekeeping sweep inside apply is not audited
   zks trust list                              Show trusted destinations (writes there need no dialog)
   zks trust remove <key>                      Stop trusting a destination (no dialog needed)
   zks config show
