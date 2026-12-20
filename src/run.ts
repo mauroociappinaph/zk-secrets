@@ -915,6 +915,7 @@ async function runCommand(
       return await finish(EXIT_DENIED, { code: "not_approved", message: "denied or no answer in the approval dialog" });
     }
 
+    const warnings: SourceWarning[] = [];
     const resolver = createResolver(
       policy.variables,
       {
@@ -926,6 +927,7 @@ async function runCommand(
         readFile: deps.readFile,
         dbConnect: deps.dbConnect,
         randomBytes: deps.randomBytes,
+        warn: (variable, code, message) => warnings.push({ variable, code, message }),
       },
       (_name, variable, value) => {
         if (variable.sensitive) redactor.register(value);
@@ -954,6 +956,8 @@ async function runCommand(
     } finally {
       resolver.dispose();
       for (const name of Object.keys(env)) delete env[name];
+      // The child owns stdout, so warnings go to stderr as one JSON line.
+      if (warnings.length > 0) process.stderr.write(`zks: ${redactor.scrub(JSON.stringify({ warnings }))}\n`);
     }
 
     const spawnError = await child.spawned;
@@ -1126,6 +1130,13 @@ async function syncAfterRun(deps: Deps, redactor: Redactor): Promise<void> {
     const line = redactor.scrub(problems.join("; ")).replace(/[\r\n]+/g, " ").slice(0, 300);
     process.stderr.write(`zks: audit anchor/mirror: ${line}\n`);
   }
+}
+
+/** A non-fatal problem a source reported while resolving a variable; never holds a value. */
+interface SourceWarning {
+  variable: string;
+  code: string;
+  message: string;
 }
 
 const DAY_MS = 86_400_000;
@@ -1569,6 +1580,8 @@ async function writeOperations(
     // the clipboard still holds it (see below). The reference is the resolver's: zeroed by dispose().
     let clipboardValue: SecretBuffer | null = null;
     let clipboard: { clipboardCleared?: boolean } = {};
+    const warnings: SourceWarning[] = [];
+    const warned = (): { warnings?: SourceWarning[] } => (warnings.length > 0 ? { warnings } : {});
     const resolver = createResolver(
       policy.variables,
       {
@@ -1580,6 +1593,7 @@ async function writeOperations(
         readFile: deps.readFile,
         dbConnect: deps.dbConnect,
         randomBytes: deps.randomBytes,
+        warn: (variable, code, message) => warnings.push({ variable, code, message }),
         keepClipboard: true,
       },
       (_name, spec, value) => {
@@ -1643,7 +1657,7 @@ async function writeOperations(
       if (!(error instanceof AuditWriteError)) throw error;
       // Stop: further writes would go unaudited.
       await saveAnchor(deps, store);
-      return json(EXIT_FAILED, { ok: false, error: { code: "audit_failed", message: error.message }, ...extra, approval, results, ...trustChange });
+      return json(EXIT_FAILED, { ok: false, error: { code: "audit_failed", message: error.message }, ...extra, approval, results, ...warned(), ...trustChange });
     } finally {
       resolver.dispose();
     }
@@ -1657,6 +1671,7 @@ async function writeOperations(
       ...extra,
       approval,
       results,
+      ...warned(),
       ...clipboard,
       mirror,
       ...trustChange,

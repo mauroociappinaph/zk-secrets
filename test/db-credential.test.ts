@@ -778,6 +778,79 @@ describe("CLI", () => {
     assert.ok(!out.stdout.includes(password));
     assert.ok(!out.stdout.includes(ADMIN_PASSWORD));
   });
+
+  describe("S2: housekeeping failures are reported as warnings", () => {
+    /** Captures only stderr: the test runner reports over stdout. */
+    async function stderrOf<T>(fn: () => Promise<T>): Promise<{ result: T; output: string }> {
+      const chunks: string[] = [];
+      const write = process.stderr.write.bind(process.stderr);
+      process.stderr.write = ((chunk: unknown) => (chunks.push(String(chunk)), true)) as typeof process.stderr.write;
+      try {
+        return { result: await fn(), output: chunks.join("") };
+      } finally {
+        process.stderr.write = write;
+      }
+    }
+
+    function single() {
+      const h = harness({ keychain: { "db-admin/app": ADMIN_PASSWORD } });
+      const envPath = join(h.dir, ".env.local");
+      const policy = structuredClone(sweepPolicy) as typeof sweepPolicy;
+      policy.targets.dev.path = envPath;
+      h.files.set(join(h.dir, "zks.policy.json"), JSON.stringify({ ...policy, variables: { DATABASE_URL: policy.variables.DATABASE_URL } }));
+      return { h, envPath };
+    }
+
+    test("a failed listing: apply still exits 0, writes the credential and warns with db_sweep_failed", async () => {
+      const { h, envPath } = single();
+      h.deps.dbConnect = fakeDb({ failOn: /FROM pg_roles/ }).connect;
+      const out = await run(["apply"], h.deps);
+      assert.equal(out.exitCode, 0, out.stdout);
+      assert.match(await readFile(envPath, "utf8"), /^DATABASE_URL=/m);
+      const body = parse(out.stdout);
+      assert.equal(body.ok, true);
+      assert.deepEqual(body.warnings, [{ variable: "DATABASE_URL", code: "db_sweep_failed", message: "db-credential for app: listing expired users failed (42501); expired users may pile up, run zks db-credential sweep" }]);
+      assert.ok(!out.stdout.includes(ADMIN_PASSWORD));
+      assert.ok(!out.stdout.includes("db.example.com"));
+      assert.ok(!out.stdout.includes("driver says"));
+    });
+
+    test("a failed drop: db_drop_failed names the user and the code; the credential is still written", async () => {
+      const { h } = single();
+      h.deps.dbConnect = fakeDb({ roles: [VAR_OLD], failOn: /^DROP OWNED/ }).connect;
+      const out = await run(["apply"], h.deps);
+      assert.equal(out.exitCode, 0, out.stdout);
+      assert.deepEqual(parse(out.stdout).warnings, [{ variable: "DATABASE_URL", code: "db_drop_failed", message: `db-credential for app: dropping ${VAR_OLD} failed (42501)` }]);
+      assert.ok(!out.stdout.includes(ADMIN_PASSWORD));
+    });
+
+    test("no housekeeping failure: the output has no warnings key", async () => {
+      const { h } = single();
+      h.deps.dbConnect = fakeDb({ roles: [VAR_OLD] }).connect;
+      const out = await run(["apply"], h.deps);
+      assert.equal(out.exitCode, 0, out.stdout);
+      assert.ok(!("warnings" in parse(out.stdout)));
+      assert.ok(!out.stdout.includes("warnings"));
+    });
+
+    test("run prints one `zks: ` JSON line on stderr and keeps the child's stdout and exit code", async () => {
+      const { h } = single();
+      h.deps.dbConnect = fakeDb({ failOn: /FROM pg_roles/ }).connect;
+      const captured = await stderrOf(() => run(["run", "--only", "DATABASE_URL", "--", "/usr/bin/true"], h.deps));
+      assert.equal(captured.result.exitCode, 0, captured.output);
+      const lines = captured.output.split("\n").filter((l) => l.startsWith("zks: {"));
+      assert.equal(lines.length, 1, captured.output);
+      assert.deepEqual(JSON.parse(lines[0]!.slice(5)).warnings.map((w: { code: string }) => w.code), ["db_sweep_failed"]);
+      assert.ok(!captured.output.includes(ADMIN_PASSWORD));
+    });
+
+    test("run with no failure prints no warning line", async () => {
+      const { h } = single();
+      h.deps.dbConnect = fakeDb().connect;
+      const captured = await stderrOf(() => run(["run", "--only", "DATABASE_URL", "--", "/usr/bin/true"], h.deps));
+      assert.ok(!captured.output.includes("zks: {"), captured.output);
+    });
+  });
 });
 
 /**
