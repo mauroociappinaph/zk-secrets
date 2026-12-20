@@ -73,20 +73,16 @@ The queue, worked top to bottom. Cut a release from what is merged and verified;
 ### 3.1.0 — released 2026-12-20
 Audit fixes for 3.0.0 (odd/tasks/audit-fixes-3.1.md): db-credential hardening, audit import/backup/restore, honest CI.
 
-### 3.1.1 — next
-| Item | Why deferred | Cost while open |
-| --- | --- | --- |
-| `db-credential`: per-source CA bundle, and `sslrootcert` in the delivered PostgreSQL URL | Different topic (TLS compatibility). Needs its own design and verification. | Databases behind a provider-private CA (Supabase direct connections, RDS, Cloud SQL) fail TLS verification. The workaround is adding the CA to Node's store. libpq clients may need `sslrootcert` in the URL. |
-| `db-credential`: report housekeeping-sweep failures in `apply` output | Changes the resolver/apply output contract that other sources share. | When the admin cannot list users, expired users pile up silently. `zks db-credential sweep` reports this. |
-| `db-credential`: test that a mismatched host-name certificate is refused | Needs a TLS test server with generated certificates. | Host-name verification is pinned by option tests, not by a handshake. |
-| `db-credential` (MySQL): end the open sessions of users the expiry event already dropped | `DROP USER` in an event cannot kill sessions; needs a procedure or a sweep by prefix, with its own verification. | A pooled MySQL connection of an expired credential keeps working until it closes. |
-| `db-credential`: write an audit record for `sweep --all` | Touches the audit record types that 3.1.0's audit work also changed; its own slice. | A revoke that causes an outage leaves no trace in the audit chain. Stdout carries the details. |
-| `db-credential` (MySQL): a URL TLS parameter that Node clients (mysql2, Prisma) honor | Same TLS-compatibility theme as the CA bundle. | `ssl-mode=VERIFY_IDENTITY` is a MySQL CLI/Connector option. Node clients ignore it and need their own TLS options. |
-| Husky hooks: `core.hooksPath` points to an invalid path, and pre-commit greps for text tsc never prints | Different topic (tooling). | Hooks do not run. CI is the gate. |
+### 3.1.1 — released 2026-12-20
+`db-credential` TLS: `ca`, a closed `urlParams` allowlist and real handshake tests. MySQL sessions are killed on expiry, sweeps are audited, and housekeeping failures are reported as `warnings`. The git pre-commit hook. Docs and package hygiene. (odd/tasks/releases-3.1.1-3.2.0.md)
 
-### 3.2.0
+### 3.2.0 — released 2026-12-20
+`zks audit restore` runs inside one SQLite transaction, so concurrent writers keep their records. The capture commands exist once, with no import cycles.
+
+### 3.2.1 — next
 | Item | Why deferred | Cost while open |
 | --- | --- | --- |
-| `zks audit restore` while another zks process has `audit.db` open | Needs a locking design and its own verification (concurrency). | A zks process writing during a restore can lose its audit records. |
-| Remove the duplicated capture code (`src/run.ts` and `src/services/capture-service.ts`), and the 3 madge cycles | Different topic (refactor). | Two copies of capture logic can drift apart. |
-| Remove the CHANGELOG/README claims about `earlyExit` and cached regexes, which do not exist in the code. Also fix 7 broken README anchors and move `@types/pg` to devDependencies | Different topic (docs and package hygiene). | The docs promise behavior that does not exist. |
+| `audit restore` verifies the whole chain while holding the write lock | Needs a design that verifies before `BEGIN` and only re-checks the head inside. | On a very large log a concurrent zks append fails loudly ("database is locked") instead of waiting; no record is lost silently. |
+| `db-credential` with Prisma on PostgreSQL | Prisma does not accept `sslmode=verify-full`, which the `urlParams` rule requires. It needs Prisma-specific TLS keys checked against a real Prisma client. | A Prisma PostgreSQL consumer cannot get a verified-TLS URL from `urlParams` today. |
+| MySQL with an IP-literal host and TLS | mysql2 cannot verify an IP before login; this needs a driver change upstream or a different driver. | Such policies are refused; use the DNS name in the certificate. |
+| A CI check that runs madge | Needs madge as a pinned dev dependency, so it is its own dependency change. | A new import cycle would only show up in review. |
