@@ -96,6 +96,10 @@ Usage:
   zks audit import --input FILE [--project P]   Import audit records from file (continues hash chain)
   zks audit backup --output FILE              Backup audit.db, trust.json, and keychain anchor to a tarball
   zks audit restore --input FILE              Restore audit.db, trust.json, and keychain anchor from tarball
+  zks db-credential sweep NAME [--all] [--policy FILE]
+                                              Drop the expired database users zks created for the
+                                              db-credential variable NAME; --all drops every one now
+                                              (revoke, asks first). Prints user names only
   zks trust list                              Show trusted destinations (writes there need no dialog)
   zks trust remove <key>                      Stop trusting a destination (no dialog needed)
   zks config show

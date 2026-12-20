@@ -34,7 +34,11 @@ const FILE_PATH = /^[\x20-\x7E]{1,200}$/;
 const DOTENV_FILE_NAME = /(^|\/)\.env[A-Za-z0-9_.-]*$/;
 const DATABASE_NAME = /^[A-Za-z0-9_][A-Za-z0-9_]{0,63}$/;
 const HOST_PATTERN = /^[A-Za-z0-9][A-Za-z0-9.-]{1,253}$/;
-const PORT_PATTERN = /^[0-9]{1,5}$/;
+/** Admin user of a database: Supabase pooler users carry the project ref after a dot (postgres.<ref>). */
+const DB_USER = /^[A-Za-z0-9_][A-Za-z0-9_.@-]{0,62}$/;
+const DB_TTL = /^[1-9][0-9]{0,5}[smhd]$/;
+const DB_CREDENTIAL_FIELDS = ["kind", "engine", "database", "host", "port", "username", "admin", "ttl", "grants", "tls"];
+const LOCAL_HOSTS = ["localhost", "127.0.0.1"];
 /**
  * `https://host[:port]` with a lower-case DNS name or IPv4 host, no path; at most 96 characters so
  * the token account (cpanelTokenAccount) stays within the Keychain id limit of 128.
@@ -429,18 +433,47 @@ function validateSource(path: string, name: string, source: unknown, variables: 
       optionalString(`${path}.key`, source.key, VARIABLE_NAME, issues);
       break;
     case "db-credential":
-      if (typeof source.database !== "string" || !DATABASE_NAME.test(source.database)) {
-        issues.push(`${path}.database: must be a database name`);
-      }
-      if (typeof source.host !== "string" || !HOST_PATTERN.test(source.host)) {
-        issues.push(`${path}.host: must be a hostname`);
-      }
-      optionalString(`${path}.port`, source.port, PORT_PATTERN, issues);
-      optionalString(`${path}.username`, source.username, VARIABLE_NAME, issues);
-      optionalString(`${path}.ttl`, source.ttl, /^[0-9]+[smhd]$/, issues);
+      validateDbCredential(path, source, issues);
       break;
     default:
       issues.push(`${path}.kind: must be one of ${SOURCE_KINDS.join(", ")}`);
+  }
+}
+
+function validateDbCredential(path: string, source: Json, issues: string[]): void {
+  if ("password" in source) {
+    issues.push(`${path}.password: not allowed; store the admin password in the Keychain and name it with "admin": { "service", "account" }`);
+  }
+  for (const key of Object.keys(source)) {
+    if (key !== "password" && !DB_CREDENTIAL_FIELDS.includes(key)) issues.push(`${path}.${key}: unknown field`);
+  }
+  if (source.engine !== undefined && source.engine !== "postgres" && source.engine !== "mysql") {
+    issues.push(`${path}.engine: must be "postgres" or "mysql"`);
+  }
+  requireString(`${path}.database`, source.database, DATABASE_NAME, issues);
+  requireString(`${path}.host`, source.host, HOST_PATTERN, issues);
+  if (source.port !== undefined && !(Number.isInteger(source.port) && (source.port as number) >= 1 && (source.port as number) <= 65535)) {
+    issues.push(`${path}.port: must be an integer from 1 to 65535`);
+  }
+  requireString(`${path}.username`, source.username, DB_USER, issues);
+  if (!isObject(source.admin)) {
+    issues.push(`${path}.admin: must be the Keychain item with the admin password: { "service", "account" }`);
+  } else {
+    if (typeof source.admin.service === "string" && source.admin.service.toLowerCase() === RESERVED_KEYCHAIN_SERVICE) {
+      issues.push(`${path}.admin.service: "${RESERVED_KEYCHAIN_SERVICE}" is reserved for zks provider tokens`);
+    } else {
+      requireString(`${path}.admin.service`, source.admin.service, KEYCHAIN_ID, issues);
+    }
+    requireString(`${path}.admin.account`, source.admin.account, KEYCHAIN_ID, issues);
+  }
+  optionalString(`${path}.ttl`, source.ttl, DB_TTL, issues);
+  if (source.grants !== undefined && source.grants !== "read" && source.grants !== "write") {
+    issues.push(`${path}.grants: must be "read" or "write"`);
+  }
+  if (source.tls !== undefined && source.tls !== "require" && source.tls !== "disable") {
+    issues.push(`${path}.tls: must be "require" or "disable"`);
+  } else if (source.tls === "disable" && !LOCAL_HOSTS.includes(String(source.host))) {
+    issues.push(`${path}.tls: "disable" is only allowed for ${LOCAL_HOSTS.join(" or ")}`);
   }
 }
 
@@ -635,7 +668,7 @@ export function describeSource(source: SourceSpec | undefined, cwd: string): str
     case "dotenv":
       return `dotenv ${resolvePath(cwd, source.path)}${source.key ? `#${source.key}` : ""}`;
     case "db-credential":
-      return `db-credential ${source.database}@${source.host}${source.port ? ":" + source.port : ""} user=${source.username ?? "current"} ttl=${source.ttl ?? "default"}`;
+      return `db-credential ${source.engine ?? "postgres"} ${source.database}@${source.host}${source.port ? ":" + source.port : ""} admin=${source.username} ttl=${source.ttl ?? "1h"} grants=${source.grants ?? "read"} tls=${source.tls ?? "require"}`;
     case "public-key":
       return `public-key of ${source.of}`;
     case "template":

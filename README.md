@@ -74,7 +74,7 @@ A policy using every provider lives in [`zks.policy.example.json`](./zks.policy.
 | Shell completions (1.0.0) | `zks completions <bash|zsh|fish>` prints a completion script to source in your shell | [Commands](#commands) |
 | `zks mcp` (2.0.0) | A stdio MCP server exposing zks as tools (`zks_version`, `zks_init`, `zks_validate`, `zks_plan`, `zks_inventory`, `zks_where`, `zks_auth_status`, `zks_audit_list`, `zks_audit_verify`, `zks_doctor`, `zks_capture_recipes`); `zks_apply`, `zks_rotate` and `zks capture` return `not_approved` because the server has no GUI dialog | [MCP](#mcp) |
 
-| What 2.1.0 to 2.3.0 add |
+| What 2.1.0 to 3.0.0 add |
 | --- |
 | **Version** | **Feature** | **Where to read** |
 | `cpanel` target (2.1.0) | Upsert `NAME="value"` in `.env*` files of cPanel hosting via UAPI Fileman; value travels in POST body, never in URL; token in Keychain `zks/cpanel_<user>_<host>[_<port>]` | [Targets / Providers](#providers) |
@@ -86,6 +86,7 @@ A policy using every provider lives in [`zks.policy.example.json`](./zks.policy.
 | CI workflow (2.3.0) | `validate`, `full-check`, `release` jobs; SBOM generation | [CI workflow](#continuous-integration) |
 | Refactor: `capture-service.ts` (2.3.0) | Capture read/fill/login/clipboard/file extracted from `src/run.ts` (~400 lines moved) | [Architecture](#architecture) |
 | `mcp/types.ts` (2.3.0) | Shared types breaking circular dependency between `run.ts` and `mcp/deps.ts` | [Architecture](#architecture) |
+| `db-credential` source kind (3.0.0, hardened in 3.1.0) | Short-lived PostgreSQL/MySQL users with a TTL; admin password from the Keychain; `zks db-credential sweep` | [Sources](#sources) |
 
 Planned next (not built yet): more sinks (Cloudflare Workers, Fly.io, Render, Heroku, GCP Secret Manager), more sources (Bitwarden, AWS Secrets Manager), verifying the 8 capture recipes on real runs, a Playwright/Chrome capture backend, `zks audit export`, backup/restore and policy lint. Tracked in [`odd/tasks/zks-v2.md`](./odd/tasks/zks-v2.md).
 
@@ -153,6 +154,7 @@ zks audit verify                            Check the audit hash chain
 zks audit sync                              Push pending audit records to Google Sheets
 zks trust list                              Show trusted destinations (writes there need no dialog)
 zks trust remove <key>                      Stop trusting a destination (no dialog needed)
+zks db-credential sweep NAME [--all]        Drop expired zks database users of NAME; --all revokes all (asks)
 zks config show
 zks config set sheets-webhook <url>         Apps Script /exec URL for the audit mirror
 zks config unset sheets-webhook
@@ -199,7 +201,7 @@ Rules: Vercel sensitive variables cannot target `development`; a Vercel 401 or 4
 | `dotenv` | a dotenv file read by zks (`path`, optional `key`) | migrating an existing `.env` file |
 | `public-key` | SPKI PEM public key of another variable's generated private key (`of`) | publishing the verifying half of a keypair |
 | `template` | built in memory from other variables (`template`) | `DATABASE_URL` from user, password and host |
-| `db-credential` | generated on-demand from a PostgreSQL or MySQL database | creating temporary database credentials with TTL; rotates on every `apply` |
+| `db-credential` | a short-lived PostgreSQL or MySQL user created on demand; the value is its connection URL | temporary database access with a TTL; a new user on every `apply` |
 | *(none)* `value` | literal in the policy | only `sensitive: false` env vars |
 
 `generate` formats:
@@ -213,22 +215,28 @@ Rules: Vercel sensitive variables cannot target `development`; a Vercel 401 or 4
 | `rsa-private-key` | PKCS#8 PEM | `bits` 2048\|3072\|4096 (3072) |
 | `ed25519-private-key` | PKCS#8 PEM | — |
 
-`db-credential` format:
+`db-credential` format (3.1.0; the 3.0.0 `password` field and `DB_ADMIN_*` variables were removed):
 
 | Field | Required | Description |
 |---|---|---|
 | `engine` | no | `"postgres"` (default) or `"mysql"` |
 | `database` | yes | database name |
 | `host` | yes | database host |
-| `port` | no | port (default: 5432 for postgres, 3306 for mysql) |
-| `username` | no | admin username for DB connection (from `DB_ADMIN_USER` env var if omitted) |
-| `password` | no | admin password for DB connection (from `DB_ADMIN_PASSWORD` env var if omitted) |
-| `ttl` | no | TTL string like `1h`, `30m`, `1d` (default: `1h`) |
+| `port` | no | integer, default 5432 (postgres) or 3306 (mysql) |
+| `username` | yes | admin user zks connects as, e.g. `postgres` or the Supabase pooler user `postgres.<ref>` |
+| `admin` | yes | `{ "service", "account" }` of the Keychain item holding the admin password; the policy never holds it |
+| `ttl` | no | `90s`, `30m`, `1h`, `1d` (default `1h`) |
+| `grants` | no | `"read"` (default): `SELECT`; `"write"`: `SELECT, INSERT, UPDATE, DELETE`, the same on both engines |
+| `tls` | no | `"require"` (default): TLS with certificate and host name verification; `"disable"`: only for `localhost` or `127.0.0.1` |
 
-The `db-credential` source connects to the database as an admin user (from env vars `DB_ADMIN_USER` / `DB_ADMIN_PASSWORD`), creates a temporary role/user with `VALID UNTIL <ttl>`, grants minimal privileges, and returns the generated password. The role/user expires automatically at the TTL boundary. The caller is responsible for rotating/revoking the role when the TTL expires (PostgreSQL handles this via `VALID UNTIL`; MySQL requires manual cleanup).
+On every `apply` zks reads the admin password from the Keychain, drops the zks users of that database whose TTL passed, creates a new user `zks_<database>_<12 hex>` and writes its **connection URL** to the targets (`postgresql://…?sslmode=verify-full` or `mysql://…?ssl-mode=VERIFY_IDENTITY`). Neither the SQL nor any password is printed.
+
+- **PostgreSQL** enforces the TTL with `VALID UNTIL`: the role cannot log in after it. Sessions already open stay open until the next sweep ends them.
+- **MySQL** has no time-based account expiry, so zks schedules a one-shot event that drops the user at the TTL. It needs `event_scheduler=ON`; when it is off zks refuses to create the user (`db_expiry_unavailable`) instead of leaving a credential that never expires.
+- `zks db-credential sweep NAME` drops the expired users of variable `NAME` now; `--all` revokes every one, expired or not, after a dialog.
 
 ```json
-"DB_PASSWORD": { "sensitive": true, "source": { "kind": "db-credential", "engine": "postgres", "database": "myapp", "host": "db.internal", "port": 5432, "username": "admin", "ttl": "1h" }, "targets": ["vercel-prod", "aws-ssm-prod"] }
+"DATABASE_URL": { "sensitive": true, "source": { "kind": "db-credential", "engine": "postgres", "database": "myapp", "host": "db.internal", "username": "postgres", "admin": { "service": "myapp-db", "account": "postgres" }, "ttl": "1h" }, "targets": ["vercel-prod", "aws-ssm-prod"] }
 ```
 
 An option another format does not use is an `invalid_policy` issue (`variables.X.source.length: is not valid for format "uuid"`).

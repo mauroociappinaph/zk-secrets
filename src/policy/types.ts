@@ -143,8 +143,11 @@ export type SourceSpec =
   | { kind: "clipboard" }
   | GenerateSource
   | { kind: "dotenv"; path: string; key?: string }
-  /** Generated database credential (on-demand). Connects to `database` at `host`:`port` as `username` with TTL. */
-  | { kind: "db-credential"; database: string; host: string; port?: number; username?: string; ttl?: string }
+  /**
+   * Short-lived database user created on demand; the value is its connection URL. zks connects as
+   * the admin `username`, whose password is read from the Keychain item `admin`, never the policy.
+   */
+  | DbCredentialSource
   /** SPKI PEM public key of another variable's generated private key. */
   | { kind: "public-key"; of: string }
   /** `${NAME}` raw, `${NAME:url}` percent-encoded, `$${` a literal `${`. */
@@ -179,4 +182,29 @@ export interface Operation {
   target: TargetConfig;
   variable: VariableSpec;
   sourceKind: SourceKind;
+}
+
+/** Supported database engines for dynamic credential generation. */
+export type DbEngine = "postgres" | "mysql";
+
+/**
+ * A database credential created on demand. zks connects as the admin user `username`, whose
+ * password lives in the Keychain item `admin` (never in the policy), creates a short-lived user
+ * and delivers a connection URL for it.
+ */
+export interface DbCredentialSource {
+  kind: "db-credential";
+  engine?: DbEngine;
+  database: string;
+  host: string;
+  port?: number;
+  /** Admin user zks connects as. */
+  username: string;
+  /** Keychain item holding the admin password. */
+  admin: { service: string; account: string };
+  ttl?: string;
+  /** read: SELECT; write: SELECT, INSERT, UPDATE, DELETE. Same on both engines. */
+  grants?: "read" | "write";
+  /** require (default): TLS with certificate and host name verification. disable: localhost only. */
+  tls?: "require" | "disable";
 }
