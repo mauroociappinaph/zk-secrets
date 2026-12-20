@@ -94,8 +94,7 @@ Fixes from the 2026-12-20 audit of 3.0.0. Upgrade from 3.0.0 is required: 3.0.0 
 - `.github/workflows/ci.yml`: improved CI with validate/full-check/release jobs and SBOM generation
 
 ### Performance
-- Policy validation: added `earlyExit` parameter to `validatePolicy()` for faster failure on invalid version/project
-- Policy validation: cached regex patterns for better performance with large policies
+- ~~Policy validation: added `earlyExit` parameter to `validatePolicy()`~~ and ~~cached regex patterns~~: correction (3.2.0) — neither was ever implemented; `validatePolicy()` has no `earlyExit` parameter and validation was not changed in 2.3.0.
 
 ## [2.2.0] - 2026-12-11
 

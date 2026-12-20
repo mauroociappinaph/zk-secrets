@@ -66,7 +66,7 @@ A policy using every provider lives in [`zks.policy.example.json`](./zks.policy.
 | Where (0.7.0) | `zks where NAME`: every project file that names a key (workflows, Compose, Dockerfile, Railway, Vercel, Netlify, dotenv files, other CI, scripts, code), split into places zks manages, places it does not know and consumers; paths and line numbers only, never a line | [Where](#where) |
 | Rotate check (0.7.0) | `zks rotate NAME --check`: asks each destination when it last changed (metadata only) and marks it `current`, `stale`, `missing` or `unknown` against the last audited write | [Rotate --check](#rotate---check) |
 | Vercel scope errors (0.8.0) | a Vercel 401/403 is `vercel_forbidden` and names the project and the team (or personal account) the `zks/vercel` token cannot access, so the agent captures a token with that scope instead of stopping | [Providers](#providers) |
-| Rate limiting (1.0.0) | token bucket per provider with configurable policies (provider-api 60/min, apply 100/min, capture 20/min); throws `rate_limited` when exceeded; applied to every `apply` write | [Apply](#apply) |
+| Rate limiting (1.0.0) | token bucket per provider with configurable policies (provider-api 60/min, apply 100/min, capture 20/min); throws `rate_limited` when exceeded; applied to every `apply` write | [Apply](#commands) |
 | Audit log compression (1.0.0) | gzip compression of text fields (target, environment, variable name, actor, project, provider version) in the SQLite audit store; transparent on read; hash chain verification still works; reduces audit log size by ~30-50% | [Audit](#audit) |
 | `init --detect` (1.0.0) | reads `.env.example`, `vercel.json`, `railway.toml`, `netlify.toml`, `docker-compose.yml` and drafts a `zks.policy.json` with targets and variables already wired | [Quick start](#quick-start) |
 | Capture recipes (1.0.0) | 9 recipes (`hostgator`, `cpanel`, `github`, `vercel`, `railway`, `supabase`, `netlify`, `cloudflare`, `hostinger`) for `zks capture login --recipe NAME` | [Login](#login-capture-login) |
@@ -78,14 +78,13 @@ A policy using every provider lives in [`zks.policy.example.json`](./zks.policy.
 | --- |
 | **Version** | **Feature** | **Where to read** |
 | `cpanel` target (2.1.0) | Upsert `NAME="value"` in `.env*` files of cPanel hosting via UAPI Fileman; value travels in POST body, never in URL; token in Keychain `zks/cpanel_<user>_<host>[_<port>]` | [Targets / Providers](#providers) |
-| hostinger login recipe (2.2.0) | hPanel login at `https://auth.hostinger.com/login`; reports `login_redirected` on success | [Capture recipes](#capture-recipes) |
-| `capture fill --generate-password` (2.2.0) | Password with upper/lower/digit/symbol; symbols only from `--symbols` | [Capture fill](#capture-fill) |
-| Short-circuit policy validation (2.3.0) | `validatePolicy(input, earlyExit)` stops after `version`/`project` checks | [Policy validation](#policy-validation) |
-| Husky hooks (2.3.0) | `pre-commit` runs typecheck, tests, >400-line file check; `post-commit` confirms commit | [Continuous integration](#continuous-integration) |
-| Release policy (2.3.0) | `RELEASE_POLICY.md` with branch strategy and release checklist | [Release policy](#release-policy) |
-| CI workflow (2.3.0, rewritten in 3.1.0) | one required `check` job (typecheck, tests, deps:check, build) that fails on any failing step, plus SBOM; releases are cut by hand | [CI workflow](#continuous-integration) |
-| Refactor: `capture-service.ts` (2.3.0) | Capture read/fill/login/clipboard/file extracted from `src/run.ts` (~400 lines moved) | [Architecture](#architecture) |
-| `mcp/types.ts` (2.3.0) | Shared types breaking circular dependency between `run.ts` and `mcp/deps.ts` | [Architecture](#architecture) |
+| hostinger login recipe (2.2.0) | hPanel login at `https://auth.hostinger.com/login`; reports `login_redirected` on success | [Capture recipes](#login-capture-login) |
+| `capture fill --generate-password` (2.2.0) | Password with upper/lower/digit/symbol; symbols only from `--symbols` | [Capture fill](#web-token-capture) |
+| Git pre-commit hook (3.1.1; replaces the inert 2.3.0 Husky files) | `npm run hooks:install` enables `.githooks/pre-commit`, which runs the typecheck and the tests | [CONTRIBUTING](./CONTRIBUTING.md#development-setup) |
+| Release policy (2.3.0) | `RELEASE_POLICY.md` with branch strategy and release checklist | [Release policy](./RELEASE_POLICY.md) |
+| CI workflow (2.3.0, rewritten in 3.1.0) | one required `check` job (typecheck, tests, deps:check, build) that fails on any failing step, plus SBOM; releases are cut by hand | [CI workflow](./.github/workflows/ci.yml) |
+| Refactor: `capture-service.ts` (2.3.0, finished in 3.2.0) | 2.3.0 copied the capture commands out of `src/run.ts` without removing them; 3.2.0 keeps one copy and breaks the import cycles | [docs/architecture.md](./docs/architecture.md) |
+| `mcp/types.ts` (2.3.0) | Shared types breaking circular dependency between `run.ts` and `mcp/deps.ts` | [Architecture](./docs/architecture.md) |
 | `db-credential` source kind (3.0.0, hardened in 3.1.0) | Short-lived PostgreSQL/MySQL users with a TTL; admin password from the Keychain; `zks db-credential sweep` | [Sources](#sources) |
 
 Planned next (not built yet): more sinks (Cloudflare Workers, Fly.io, Render, Heroku, GCP Secret Manager), more sources (Bitwarden, AWS Secrets Manager), verifying the 8 capture recipes on real runs, a Playwright/Chrome capture backend, `zks audit export` and policy lint. Tracked in [`odd/tasks/zks-v2.md`](./odd/tasks/zks-v2.md).
