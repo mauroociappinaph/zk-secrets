@@ -9,7 +9,7 @@ S4 (user): "asegurate que no halla ningun tipo de reisgo ni error": every risk i
 
 Design of 3.5.0:
 D1 Key. The approval is a trust.json entry `run:<sha256>:<absolute executable>` with `expiresAt`. The digest covers canonical JSON of: project; executable path, its realpath and content sha256; args in order; cwd; search path; for each injected variable its name, `sensitive` and full source spec, including the specs of every variable it depends on (template, public-key); and D2.
-D2 Fingerprinted files, as sorted [path, realpath, sha256]: every argument (and the part after `=` of an argument) that names an existing regular file relative to cwd; every argument without "/" that resolves to an executable on the search path (so `env vercel` and `npx tsc` pin the inner tool); and `package.json` of cwd when present. An unreadable file makes the command not rememberable, never silently skipped.
+D2 Fingerprinted files, as sorted [path, realpath, sha256]: every argument (and the part after `=` of an argument) that names an existing regular file relative to cwd; every argument without "/" that resolves to an executable on the search path (so `env vercel` and `npx tsc` pin the inner tool); and `package.json` of cwd when present. Also the `.js`/`.json` file Node.js loads for a name without extension, and the interpreter of every pinned script. An unreadable file, a folder, a pipe or a device makes the command not rememberable, never silently skipped.
 D3 Dialog. `run` shows Deny / Approve this time / Remember..., and the list has only 15 minutes (preselected) and 1 hour. "always", "8h" or any other token is a denial. The text replaces "zks asks every time" with what Remember covers and its limit: other files the command uses may change without asking. English and Spanish, no dialog cut, limits respected.
 D4 Never rememberable: a selection that reads the clipboard, directly or through a dependency (plain Deny / Approve).
 D5 A remembered run opens no dialog and is audited `approval: "trusted"`; a dialog one stays `"dialog"`. Failures keep the approval they had.
@@ -33,7 +33,7 @@ E9 Audit: action `deploy`, one record per outcome with the commit and deployment
 E10 Out of scope, documented: installing dependencies, building workspace packages, API and database deploys and their compatibility checks. The project runs those first, without secrets.
 
 ## Tasks
-- [ ] T1 S1 S2 S4 D1-D10: timed approval of an exact run command. Risk: item 2. Route: worker, then verify and native review. Commit:
+- [x] T1 S1 S2 S4 D1-D10: timed approval of an exact run command. Risk: item 2. Route: worker, then verify and native review. Commit: c650b7b, 166376b and the hardening commit after it
 - [ ] T2 release 3.5.0. Commit:
 - [ ] T3 S3 S4: `zks deploy`. E1-E10. Risk: items 2 and 5. Commit:
 - [ ] T4 release 3.6.0. Commit:
@@ -45,3 +45,4 @@ L3 (evidence): vercel 48.12.1 has no VERCEL_TOKEN support and reads the token fr
 L4 (user, verbatim): "El permiso --admin es para todas las versiones." Used only with green CI.
 L5 (user, verbatim): "ok hace hasta la 3.10.0 y ⭐ Chequeo de compatibilidad entre API y web antes de publicar." Scope and order: Queue in RELEASE_POLICY.md. 3.7.0 to 3.10.0 get their own feature document when they start.
 L6 (decision): the worker left standard input open as a documented risk of a remembered command; closed instead (D11).
+L8 (evidence): the native review found folders and pipes unpinned (fixed, approved). The verifier ran other code in a remembered command through `node deploy` -> deploy.js and a planted `node_modules/.bin` interpreter (both closed), and by racing a file swap against the start (131 of 300 tries; not closable from zks, now stated in README and architecture; needs a hostile program running as the same user).

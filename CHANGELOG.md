@@ -19,7 +19,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - A `zks trust remove` made while an apply dialog is open is no longer undone when that dialog is answered with "Remember...".
 
 ### Security
-- A remembered command asks again when anything it is made of changes: project, executable, arguments, folder, search path, variables, their sources, `package.json` of the folder, or the content of a file or tool given as an argument.
+- A remembered command asks again when anything it is made of changes: project, executable, arguments, folder, search path, variables, their sources, `package.json` of the folder, or the content of a file or tool given as an argument, including the `.js` or `.json` Node.js loads for a name without extension and the interpreter in a script's `#!` line.
 - Every run checks this again after the dialog and right before the command starts. If something changed, nothing runs: `command_changed`, exit 1, audited `failed`.
 - A run without a dialog gets an empty standard input, so a remembered interpreter cannot be fed another program.
 - Limits: files the command uses without naming them as arguments are not checked, and the command holds the values. The MCP server never runs a remembered command.

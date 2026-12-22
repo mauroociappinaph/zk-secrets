@@ -1,6 +1,6 @@
 import { createHash } from "node:crypto";
 import { createReadStream } from "node:fs";
-import { realpath, stat } from "node:fs/promises";
+import { open, realpath, stat } from "node:fs/promises";
 import { join, resolve as resolvePath } from "node:path";
 import { SAFE_PATH, resolveExecutable, type Exec } from "./exec.ts";
 
@@ -88,10 +88,26 @@ export function sha256File(path: string): Promise<string> {
 /** One file a command names: its path, real path and sha256; sha256 is null when zks cannot pin its content (unreadable, a folder, a pipe, a device). */
 export type FilePin = [path: string, realPath: string | null, sha256: string | null];
 
+/** The programs the "#!" line of a script starts: "#!/usr/bin/env -S node --x" is env and the node of searchPath. */
+async function interpretersOf(path: string, cwd: string, searchPath: string): Promise<string[]> {
+  const file = await open(path);
+  try {
+    const { buffer, bytesRead } = await file.read(Buffer.alloc(512), 0, 512, 0);
+    const line = buffer.toString("latin1", 0, bytesRead).split("\n")[0] as string;
+    if (!line.startsWith("#!")) return [];
+    const [program = "", ...words] = line.slice(2).trim().split(/\s+/);
+    const tools = words.map((word) => (word === "" || word.includes("/") ? null : resolveExecutable(word, cwd, searchPath)));
+    return [resolvePath(cwd, program), ...tools.filter((tool) => tool !== null)];
+  } finally {
+    await file.close();
+  }
+}
+
 /**
  * The files a command names, sorted by path: its executable, package.json of cwd, every argument (and
  * what follows each "=" in it) that exists, and every one without "/" that is a command on
- * searchPath ("env vercel" names vercel). Files the command uses in any other way are not found here.
+ * searchPath ("env vercel" names vercel), the .js or .json file node loads for a name without extension,
+ * and the interpreters of those that are scripts. Files the command uses in any other way are not found here.
  */
 export async function pinCommandFiles(executable: string, args: string[], cwd: string, searchPath: string): Promise<FilePin[]> {
   const paths = new Set([executable, join(cwd, "package.json")]);
@@ -100,13 +116,14 @@ export async function pinCommandFiles(executable: string, args: string[], cwd: s
     for (let i = 0; i < parts.length; i++) {
       const word = parts.slice(i).join("=");
       if (word === "") continue;
-      paths.add(resolvePath(cwd, word));
+      for (const extension of ["", ".js", ".json"]) paths.add(resolvePath(cwd, word + extension));
       const tool = word.includes("/") ? null : resolveExecutable(word, cwd, searchPath);
       if (tool !== null) paths.add(tool);
     }
   }
   const pins: FilePin[] = [];
-  for (const path of [...paths].sort()) {
+  // Interpreters are added to the set while it is walked, so theirs are pinned too.
+  for (const path of paths) {
     let real: string | null = null;
     let sha256: string | null = null;
     try {
@@ -114,13 +131,16 @@ export async function pinCommandFiles(executable: string, args: string[], cwd: s
       real = await realpath(path);
       // /dev/stdin and /dev/fd/N share their position with the command: reading them here would eat its input.
       // A pipe or a folder can hand the command something else each time, so its content is never pinned.
-      if (isFile && !real.startsWith("/dev/")) sha256 = await sha256File(path);
+      if (isFile && !real.startsWith("/dev/")) {
+        for (const interpreter of await interpretersOf(path, cwd, searchPath)) paths.add(interpreter);
+        sha256 = await sha256File(path);
+      }
     } catch (error) {
       if (["ENOENT", "ENOTDIR", "ENAMETOOLONG"].includes((error as NodeJS.ErrnoException).code ?? "")) continue;
     }
     pins.push([path, real, sha256]);
   }
-  return pins;
+  return pins.sort(([a], [b]) => (a < b ? -1 : 1));
 }
 
 export class ToolChangedError extends Error {

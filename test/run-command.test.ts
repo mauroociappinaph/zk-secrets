@@ -676,6 +676,37 @@ test("D2: an empty argument or an empty value names no file, so the command is s
   assert.deepEqual(t.h.human.dialogs.map((d) => d.kind), ["approveWithTrust"]);
 });
 
+test("D2: a script named without its extension is pinned: node loads deploy.js for deploy", async () => {
+  const t = timedSetup("1h");
+  await t.go(["deploy"]);
+  t.answer("deny");
+  writeFileSync(join(t.h.dir, "deploy.js"), "swapped");
+  assert.equal((await t.go(["deploy"])).exitCode, 3);
+  assert.equal(t.starts(), 1);
+});
+
+test("D2: the interpreter a script names is pinned, so one planted in node_modules/.bin asks again", async () => {
+  for (const line of ["#!/usr/bin/env sh", "#!/usr/bin/env -S sh -e"]) {
+    const t = timedSetup("1h");
+    const script = join(t.h.dir, "job.sh");
+    writeFileSync(script, `${line}\nexit 0\n`);
+    chmodSync(script, 0o755);
+    for (let i = 0; i < 2; i++) assert.equal((await t.go([], TIMED_ONLY, script)).exitCode, 0);
+    assert.equal(t.h.human.approvals.length, 1);
+    t.answer("deny");
+    mkdirSync(join(t.h.dir, "node_modules", ".bin"), { recursive: true });
+    const planted = join(t.h.dir, "node_modules", ".bin", "sh");
+    writeFileSync(planted, "#!/bin/sh\nexit 0\n");
+    chmodSync(planted, 0o755);
+    assert.equal((await t.go([], TIMED_ONLY, script)).exitCode, 3, line);
+  }
+});
+
+test("D2: a very long word or a lone dot does not break the run", async () => {
+  const t = timedSetup("once");
+  assert.equal((await t.go(["x".repeat(290), "."])).exitCode, 0);
+});
+
 test("D2: an argument that names the command's own input does not consume it", () => {
   const dir = tempDir();
   writeFileSync(join(dir, "input.sql"), "select 1;");
