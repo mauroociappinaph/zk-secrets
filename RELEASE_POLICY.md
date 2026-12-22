@@ -94,8 +94,10 @@ Approve a destination for a limited time: "Remember..." in the apply dialog offe
 ### 3.5.0 — released 2026-12-22
 Approve one exact `zks run` command for 15 minutes or 1 hour; any change to it, its files or its variables asks again (odd/tasks/zks-3.5-3.6-run-deploy.md).
 
+### 3.6.0 — released 2026-12-22
+`zks deploy`: publish a commit in production on Vercel with one dialog, a token the build never sees, a check of the output, and a restore when the health check fails. Never run against real Vercel by the authors: the first use must be a throwaway project (odd/tasks/zks-3.5-3.6-run-deploy.md). Also a rare wrong `pending` answer of `zks capture login`.
+
 ### Queue (approved by the owner on 2026-12-22, in this order, each one its own cut)
-- **3.6.0** `zks deploy`: Vercel production deploy with one dialog, isolated token, verification before promoting and automatic restore.
 - **3.7.0** TOTP: `zks totp NAME` and filling the code into the pinned page without showing it. Replaces a script in `/tmp`.
 - **3.8.0** `zks deploy status`, `zks deploy rollback`, and the API/web compatibility check before a deploy: the live API must be the commit being deployed, or an ancestor with no change in the declared API paths.
 - **3.9.0** Compare the variables that should exist with the ones each destination has (names and dates, never values), and check that a provider credential works before using it.
