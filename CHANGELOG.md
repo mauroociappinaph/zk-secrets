@@ -7,6 +7,23 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+- **Approve one exact `zks run` command for a limited time.** The `run` dialog (and `zks dev`, which uses it) now offers "Remember..." ("Recordar..."): 15 minutes (preselected) or 1 hour, never 8 hours or Always. While it lasts, the same command runs with no dialog and is audited `approval: "trusted"`.
+- `zks trust list` shows remembered commands (the executable, never the arguments) and `zks trust remove <key>` ends one.
+
+### Changed
+- The `run` dialog has three buttons, "Deny", "Approve this time" and "Remember...", and says what "Remember..." covers. A command that reads the clipboard, or names a folder, a pipe or a file zks cannot read, still has only "Deny" and "Approve" and asks every time.
+- The `audit restore` dialog lists a remembered command by its executable.
+
+### Fixed
+- A `zks trust remove` made while an apply dialog is open is no longer undone when that dialog is answered with "Remember...".
+
+### Security
+- A remembered command asks again when anything it is made of changes: project, executable, arguments, folder, search path, variables, their sources, `package.json` of the folder, or the content of a file or tool given as an argument, including the `.js` or `.json` Node.js loads for a name without extension and the interpreter in a script's `#!` line.
+- Every run checks this again after the dialog and right before the command starts. If something changed, nothing runs: `command_changed`, exit 1, audited `failed`.
+- A run without a dialog gets an empty standard input, so a remembered interpreter cannot be fed another program.
+- Limits: files the command uses without naming them as arguments are not checked, and the command holds the values. The MCP server never runs a remembered command.
+
 ## [3.4.0] - 2026-12-22
 
 ### Added

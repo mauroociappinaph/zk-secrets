@@ -1,7 +1,7 @@
 import { join, resolve as resolvePath } from "node:path";
 import { DIALOG_LINE_LIMIT } from "../core/limits.ts";
 import type { Exec } from "../platform/exec.ts";
-import type { TrustDuration } from "../policy/trust.ts";
+import type { RememberKind, TrustDuration } from "../policy/trust.ts";
 import type { GenerateSource, Operation, SourceSpec } from "../policy/types.ts";
 import { PASSWORD_DEFAULT_LENGTH, RSA_DEFAULT_BITS, dependenciesOf } from "../policy/validate.ts";
 
@@ -42,6 +42,8 @@ export interface RunDialogInput {
   args: string;
   dir: string;
   variables: Array<{ name: string; secret: boolean; source: string }>;
+  /** False when the command always asks (Deny / Approve only): it reads the clipboard or names a file zks cannot read. */
+  rememberable: boolean;
 }
 
 export interface ImportDialogInput {
@@ -87,8 +89,8 @@ export type ConfigChange =
 
 export interface Messages {
   buttons: Buttons;
-  /** The list "Remember..." opens: for how long the new places stop asking. */
-  remember: { prompt: string; choices: Record<TrustDuration | "always", string> };
+  /** The list "Remember..." opens: for how long the new places, or the command, stop asking. */
+  remember: { prompts: Record<RememberKind, string>; choices: Record<TrustDuration | "always", string> };
   /** Words for a place or a source inside a line. */
   andMore(n: number): string;
   destination(op: Operation): string;
@@ -393,7 +395,10 @@ const EN: Messages = {
     save: "Save",
   },
   remember: {
-    prompt: "Stop asking for the places marked NEW for how long? Rotations and clipboard reads still ask.",
+    prompts: {
+      places: "Stop asking for the places marked NEW for how long? Rotations and clipboard reads still ask.",
+      command: "Stop asking for this exact command for how long? If its arguments, folder, values or files given as arguments change, it asks again.",
+    },
     choices: { "15m": "15 minutes", "1h": "1 hour", "8h": "8 hours", always: "Always" },
   },
   andMore: (n) => `and ${n} more`,
@@ -403,7 +408,7 @@ const EN: Messages = {
     title: input.rotate ? "zks: approve a secret rotation" : "zks: approve saving secrets",
     lines: writesLines("en", EN.buttons, input),
   }),
-  run({ project, command, args, dir, variables }) {
+  run({ project, command, args, dir, variables, rememberable }) {
     return {
       title: "zks: approve running a command with secrets",
       lines: [
@@ -415,7 +420,7 @@ const EN: Messages = {
         "Values it will receive:",
         ...variables.map((v) => `- ${v.name} (${v.secret ? "secret" : "not secret"}); value: ${v.source}`),
         "",
-        `Risk: the command, and every program it starts, can read these values. zks asks every time. Approve only if you recognize the command; otherwise choose "${EN.buttons.deny}".`,
+        `Risk: the command, and every program it starts, can read these values. ${rememberable ? `"${EN.buttons.remember}" stops asking, for the time you choose, only for this exact command: same program, arguments, folder, values and files given as arguments. Other files it uses can change without asking.` : "zks asks every time."} Approve only if you recognize the command; otherwise choose "${EN.buttons.deny}".`,
       ],
     };
   },
@@ -574,7 +579,10 @@ const ES: Messages = {
     save: "Guardar",
   },
   remember: {
-    prompt: "¿Durante cuánto tiempo dejar de preguntar por los lugares marcados como NUEVO? Las rotaciones y las lecturas del portapapeles siguen preguntando.",
+    prompts: {
+      places: "¿Durante cuánto tiempo dejar de preguntar por los lugares marcados como NUEVO? Las rotaciones y las lecturas del portapapeles siguen preguntando.",
+      command: "¿Durante cuánto tiempo dejar de preguntar por este comando exacto? Si cambian sus argumentos, carpeta, valores o archivos dados como argumentos, vuelve a preguntar.",
+    },
     choices: { "15m": "15 minutos", "1h": "1 hora", "8h": "8 horas", always: "Siempre" },
   },
   andMore: (n) => `y ${n} más`,
@@ -584,7 +592,7 @@ const ES: Messages = {
     title: input.rotate ? "zks: aprobar la rotación de un secreto" : "zks: aprobar el guardado de secretos",
     lines: writesLines("es", ES.buttons, input),
   }),
-  run({ project, command, args, dir, variables }) {
+  run({ project, command, args, dir, variables, rememberable }) {
     return {
       title: "zks: aprobar ejecutar un comando con secretos",
       lines: [
@@ -596,7 +604,7 @@ const ES: Messages = {
         "Valores que recibirá:",
         ...variables.map((v) => `- ${v.name} (${v.secret ? "secreto" : "no secreto"}); valor: ${v.source}`),
         "",
-        `Riesgo: el comando, y todo programa que inicie, puede leer estos valores. zks pregunta cada vez. Aprobar solo si se reconoce el comando; si no, elegir "${ES.buttons.deny}".`,
+        `Riesgo: el comando, y todo programa que inicie, puede leer estos valores. ${rememberable ? `"${ES.buttons.remember}" deja de preguntar, por el tiempo elegido, solo por este comando exacto: mismo programa, argumentos, carpeta, valores y archivos dados como argumentos. Otros archivos que use pueden cambiar sin preguntar.` : "zks pregunta cada vez."} Aprobar solo si se reconoce el comando; si no, elegir "${ES.buttons.deny}".`,
       ],
     };
   },

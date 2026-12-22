@@ -188,7 +188,7 @@ test("import: approval appends the records verbatim, audits the import and updat
 // ---- backup / restore ----
 
 /** Builds an archive in a scratch dir: audit.db with n records, a signed trust.json and the anchor. */
-function makeArchive(options: { records: number; prefix?: AuditRecord[]; trustCount?: number; mirrored?: boolean; anchorAt?: number; divergeFrom?: number; breakChain?: boolean; noopDeleteTrigger?: boolean; trustSeed?: string; anchorCount?: number }): string {
+function makeArchive(options: { records: number; prefix?: AuditRecord[]; trustCount?: number; mirrored?: boolean; anchorAt?: number; divergeFrom?: number; breakChain?: boolean; noopDeleteTrigger?: boolean; trustSeed?: string; anchorCount?: number; firstKey?: string }): string {
   const dir = tempDir();
   const content = join(dir, "content");
   mkdirSync(content);
@@ -214,7 +214,7 @@ function makeArchive(options: { records: number; prefix?: AuditRecord[]; trustCo
   const destinations = Array.from({ length: options.trustCount ?? 1 }, (_, i) => ({
     addedAt: "2026-11-01T00:00:00.000Z",
     addedBy: "tester",
-    key: i === 0 ? "github:acme" : `github:acme-${i}`,
+    key: i === 0 ? (options.firstKey ?? "github:acme") : `github:acme-${i}`,
   }));
   const mac = createHmac("sha256", options.trustSeed ?? HMAC_SEED)
     .update(canonicalJson({ version: 1, destinations }))
@@ -307,6 +307,15 @@ test("restore: approval replaces audit.db, trust.json and the anchor from a veri
   store.close();
   assert.deepEqual(h.trust?.destinations.map((d) => d["key"]), ["github:acme"]);
   assert.equal(existsSync(restoreWorkDir(h)), false);
+});
+
+test("restore: the dialog names the executable of a remembered command, not its digest", async () => {
+  const { h } = setup();
+  await seedLocal(h, 2);
+  h.deps.human.approve = async (_title, lines) => (h.human.approvals.push(lines), false);
+  const out = await restoreFrom(h, makeArchive({ records: 3, firstKey: `run:${"a".repeat(64)}:/opt/homebrew/bin/vercel` }));
+  assert.equal(out.exitCode, 3);
+  assert.match(h.human.approvals[0]!.join("\n"), /1 remembered place:\n {2}\/opt\/homebrew\/bin\/vercel\n/);
 });
 
 function writeLocalTrustFile(h: TestHarness, trustFile: string) {

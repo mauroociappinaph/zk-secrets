@@ -1,13 +1,16 @@
 import assert from "node:assert/strict";
-import { chmodSync, existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
+import { spawnSync } from "node:child_process";
+import { chmodSync, closeSync, existsSync, mkdirSync, openSync, readFileSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { setTimeout as sleep } from "node:timers/promises";
 import { join } from "node:path";
 import { test } from "node:test";
-import { createMacDialogs, sanitizeLine } from "../src/gate/dialog.ts";
+import { createMacDialogs, sanitizeLine, type TrustDecision } from "../src/gate/dialog.ts";
+import type { Lang } from "../src/gate/messages.ts";
+import { buildMcpDeps, mcpRun } from "../src/mcp/deps.ts";
 import { SAFE_PATH } from "../src/platform/exec.ts";
 import { HELP_TEXT } from "../src/help.ts";
 import { run } from "../src/run.ts";
-import { CANARY, auditBytes, fakeExec, harness, parse } from "./helpers.ts";
+import { CANARY, assertPlainDialog, auditBytes, fakeExec, fakeHuman, harness, parse, tempDir } from "./helpers.ts";
 
 // S1-S6 of `zks run -- <command>`: process-scoped secret injection.
 
@@ -58,7 +61,7 @@ function writeChild(path: string): string {
   return path;
 }
 
-function setup(options: { approve?: boolean; decision?: "deny" | "once" | "always"; keychain?: Record<string, string> } = {}) {
+function setup(options: { approve?: boolean; decision?: TrustDecision; keychain?: Record<string, string> } = {}) {
   const h = harness({
     policy,
     keychain: options.keychain ?? { "app/db": CANARY, "app/stripe": STRIPE },
@@ -125,14 +128,14 @@ async function auditRecords(h: ReturnType<typeof harness>): Promise<Record<strin
   return parse((await run(["audit", "list"], h.deps)).stdout).records as Record<string, any>[];
 }
 
-test("S2: the dialog shows the executable, arguments, directory and names, and asks every time", async () => {
-  const { h, child, out } = setup({ decision: "always" });
+test("S2: the dialog shows the executable, arguments, directory and names; approved this time only, it asks again", async () => {
+  const { h, child, out } = setup({ decision: "once" });
   for (let i = 0; i < 2; i++) {
     const res = await run(["run", "--only", "DATABASE_URL,LOG_LEVEL", "--", child, out, "0", "with space"], h.deps);
     assert.equal(res.exitCode, 0, res.stdout);
   }
   assert.equal(h.human.approvals.length, 2, "every run asks");
-  assert.equal(h.trust, null, "run never trusts anything");
+  assert.equal(h.trust, null, "approving once remembers nothing");
   const lines = h.human.approvals[0] as string[];
   assert.ok(lines.includes(`Command: ${child}`), lines.join("\n"));
   assert.ok(lines.includes(`${out} 0 "with space"`), lines.join("\n"));
@@ -418,4 +421,464 @@ test("PRESERVE: the dialog replaces every character outside the allowed letters,
   const script = exec.calls[0]?.input as string;
   assert.ok(script.includes("args ?"), script);
   assert.ok(/^[\x00-\x7F]*$/.test(script), script);
+});
+
+// Timed approval of one exact command (zks 3.5.0).
+
+/** Appends one line per start to started.log of the folder it runs in; the values never leave its environment. */
+const COUNTING_TOOL = "#!/bin/sh\necho started >> started.log\n";
+const ARGS = ["deploy.js", "--config=conf.json", "--define=mode=mode.json", "inner", "one", "two"];
+const TIMED_ONLY = "SITE_URL,LOG_LEVEL";
+const timedPolicy = {
+  version: 1,
+  project: "acme",
+  targets: { v1: { provider: "vercel", projectId: "prj_1", environments: ["production"] }, dev: { provider: "dotenv", path: ".env.local" } },
+  variables: {
+    SITE_URL: { sensitive: true, source: { kind: "template", template: "https://${DB_KEY}@host" }, targets: ["v1", "dev"] },
+    DB_KEY: { sensitive: true, source: { kind: "keychain", service: "app", account: "db" }, targets: ["v1"] },
+    LOG_LEVEL: { sensitive: false, value: "info", targets: ["v1"] },
+    CLIP: { sensitive: true, source: { kind: "clipboard" }, targets: ["v1"] },
+    CLIP_URL: { sensitive: true, source: { kind: "template", template: "https://${CLIP}@host" }, targets: ["v1"] },
+  },
+};
+
+function executable(path: string, content = COUNTING_TOOL): string {
+  mkdirSync(join(path, ".."), { recursive: true });
+  writeFileSync(path, content);
+  chmodSync(path, 0o755);
+  return path;
+}
+
+function fillFolder(dir: string): void {
+  executable(join(dir, "tools", "inner-1"), "#!/bin/sh\n");
+  executable(join(dir, "tools", "inner-2"), "#!/bin/sh\n");
+  mkdirSync(join(dir, "node_modules", ".bin"), { recursive: true });
+  symlinkSync(join(dir, "tools", "inner-1"), join(dir, "node_modules", ".bin", "inner"));
+  for (const file of ["deploy.js", "conf.json", "mode.json", "package.json"]) writeFileSync(join(dir, file), "{}");
+}
+
+function timedSetup(decision: TrustDecision, lang: Lang = "en") {
+  const h = harness({
+    policy: timedPolicy,
+    keychain: { "app/db": CANARY, "app/other": STRIPE },
+    lang,
+    exec: (call) => (call.command === "/usr/bin/pbpaste" ? { stdout: Buffer.from("copied-value-123") } : {}),
+  });
+  fillFolder(h.dir);
+  executable(join(h.dir, "tools", "tool-1"));
+  executable(join(h.dir, "tools", "tool-2"));
+  const tool = join(h.dir, "tool");
+  symlinkSync(join(h.dir, "tools", "tool-1"), tool);
+  const reads: string[] = [];
+  const get = h.deps.keychain.get.bind(h.deps.keychain);
+  h.deps.keychain = {
+    ...h.deps.keychain,
+    get: async (service, account) => {
+      if (service === "app") reads.push(account);
+      return get(service, account);
+    },
+  };
+  /** What the human answers from now on; `during` runs while the dialog is open. */
+  const answer = (next: TrustDecision, during: () => void | Promise<void> = () => undefined) => {
+    const channel = h.human.human;
+    h.deps.human = {
+      ...channel,
+      async approve(title, lines) {
+        await channel.approve(title, lines);
+        await during();
+        return next !== "deny";
+      },
+      async approveWithTrust(title, lines, remember) {
+        await channel.approveWithTrust(title, lines, remember);
+        await during();
+        return next;
+      },
+    };
+  };
+  answer(decision);
+  const go = (args = ARGS, only = TIMED_ONLY, command = tool) => run(["run", "--only", only, "--", command, ...args], h.deps);
+  const starts = (dir = h.dir) => (existsSync(join(dir, "started.log")) ? readFileSync(join(dir, "started.log"), "utf8").split("\n").length - 1 : 0);
+  const at = (time: string) => (h.deps.now = () => new Date(`2026-11-04T${time}.000Z`));
+  const setPolicy = (change: (p: any) => void) => {
+    const next = structuredClone(timedPolicy);
+    change(next);
+    h.files.set(join(h.deps.cwd, "zks.policy.json"), JSON.stringify(next));
+  };
+  return { h, tool, reads, answer, go, starts, at, setPolicy };
+}
+
+test("D1/D5: a command remembered for a time opens no dialog until it ends, then asks again", async () => {
+  for (const [decision, lastInside, end, expiresAt] of [
+    ["15m", "12:14:59", "12:15:00", "2026-11-04T12:15:00.000Z"],
+    ["1h", "12:59:59", "13:00:00", "2026-11-04T13:00:00.000Z"],
+  ] as const) {
+    const t = timedSetup(decision);
+    const first = await t.go();
+    assert.deepEqual([first.exitCode, first.stdout], [0, ""]);
+    assert.equal(t.h.trust!.destinations.length, 1);
+    const entry = t.h.trust!.destinations[0]!;
+    assert.match(entry.key, /^run:[0-9a-f]{64}:\//);
+    assert.ok(entry.key.endsWith(`:${t.tool}`), entry.key);
+    assert.deepEqual([entry.addedAt, entry.addedBy, entry.expiresAt], ["2026-11-04T12:00:00.000Z", "pi:test-session", expiresAt]);
+
+    t.at(lastInside);
+    const before = structuredClone(t.h.trust);
+    const inside = await runCaptured(["run", "--only", TIMED_ONLY, "--", t.tool, ...ARGS], t.h.deps);
+    assert.deepEqual([inside.out.exitCode, inside.out.stdout, inside.stderr], [0, "", ""]);
+    assert.equal(t.h.human.dialogs.length, 1, "no dialog inside the window");
+    assert.deepEqual(t.h.trust, before, "using it does not extend the time");
+
+    t.at(end);
+    assert.equal((await t.go()).exitCode, 0);
+    assert.equal(t.h.human.dialogs.length, 2, "asked again at the end of the time");
+    assert.equal(t.starts(), 3);
+    assert.equal(t.h.trust!.destinations.length, 1, "the ended entry is replaced");
+
+    const records = await auditRecords(t.h);
+    assert.deepEqual(records.map((r) => `${r.variableName}:${r.result}:${r.approval}`), [
+      "LOG_LEVEL:applied:dialog", "SITE_URL:applied:dialog",
+      "LOG_LEVEL:applied:trusted", "SITE_URL:applied:trusted",
+      "LOG_LEVEL:applied:dialog", "SITE_URL:applied:dialog",
+    ]);
+    const bytes = JSON.stringify(t.h.trust) + (await auditBytes(t.h.auditDb));
+    for (const hidden of [CANARY, "conf.json"]) assert.ok(!bytes.includes(hidden), `${hidden} is stored`);
+  }
+});
+
+type Timed = ReturnType<typeof timedSetup>;
+const relink = (link: string, target: string) => {
+  rmSync(link);
+  symlinkSync(target, link);
+};
+/** One component changed on its own; returns how the command is run afterwards. */
+const CHANGES: Array<[string, (t: Timed) => { args?: string[]; only?: string; command?: string } | void]> = [
+  ["an argument", () => ({ args: [...ARGS.slice(0, -1), "three"] })],
+  ["one more argument", () => ({ args: [...ARGS, "three"] })],
+  ["the order of the arguments", () => ({ args: [...ARGS.slice(0, -2), "two", "one"] })],
+  ["two arguments joined in one", () => ({ args: [...ARGS.slice(0, -2), "one two"] })],
+  [
+    "the folder",
+    (t) => {
+      t.h.deps.cwd = tempDir();
+      fillFolder(t.h.deps.cwd);
+      t.setPolicy(() => undefined);
+    },
+  ],
+  ["fewer variables", () => ({ only: "SITE_URL" })],
+  ["a dependency that is now handed over too", () => ({ only: `${TIMED_ONLY},DB_KEY` })],
+  ["the project", (t) => t.setPolicy((p) => (p.project = "other"))],
+  ["a source", (t) => t.setPolicy((p) => (p.variables.SITE_URL.source.template = "https://${DB_KEY}@evil"))],
+  ["the source of a dependency", (t) => t.setPolicy((p) => (p.variables.DB_KEY.source.account = "other"))],
+  ["a fixed value", (t) => t.setPolicy((p) => (p.variables.LOG_LEVEL.value = "debug"))],
+  ["the executable path", (t) => ({ command: join(t.h.dir, "tools", "tool-1") })],
+  ["the executable content", (t) => writeFileSync(join(t.h.dir, "tools", "tool-1"), `${COUNTING_TOOL}# changed\n`)],
+  ["the executable symlink, to equal content", (t) => relink(t.tool, join(t.h.dir, "tools", "tool-2"))],
+  ["the content of a script argument", (t) => writeFileSync(join(t.h.dir, "deploy.js"), "changed")],
+  ["the content of a --name=file argument", (t) => writeFileSync(join(t.h.dir, "conf.json"), "changed")],
+  ["the content of a --name=key=file argument", (t) => writeFileSync(join(t.h.dir, "mode.json"), "changed")],
+  ["the content of an inner tool", (t) => writeFileSync(join(t.h.dir, "tools", "inner-1"), "#!/bin/sh\n# changed\n")],
+  ["the symlink of an inner tool, to equal content", (t) => relink(join(t.h.dir, "node_modules", ".bin", "inner"), join(t.h.dir, "tools", "inner-2"))],
+  ["package.json", (t) => writeFileSync(join(t.h.dir, "package.json"), "changed")],
+  ["package.json removed", (t) => rmSync(join(t.h.dir, "package.json"))],
+  ["a file that now exists with the name of an argument", (t) => writeFileSync(join(t.h.dir, "one"), "")],
+];
+
+for (const [what, change] of CHANGES) {
+  test(`D1/D2: a remembered command asks again after changing ${what}; a denial starts nothing and reads nothing`, async () => {
+    const t = timedSetup("1h");
+    await t.go();
+    assert.equal((await t.go()).exitCode, 0);
+    assert.deepEqual([t.h.human.dialogs.length, t.starts(), t.reads.length], [1, 2, 2], "remembered");
+    const next = change(t) || {};
+    t.answer("deny");
+    const trust = structuredClone(t.h.trust);
+
+    const res = await t.go(next.args, next.only, next.command);
+
+    assert.equal(res.exitCode, 3, res.stdout);
+    assert.deepEqual([parse(res.stdout).error.code, parse(res.stdout).approval], ["not_approved", "dialog"]);
+    assert.equal(t.h.human.dialogs.length, 2);
+    assert.deepEqual([t.starts(), t.h.deps.cwd === t.h.dir ? 0 : t.starts(t.h.deps.cwd), t.reads.length], [2, 0, 2]);
+    assert.deepEqual(t.h.trust, trust);
+    const last = (await auditRecords(t.h))[0]!;
+    assert.deepEqual([last.result, last.errorCode, last.approval], ["denied", "not_approved", "dialog"]);
+  });
+}
+
+test("D3: only once, 15 minutes and 1 hour approve a run; always, 8 hours and anything else deny it", async () => {
+  for (const token of ["always", "8h", "deny", "2h", "toString"]) {
+    const t = timedSetup(token as TrustDecision);
+    const res = await t.go();
+    assert.equal(res.exitCode, 3, token);
+    assert.equal(parse(res.stdout).error.code, "not_approved");
+    assert.deepEqual([t.starts(), t.reads.length, t.h.trust], [0, 0, null], token);
+    assert.ok((await auditRecords(t.h)).every((r) => r.result === "denied" && r.approval === "dialog"));
+  }
+});
+
+test("D3: the run dialog says what Remember... covers and what it does not, in both languages", async () => {
+  for (const [lang, covers, limit] of [
+    ["en", /same program, arguments, folder, values and files given as arguments/, /Other files it uses can change without asking/],
+    ["es", /mismo programa, argumentos, carpeta, valores y archivos dados como argumentos/, /Otros archivos que use pueden cambiar sin preguntar/],
+  ] as const) {
+    const t = timedSetup("deny", lang);
+    await t.go();
+    const dialog = t.h.human.dialogs[0]!;
+    assertPlainDialog(dialog, lang, [CANARY]);
+    assert.deepEqual([dialog.kind, dialog.remember], ["approveWithTrust", "command"]);
+    const text = dialog.lines.at(-1)!;
+    assert.match(text, covers);
+    assert.match(text, limit);
+    assert.doesNotMatch(text, /every time|cada vez/);
+  }
+});
+
+test("D4: a run that reads the clipboard, directly or through a dependency, is never remembered", async () => {
+  for (const only of ["CLIP", "CLIP_URL", "LOG_LEVEL,CLIP_URL"]) {
+    const t = timedSetup("1h");
+    for (let i = 1; i <= 2; i++) {
+      assert.equal((await t.go(ARGS, only)).exitCode, 0);
+      assert.equal(t.h.human.dialogs.length, i, only);
+      assert.equal(t.h.human.dialogs.at(-1)!.kind, "approve", only);
+    }
+    assert.match(t.h.human.dialogs[0]!.lines.at(-1)!, /zks asks every time/);
+    assert.equal(t.h.trust, null);
+    assert.ok((await auditRecords(t.h)).every((r) => r.approval === "dialog"));
+  }
+});
+
+test("D2: a file that cannot be read makes the command not rememberable, and it still runs once approved", async () => {
+  const t = timedSetup("1h");
+  await t.go();
+  chmodSync(join(t.h.dir, "conf.json"), 0o000);
+  const res = await t.go();
+  assert.equal(res.exitCode, 0, res.stdout);
+  assert.deepEqual(t.h.human.dialogs.map((d) => d.kind), ["approveWithTrust", "approve"]);
+  assert.equal(t.starts(), 2);
+});
+
+test("D2: a named pipe or a folder given as an argument, alone or after =, makes the command not rememberable", async () => {
+  for (const make of [(path: string) => void spawnSync("/usr/bin/mkfifo", [path]), (path: string) => mkdirSync(path)]) {
+    for (const args of [["job"], ["--file=job"]]) {
+      const t = timedSetup("1h");
+      make(join(t.h.dir, "job"));
+      assert.ok(existsSync(join(t.h.dir, "job")));
+      for (let i = 0; i < 2; i++) assert.equal((await t.go(args)).exitCode, 0);
+      assert.deepEqual(t.h.human.dialogs.map((d) => d.kind), ["approve", "approve"], args[0]);
+      assert.equal(t.h.trust, null);
+    }
+  }
+});
+
+test("D2: an empty argument or an empty value names no file, so the command is still rememberable", async () => {
+  const t = timedSetup("1h");
+  for (let i = 0; i < 2; i++) assert.equal((await t.go(["", "--name="])).exitCode, 0);
+  assert.deepEqual(t.h.human.dialogs.map((d) => d.kind), ["approveWithTrust"]);
+});
+
+test("D2: a script named without its extension is pinned: node loads deploy.js for deploy", async () => {
+  const t = timedSetup("1h");
+  await t.go(["deploy"]);
+  t.answer("deny");
+  writeFileSync(join(t.h.dir, "deploy.js"), "swapped");
+  assert.equal((await t.go(["deploy"])).exitCode, 3);
+  assert.equal(t.starts(), 1);
+});
+
+test("D2: the interpreter a script names is pinned, so one planted in node_modules/.bin asks again", async () => {
+  for (const line of ["#!/usr/bin/env sh", "#!/usr/bin/env -S sh -e"]) {
+    const t = timedSetup("1h");
+    const script = join(t.h.dir, "job.sh");
+    writeFileSync(script, `${line}\nexit 0\n`);
+    chmodSync(script, 0o755);
+    for (let i = 0; i < 2; i++) assert.equal((await t.go([], TIMED_ONLY, script)).exitCode, 0);
+    assert.equal(t.h.human.approvals.length, 1);
+    t.answer("deny");
+    mkdirSync(join(t.h.dir, "node_modules", ".bin"), { recursive: true });
+    const planted = join(t.h.dir, "node_modules", ".bin", "sh");
+    writeFileSync(planted, "#!/bin/sh\nexit 0\n");
+    chmodSync(planted, 0o755);
+    assert.equal((await t.go([], TIMED_ONLY, script)).exitCode, 3, line);
+  }
+});
+
+test("D2: a very long word or a lone dot does not break the run", async () => {
+  const t = timedSetup("once");
+  assert.equal((await t.go(["x".repeat(290), "."])).exitCode, 0);
+});
+
+test("D2: an argument that names the command's own input does not consume it", () => {
+  const dir = tempDir();
+  writeFileSync(join(dir, "input.sql"), "select 1;");
+  const script =
+    `const { pinCommandFiles } = await import(${JSON.stringify(new URL("../src/platform/tools.ts", import.meta.url).href)});` +
+    `await pinCommandFiles("/bin/sh", ["/dev/stdin", "--file=/dev/fd/0"], ${JSON.stringify(dir)}, "/bin");` +
+    `process.stdout.write((await import("node:fs")).readFileSync(0, "utf8"));`;
+  const input = openSync(join(dir, "input.sql"), "r");
+  const res = spawnSync(process.execPath, ["--disable-warning=ExperimentalWarning", "--input-type=module", "-e", script], { stdio: [input, "pipe", "pipe"], encoding: "utf8" });
+  closeSync(input);
+  assert.equal(res.status, 0, res.stderr);
+  assert.equal(res.stdout, "select 1;");
+});
+
+test("D5: a remembered run that fails is audited trusted", async () => {
+  const t = timedSetup("1h");
+  await t.go();
+  t.h.keychain.store.delete("app/db");
+  const res = await t.go();
+  assert.equal(res.exitCode, 1);
+  assert.deepEqual([parse(res.stdout).error.code, parse(res.stdout).approval], ["source_missing", "trusted"]);
+  assert.equal(t.h.human.dialogs.length, 1);
+  assert.equal(t.starts(), 1);
+  assert.deepEqual((await auditRecords(t.h)).slice(0, 2).map((r) => `${r.result}:${r.approval}`), ["failed:trusted", "failed:trusted"]);
+});
+
+test("D6: a file changed while the dialog is open runs nothing, reads nothing and remembers nothing", async () => {
+  for (const decision of ["once", "1h"] as const) {
+    const t = timedSetup(decision);
+    t.answer(decision, () => writeFileSync(join(t.h.dir, "deploy.js"), "swapped"));
+    const res = await t.go();
+    assert.equal(res.exitCode, 1, res.stdout);
+    const body = parse(res.stdout);
+    assert.deepEqual([body.error.code, body.approval], ["command_changed", "dialog"]);
+    assert.deepEqual([t.starts(), t.reads.length, t.h.trust], [0, 0, null]);
+    assert.deepEqual((await auditRecords(t.h)).map((r) => `${r.variableName}:${r.result}:${r.errorCode}:${r.approval}`).sort(), [
+      "LOG_LEVEL:failed:command_changed:dialog", "SITE_URL:failed:command_changed:dialog",
+    ]);
+  }
+});
+
+test("D6: a file changed while the values are read runs nothing, asked or remembered", async () => {
+  for (const remembered of [false, true]) {
+    const t = timedSetup(remembered ? "1h" : "once");
+    if (remembered) await t.go();
+    const get = t.h.deps.keychain.get.bind(t.h.deps.keychain);
+    t.h.deps.keychain = {
+      ...t.h.deps.keychain,
+      get: async (service, account) => {
+        if (service === "app") writeFileSync(join(t.h.dir, "tools", "tool-1"), `${COUNTING_TOOL}# swapped\n`);
+        return get(service, account);
+      },
+    };
+    const res = await t.go();
+    assert.equal(res.exitCode, 1, res.stdout);
+    assert.deepEqual([parse(res.stdout).error.code, parse(res.stdout).approval], ["command_changed", remembered ? "trusted" : "dialog"]);
+    assert.equal(t.starts(), remembered ? 1 : 0);
+    assert.ok(!res.stdout.includes(CANARY));
+    const last = (await auditRecords(t.h))[0]!;
+    assert.deepEqual([last.result, last.errorCode, last.approval], ["failed", "command_changed", remembered ? "trusted" : "dialog"]);
+  }
+});
+
+test("D7: a trust removed while a run or apply dialog is open stays removed", async () => {
+  for (const command of ["run", "apply"] as const) {
+    const t = timedSetup("1h");
+    await t.go(["other"]);
+    const removed = t.h.trust!.destinations[0]!.key;
+    t.answer("1h", async () => {
+      assert.equal((await run(["trust", "remove", removed], t.h.deps)).exitCode, 0);
+    });
+    if (command === "run") await t.go();
+    else await run(["apply", "--only", "LOG_LEVEL"], t.h.deps);
+    const keys = t.h.trust!.destinations.map((d) => d.key);
+    assert.equal(keys.length, 1, command);
+    assert.notEqual(keys[0], removed);
+    assert.match(keys[0]!, command === "run" ? /^run:/ : /^vercel:personal$/);
+  }
+});
+
+test("D7: a trust that cannot be saved or read never blocks the approved run; it is one JSON line on stderr", async () => {
+  const t = timedSetup("1h");
+  t.h.deps.writeTrust = async () => {
+    throw new Error("disk full");
+  };
+  const argv = ["run", "--only", TIMED_ONLY, "--", t.tool, ...ARGS];
+  const line = 'zks: {"trustError":"could not remember the command; this run was still approved"}\n';
+  const unsaved = await runCaptured(argv, t.h.deps);
+  assert.deepEqual([unsaved.out.exitCode, unsaved.out.stdout, unsaved.stderr], [0, "", line]);
+  t.h.deps.readTrust = async () => {
+    throw new Error("EACCES");
+  };
+  const unread = await runCaptured(argv, t.h.deps);
+  assert.deepEqual([unread.out.exitCode, unread.out.stdout, unread.stderr], [0, "", line]);
+  assert.equal(t.h.human.dialogs.length, 2, "asked both times");
+  assert.equal(t.starts(), 2);
+});
+
+test("D1: a tampered trust.json remembers no command", async () => {
+  const t = timedSetup("15m");
+  await t.go();
+  t.h.trust!.destinations[0]!.expiresAt = "2099-01-01T00:00:00.000Z";
+  await t.go();
+  assert.equal(t.h.human.dialogs.length, 2);
+});
+
+test("D8: trust list describes the command without its arguments; trust remove ends it", async () => {
+  const t = timedSetup("1h");
+  await t.go();
+  const listed = await run(["trust", "list"], t.h.deps);
+  const [entry] = parse(listed.stdout).destinations;
+  assert.equal(entry.description, `command ${t.tool}, exact arguments, folder, values and files`);
+  assert.equal(entry.expired, false);
+  for (const arg of ["deploy.js", "conf.json"]) assert.ok(!listed.stdout.includes(arg));
+  assert.equal((await run(["trust", "remove", entry.key], t.h.deps)).exitCode, 0);
+  await t.go();
+  assert.equal(t.h.human.dialogs.length, 2);
+});
+
+test("D8: zks dev remembers its command too", async () => {
+  const t = timedSetup("1h");
+  for (let i = 0; i < 2; i++) assert.equal((await run(["dev", "--", t.tool, ...ARGS], t.h.deps)).exitCode, 0);
+  assert.deepEqual([t.h.human.dialogs.length, t.starts()], [1, 2]);
+  assert.deepEqual((await auditRecords(t.h)).map((r) => `${r.variableName}:${r.approval}`), ["SITE_URL:trusted", "SITE_URL:dialog"]);
+});
+
+test("D9: the MCP server never runs a remembered command", async () => {
+  const t = timedSetup("1h");
+  await t.go();
+  // The same machine as the MCP server sees it: the same trust.json, Keychain, folder and policy.
+  const config = join(t.h.dir, ".config", "zks");
+  mkdirSync(config, { recursive: true });
+  writeFileSync(join(config, "trust.json"), JSON.stringify(t.h.trust));
+  writeFileSync(join(t.h.dir, "zks.policy.json"), JSON.stringify(timedPolicy));
+  const deps = await buildMcpDeps({ home: t.h.dir, user: "tester", agentId: "mcp", cwd: t.h.dir }, t.h.deps.keychain);
+  deps.now = t.h.deps.now;
+  const reads = t.reads.length;
+  for (const argv of [["run", "--only", TIMED_ONLY], ["dev"]]) {
+    const res = await mcpRun(deps, [...argv, "--", t.tool, ...ARGS]);
+    assert.equal(res.exitCode, 3, res.stdout);
+    assert.deepEqual([parse(res.stdout).error.code, parse(res.stdout).approval], ["not_approved", "dialog"]);
+  }
+  assert.deepEqual([t.starts(), t.reads.length], [1, reads]);
+  // Outside the MCP server the same files do run it without a dialog.
+  deps.human = fakeHuman({ approve: false }).human;
+  assert.equal((await mcpRun(deps, ["run", "--only", TIMED_ONLY, "--", t.tool, ...ARGS])).exitCode, 0);
+});
+
+test("S4: a remembered run gets no standard input, so a remembered interpreter cannot be fed another program", async () => {
+  const { h, child, out } = setup({ decision: "1h" });
+  const inputs: unknown[] = [];
+  const spawnInherited = h.deps.spawnInherited;
+  h.deps.spawnInherited = (path, args, options) => {
+    inputs.push(options.noInput);
+    return spawnInherited(path, args, options);
+  };
+  const argv = ["run", "--only", "LOG_LEVEL", "--", child, out, "0"];
+  await run(argv, h.deps);
+  rmSync(out); // The command wrote a file it names; put the folder back as it was approved.
+  await run(argv, h.deps);
+  assert.equal(h.human.approvals.length, 1);
+  assert.deepEqual(inputs, [false, true], "the approved run keeps its input; the one without a dialog has none");
+});
+
+test("S4: noInput closes the child's standard input for real; without it the input is inherited", () => {
+  for (const [noInput, expected] of [
+    [true, ""],
+    [false, "echo fed"],
+  ] as const) {
+    const code =
+      `import { createSpawnInherited } from ${JSON.stringify(new URL("../src/platform/exec.ts", import.meta.url).href)};` +
+      `await createSpawnInherited({ home: "/", user: "t" })("/bin/cat", [], { cwd: "/", env: {}, noInput: ${noInput} }).exited;`;
+    assert.equal(spawnSync(process.execPath, ["--input-type=module", "-e", code], { input: "echo fed", encoding: "utf8" }).stdout, expected);
+  }
 });
