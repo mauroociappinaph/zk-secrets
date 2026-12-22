@@ -46,6 +46,23 @@ export interface RunDialogInput {
   rememberable: boolean;
 }
 
+export interface DeployDialogInput {
+  project: string;
+  projectId: string;
+  teamId: string;
+  commit: string;
+  /** First line of the commit message, already shortened and printable. */
+  subject: string;
+  branch: string;
+  domain: string;
+  dir: string;
+  variables: Array<{ name: string; secret: boolean; source: string }>;
+  commitVariable?: string;
+  healthUrl?: string;
+  /** The version that is live now; null when nothing was ever published. */
+  previous: string | null;
+}
+
 export interface ImportDialogInput {
   count: number;
   projects: string;
@@ -105,6 +122,7 @@ export interface Messages {
     newPlaces: Operation[];
   }): Dialog;
   run(input: RunDialogInput): Dialog;
+  deploy(input: DeployDialogInput): Dialog;
   revokeDatabaseCredentials(input: { name: string; engine: string; database: string; host: string }): Dialog;
   promptValue(name: string): Dialog;
   promptToken(account: string): Dialog;
@@ -424,6 +442,25 @@ const EN: Messages = {
       ],
     };
   },
+  deploy(i) {
+    return {
+      title: "zks: approve publishing to production",
+      lines: [
+        `zks wants to build project "${i.project}" and publish it at ${i.domain}, in production on Vercel (project ${i.projectId}, team ${i.teamId}).`,
+        `Commit: ${i.commit} (branch ${i.branch}), "${i.subject}"`,
+        `Folder: ${i.dir}`,
+        i.variables.length > 0 || i.commitVariable ? "Values the build will receive:" : "The build receives no values from zks.",
+        ...i.variables.map((v) => `- ${v.name} (${v.secret ? "secret" : "not secret"}); value: ${v.source}`),
+        ...(i.commitVariable ? [`- ${i.commitVariable} (not secret); value: the commit above`] : []),
+        i.previous ? `Live now at ${i.domain}: ${i.previous}.` : "There is no previous version in production: if the new one fails, there is nothing to put back.",
+        i.healthUrl
+          ? `Health check after publishing: ${i.healthUrl}. ${i.previous ? `If it fails, zks puts the previous version (${i.previous}) back.` : "If it fails, the new version stays live."}`
+          : "No health check: zks does not verify the site after publishing, so it puts nothing back.",
+        "",
+        `Risk: the build runs the code of this folder and its dependencies, which can read these values. Visitors keep the current version until the new one is uploaded and confirmed. zks asks every time. Approve only if you want to publish this commit now; otherwise choose "${EN.buttons.deny}".`,
+      ],
+    };
+  },
   revokeDatabaseCredentials({ name, engine, database, host }) {
     return {
       title: "zks: approve removing database logins",
@@ -605,6 +642,25 @@ const ES: Messages = {
         ...variables.map((v) => `- ${v.name} (${v.secret ? "secreto" : "no secreto"}); valor: ${v.source}`),
         "",
         `Riesgo: el comando, y todo programa que inicie, puede leer estos valores. ${rememberable ? `"${ES.buttons.remember}" deja de preguntar, por el tiempo elegido, solo por este comando exacto: mismo programa, argumentos, carpeta, valores y archivos dados como argumentos. Otros archivos que use pueden cambiar sin preguntar.` : "zks pregunta cada vez."} Aprobar solo si se reconoce el comando; si no, elegir "${ES.buttons.deny}".`,
+      ],
+    };
+  },
+  deploy(i) {
+    return {
+      title: "zks: aprobar publicar en producción",
+      lines: [
+        `zks quiere construir el proyecto "${i.project}" y publicarlo en ${i.domain}, en producción en Vercel (proyecto ${i.projectId}, equipo ${i.teamId}).`,
+        `Commit: ${i.commit} (rama ${i.branch}), "${i.subject}"`,
+        `Carpeta: ${i.dir}`,
+        i.variables.length > 0 || i.commitVariable ? "Valores que recibirá la construcción:" : "La construcción no recibe valores de zks.",
+        ...i.variables.map((v) => `- ${v.name} (${v.secret ? "secreto" : "no secreto"}); valor: ${v.source}`),
+        ...(i.commitVariable ? [`- ${i.commitVariable} (no secreto); valor: el commit de arriba`] : []),
+        i.previous ? `Publicada ahora en ${i.domain}: ${i.previous}.` : "En producción no hay versión anterior: si la nueva falla, no hay nada que volver a poner.",
+        i.healthUrl
+          ? `Comprobación después de publicar: ${i.healthUrl}. ${i.previous ? `Si falla, zks vuelve a poner la versión anterior (${i.previous}).` : "Si falla, la versión nueva sigue publicada."}`
+          : "Sin comprobación: zks no verifica el sitio después de publicar, así que no vuelve a poner nada.",
+        "",
+        `Riesgo: la construcción ejecuta el código de esta carpeta y sus dependencias, que pueden leer estos valores. Los visitantes siguen viendo la versión actual hasta que la nueva esté subida y confirmada. zks pregunta cada vez. Aprobar solo si se quiere publicar este commit ahora; si no, elegir "${ES.buttons.deny}".`,
       ],
     };
   },

@@ -24,13 +24,15 @@ export interface AuditEntryInput {
    * (never the username).
    * "database" for `zks db-credential sweep`, whose target is "<engine>:<database>@<host>", variableName the policy
    * variable and environment "all" or "expired", providerVersion "user=<generated zks user>" (never a password or URL).
+   * "vercel" with action "deploy" for `zks deploy`: target is the project id, variableName "" and providerVersion
+   * "commit=<sha> deployment=<id> live=<id|unknown>", as far as the deploy got.
    */
   provider: Provider | "keychain" | "run" | "capture" | "audit" | "database";
   target: string;
   environment: string;
   variableName: string;
-  /** "rotate": a write made by `zks rotate`; "run": a value injected into a `zks run` command; "revoke": a database user dropped by `zks db-credential sweep`. */
-  action: "set" | "rotate" | "capture" | "run" | "import" | "restore" | "revoke";
+  /** "rotate": a write made by `zks rotate`; "run": a value injected into a `zks run` command; "revoke": a database user dropped by `zks db-credential sweep`; "deploy": one `zks deploy`. */
+  action: "set" | "rotate" | "capture" | "run" | "import" | "restore" | "revoke" | "deploy";
   sensitive: boolean;
   sourceKind: SourceKind | CaptureSourceKind;
   result: AuditResult;

@@ -32,10 +32,16 @@ E8 One deploy at a time per folder (exclusive lock). The build output and the en
 E9 Audit: action `deploy`, one record per outcome with the commit and deployment id; a denial is audited. CLI output goes to stderr through the redactor, stdout is one JSON result. MCP never deploys.
 E10 Out of scope, documented: installing dependencies, building workspace packages, API and database deploys and their compatibility checks. The project runs those first, without secrets.
 
+E11 (corrects E1, E6, E7) What visitors get is read from the domain, not from the project. `deploy.domain` is a required bare hostname, checked to be a verified domain of that project. "Live", `previous`, the confirmation of a promotion and of a restore all mean: the deployment id the Vercel alias of that domain points to. No other API field decides it. A domain with no deployment yet means there is no previous version. The dialog shows the domain.
+E12 Unconfirmed promotion. When the live version stays unknown after the promotion was requested, `healthUrl` is still probed: healthy leaves it and reports `promote_failed` with live unknown; unhealthy asks for the restore of `previous`, once. Exit 1 in every case. No restore is asked while another promotion or rollback, not ours, is pending or done: `health_failed` names it.
+E13 Output check, more: a linked folder inside `static` must stay inside `static`, else refused; values `vercel pull` wrote are searched in `static` too (16 characters or more, except names with a public prefix, system names such as VERCEL_*, and plain http(s) URLs without credentials); secrets are also searched HTML-escaped and with \u00XX escapes. The check stops on a signal and has a time limit.
+E14 Progress: one stderr line when each step starts and one per minute while it runs, never a value.
+E15 Honest docs: never run against real Vercel by the authors, first use on a throwaway project; code of the build that leaves its process group survives it and, like any program of the same user, could read the token file or the Keychain item.
+
 ## Tasks
 - [x] T1 S1 S2 S4 D1-D10: timed approval of an exact run command. Risk: item 2. Route: worker, then verify and native review. Commit: c650b7b, 166376b and the hardening commit after it
-- [ ] T2 release 3.5.0. Commit:
-- [ ] T3 S3 S4: `zks deploy`. E1-E10. Risk: items 2 and 5. Commit:
+- [x] T2 release 3.5.0. Commit: tag v3.5.0
+- [x] T3 S3 S4: `zks deploy`. E1-E10. Risk: items 2 and 5. Commit:
 - [ ] T4 release 3.6.0. Commit:
 
 ## Log
@@ -45,4 +51,8 @@ L3 (evidence): vercel 48.12.1 has no VERCEL_TOKEN support and reads the token fr
 L4 (user, verbatim): "El permiso --admin es para todas las versiones." Used only with green CI.
 L5 (user, verbatim): "ok hace hasta la 3.10.0 y ⭐ Chequeo de compatibilidad entre API y web antes de publicar." Scope and order: Queue in RELEASE_POLICY.md. 3.7.0 to 3.10.0 get their own feature document when they start.
 L6 (decision): the worker left standard input open as a documented risk of a remembered command; closed instead (D11).
+L7 (user, verbatim): "Hace hasta la la 3.6.0 una vez que est etodo en main e instalada en la mac no sigas con el resto". Stop after 3.6.0; 3.7.0 to 3.10.0 stay queued.
 L8 (evidence): the native review found folders and pipes unpinned (fixed, approved). The verifier ran other code in a remembered command through `node deploy` -> deploy.js and a planted `node_modules/.bin` interpreter (both closed), and by racing a file swap against the start (131 of 300 tries; not closable from zks, now stated in README and architecture; needs a hostile program running as the same user).
+L9 (decision): restore uses Vercel's rollback endpoint, because a deployment promoted before cannot be promoted again. Secrets under 8 characters are refused for the build. Not run against real Vercel: it stays off until a policy has a `deploy` object, and the first real use must be a throwaway project.
+L10 (evidence): native review approved with 11 advisories; the verifier blocked on missing docs and on `targets.production` having no documented meaning. Decision: E11-E15, in the same version.
+L11 (evidence): second review approved, 7 advisories; second verification found one blocker (success reported when someone else publishes during the health check). Fixed: the domain is read again after the health check. Advisories fixed in the same commit: file links out of static, readable build output, bounded retry before a restore.

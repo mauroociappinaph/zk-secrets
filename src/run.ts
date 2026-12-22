@@ -57,6 +57,7 @@ import { bashCompletion, zshCompletion, fishCompletion } from "./completions/ind
 import { SourceError, clearClipboard, createResolver, readCa } from "./sources/resolve.ts";
 import { sweepDbCredentials } from "./sources/db-credential.ts";
 import { CAPTURE_PROFILE, capture } from "./services/capture-service.ts";
+import { deploy } from "./services/deploy-service.ts";
 
 import {
   EXIT_OK,
@@ -166,6 +167,7 @@ const COMMAND_FLAGS: Record<string, string[]> = {
   rotate: ["--policy", "--target", "--check", "--env", "--group"],
   run: ["--policy", "--only", "--agent"],
   dev: ["--policy"],
+  deploy: ["--policy", "--agent"],
   check: ["--policy", "--project"],
   inventory: ["--policy", "--project", "--older-than", "--env", "--group"],
   where: ["--policy"],
@@ -219,7 +221,7 @@ const SUBCOMMANDS: Record<string, string[]> = {
   capture: ["read", "fill", "login", "recipes", "clipboard", "file"],
   "db-credential": ["sweep"],
 };
-const COMMANDS = ["init", "validate", "plan", "apply", "rotate", "run", "dev", "check", "inventory", "where", "doctor", "completions", "mcp", ...Object.keys(SUBCOMMANDS)];
+const COMMANDS = ["init", "validate", "plan", "apply", "rotate", "run", "dev", "deploy", "check", "inventory", "where", "doctor", "completions", "mcp", ...Object.keys(SUBCOMMANDS)];
 
 interface ParsedArgs {
   positionals: string[];
@@ -270,6 +272,7 @@ function positionalLimit(command: string, sub: string | undefined): number | und
     case "doctor":
     case "run":
     case "dev":
+    case "deploy":
     case "check":
       return 1;
     case "rotate":
@@ -467,6 +470,8 @@ async function dispatch(argv: string[], deps: Deps, redactor: Redactor): Promise
       return runCommand(deps, runArgv, flags, redactor);
     case "dev":
       return devCommand(deps, runArgv, flags, redactor);
+    case "deploy":
+      return deploy(deps, await loadPolicy(deps, flags.get("--policy")), flags.get("--agent") ?? deps.agentId, redactor);
     case "check":
       return checkCommand(deps, flags, redactor);
     case "inventory":

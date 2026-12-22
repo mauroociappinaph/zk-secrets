@@ -166,6 +166,25 @@ export interface VariableSpec {
   group?: string;
 }
 
+/** What `zks deploy` publishes and where. */
+export interface DeployConfig {
+  provider: "vercel";
+  teamId: string;
+  projectId: string;
+  /** The commit must be contained in origin/<branch>. */
+  branch: string;
+  /** Production domain of the project; the deployment its Vercel alias points to is what is live. */
+  domain: string;
+  /** Exact version of the Vercel CLI. */
+  cli: string;
+  /** Policy variables the build receives as environment variables. */
+  variables: string[];
+  /** Environment variable of the build that receives the commit SHA. */
+  commitVariable?: string;
+  /** https address that must answer 2xx after publishing. */
+  healthUrl?: string;
+}
+
 export interface Policy {
   version: 1;
   project: string;
@@ -173,6 +192,7 @@ export interface Policy {
   variables: Record<string, VariableSpec>;
   /** Optional grouping of targets by environment name (e.g., dev, staging, prod). */
   environments?: Record<string, { targets: string[] }>;
+  deploy?: DeployConfig;
 }
 
 /** One variable written to one target. */

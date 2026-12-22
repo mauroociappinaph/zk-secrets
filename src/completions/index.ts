@@ -5,7 +5,7 @@ _zks() {
   COMPREPLY=()
   cur="\${COMP_WORDS[COMP_CWORD]}"
   prev="\${COMP_WORDS[COMP_CWORD-1]}"
-  opts="init validate plan apply rotate run inventory where auth audit config trust capture db-credential doctor completions help"
+  opts="init validate plan apply rotate run deploy inventory where auth audit config trust capture db-credential doctor completions help"
   case "\${COMP_WORDS[1]}" in
     init) opts="--policy --project --detect" ;;
     validate) opts="--policy" ;;
@@ -13,6 +13,7 @@ _zks() {
     apply) opts="--policy --only --target --agent" ;;
     rotate) opts="--target --check --policy" ;;
     run) opts="--policy --only --agent" ;;
+    deploy) opts="--policy --agent" ;;
     inventory) opts="--policy --project --older-than" ;;
     where) opts="--policy" ;;
     auth) opts="status set delete" ;;
@@ -44,6 +45,7 @@ _zks() {
     'apply:Write values to providers'
     'rotate:Write a new value'
     'run:Run a command with secrets as env'
+    'deploy:Publish the current commit on Vercel'
     'inventory:Show variable inventory'
     'where:Find files naming a variable'
     'auth:Manage provider tokens'
@@ -65,11 +67,12 @@ compdef _zks zks
 export function fishCompletion(): string {
   return `# zks fish completion
 complete -c zks -f
-complete -c zks -n '__fish_use_subcommand' -a 'init validate plan apply rotate run inventory where auth audit config trust capture db-credential doctor completions help'
+complete -c zks -n '__fish_use_subcommand' -a 'init validate plan apply rotate run deploy inventory where auth audit config trust capture db-credential doctor completions help'
 complete -c zks -n '__fish_seen_subcommand_from init' -l policy -l project -l detect
 complete -c zks -n '__fish_seen_subcommand_from validate' -l policy
 complete -c zks -n '__fish_seen_subcommand_from plan' -l policy -l only -l target
 complete -c zks -n '__fish_seen_subcommand_from apply' -l policy -l only -l target -l agent
+complete -c zks -n '__fish_seen_subcommand_from deploy' -l policy -l agent
 complete -c zks -n '__fish_seen_subcommand_from db-credential' -a 'sweep' -l all -l policy
 complete -c zks -n '__fish_seen_subcommand_from completions' -a 'bash zsh fish'
 `;

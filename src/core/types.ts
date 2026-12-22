@@ -80,6 +80,12 @@ export interface Deps {
   mcpStdio?: (identity: { home: string; user: string; agentId: string }) => Promise<number>;
   /** `zks where`: most files read (default WHERE_MAX_FILES); tests lower it. */
   whereMaxFiles?: number;
+  /** `zks deploy`: absolute path of git or vercel; default a lookup on the fixed system PATH. */
+  findTool?: (name: "git" | "vercel") => string | null;
+  /** `zks deploy`: milliseconds between two reads while it waits; tests lower it. */
+  deployWaitMs?: number;
+  /** `zks deploy`: longest time of the check of the build output (default CHECK_MS); tests lower it. */
+  deployCheckMs?: number;
 }
 
 export interface RunOutput {
