@@ -7,6 +7,18 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+- **Approve a place for a limited time.** The third button of the apply dialog is now "Remember..." ("Recordar..."). It opens a list: 15 minutes (preselected), 1 hour, 8 hours or Always. When the time ends, zks asks again.
+- `apply` reports `trustedUntil`, and `zks trust list` shows `expiresAt` and `expired` for timed entries.
+
+### Changed
+- "Always approve here" is now "Remember..." > "Always": one more click. Places already trusted stay trusted.
+- When no place is new (a rotation or a clipboard read to remembered places), the dialog offers only Deny and Approve: there is nothing to remember.
+- The `audit restore` dialog says "remembered places", since they may be timed.
+
+### Security
+- The end time is inside the HMAC-signed trust entry: changing, removing or corrupting it makes zks trust nothing. Rotations, `zks run` and clipboard reads still ask every time.
+
 ## [3.3.0] - 2026-12-20
 
 ### Changed

@@ -111,7 +111,7 @@ test("S5: the approval dialog shows the real destination of every write", async 
     "- STRIPE_SECRET_KEY (secret) -> Railway project p1 (environment e1, service s1); value: from the Keychain hismia/stripe [NEW place]",
     "- STRIPE_SECRET_KEY (secret) -> Supabase project abcdefghijklmnopqrst; value: from the Keychain hismia/stripe [NEW place]",
     "",
-    '"Always approve here" saves now and stops asking, in every project, for: each place marked NEW as a whole (Vercel team, AWS profile + role + region, GitHub owner, Railway project, Supabase project). Rotations and clipboard reads still ask. Undo: zks trust list, then zks trust remove <key>.',
+    '"Remember..." saves now and stops asking, for a time you choose, in every project: each place marked NEW as a whole (Vercel team, AWS profile + role + region, GitHub owner, Railway project, Supabase project). Rotations and clipboard reads still ask. Undo: zks trust list, then zks trust remove <key>.',
   ]);
 });
 

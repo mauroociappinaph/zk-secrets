@@ -77,7 +77,7 @@ for (const lang of ["en", "es"] as Lang[]) {
     assert.equal(scripts.length, 3);
     const buttons = messagesFor(lang).buttons;
     assert.ok(scripts[0]!.includes(`buttons {"${buttons.deny}", "${buttons.approve}"} default button "${buttons.deny}" cancel button "${buttons.deny}"`));
-    assert.ok(scripts[1]!.includes(`buttons {"${buttons.deny}", "${buttons.approveOnce}", "${buttons.approveAlways}"}`));
+    assert.ok(scripts[1]!.includes(`buttons {"${buttons.deny}", "${buttons.approveOnce}", "${buttons.remember}"}`));
     assert.ok(scripts[2]!.includes(`buttons {"${buttons.cancel}", "${buttons.save}"} default button "${buttons.save}" cancel button "${buttons.cancel}"`));
     for (const script of scripts.slice(0, 2)) {
       assert.ok(script.includes('say \\"hi\\" \\\\ ¿Año? ñ\nlínea dos: ¡aquí!'), script);
@@ -86,12 +86,27 @@ for (const lang of ["en", "es"] as Lang[]) {
       assert.ok(script.includes("giving up after 180"));
     }
     assert.ok(scripts[1]!.includes(`if b is "${buttons.approveOnce}" then return "once"`));
-    assert.ok(scripts[1]!.includes(`if b is "${buttons.approveAlways}" then return "always"`));
+    assert.ok(scripts[1]!.includes(`if b is "${buttons.remember}" then return "remember"`));
     assert.ok(scripts[2]!.includes("giving up after 300"));
     for (const script of scripts) {
       const result = compiles(script);
       if (result) assert.ok(result.ok, `${lang}: ${result.stderr}\n${script}`);
     }
+  });
+}
+
+for (const [lang, labels] of [
+  ["en", ["15 minutes", "1 hour", "8 hours", "Always"]],
+  ["es", ["15 minutos", "1 hora", "8 horas", "Siempre"]],
+] as const) {
+  test(`${lang}: the list Remember... opens compiles and maps each label to its token`, async () => {
+    const scripts: string[] = [];
+    const exec = fakeExec((call) => ({ stdout: Buffer.from(scripts.push(call.input) === 1 ? "remember\n" : "deny\n") }));
+    await createMacDialogs(exec.exec, "darwin", lang).approveWithTrust('título "x"', ["a"]);
+    const list = scripts[1]!;
+    for (const [i, token] of ["15m", "1h", "8h", "always"].entries()) assert.ok(list.includes(`if c is "${labels[i]}" then return "${token}"`), list);
+    const result = compiles(list);
+    if (result) assert.ok(result.ok, `${result.stderr}\n${list}`);
   });
 }
 
@@ -104,8 +119,7 @@ test("a dialog answers by its token; a label, a timeout or any failure is a deni
       assert.equal(await createMacDialogs(answer(stdout), "darwin", lang).approve("t", ["a"]), false, stdout);
     }
     assert.equal(await createMacDialogs(answer("once\n"), "darwin", lang).approveWithTrust("t", ["a"]), "once");
-    assert.equal(await createMacDialogs(answer("always\n"), "darwin", lang).approveWithTrust("t", ["a"]), "always");
-    for (const stdout of [`${buttons.approveAlways}\n`, "approve\n", "timeout\n", ""]) {
+    for (const stdout of [`${buttons.remember}\n`, "always\n", "approve\n", "timeout\n", ""]) {
       assert.equal(await createMacDialogs(answer(stdout), "darwin", lang).approveWithTrust("t", ["a"]), "deny", stdout);
     }
   }

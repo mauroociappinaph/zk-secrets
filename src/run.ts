@@ -17,7 +17,7 @@ import { zksPaths } from "./platform/paths.ts";
 import { ZKS_KEYCHAIN_SERVICE } from "./platform/keychain.ts";
 import type { PermissionFix } from "./platform/permissions.ts";
 import { describeDestination, describeEffect, summarizeEffects } from "./policy/describe.ts";
-import { describeTrustKey, loadTrust, saveTrust, trustKeyOf, type TrustFile, type TrustIo } from "./policy/trust.ts";
+import { describeTrustKey, isTrustActive, loadTrust, saveTrust, TRUST_DURATIONS_MS, trustKeyOf, type TrustFile, type TrustIo } from "./policy/trust.ts";
 import {
   PROJECT_NAME,
   PolicyError,
@@ -367,7 +367,7 @@ async function approvalDialog(
     })),
     rotate,
     clipboard,
-    // One operation per new place: the note under the writes says what "Always approve here" trusts for each.
+    // One operation per new place: the note under the writes says what "Remember..." trusts for each.
     newPlaces: [...new Map(ops.filter((op) => newKeys.has(trustKeyOf(op))).map((op) => [trustKeyOf(op), op])).values()],
   });
 }
@@ -501,7 +501,7 @@ function notFixable(fix: PermissionFix, report: Record<string, unknown>): NotFix
     if (status === "changed") out.push({ check: `tools.pins.${tool}`, status, command: reinstall });
   }
   if (field(report, "trust") === "invalid") {
-    out.push({ check: "trust", status: "invalid", command: "zks trust list, then choose \"Always approve here\" in the next apply to sign trust.json again" });
+    out.push({ check: "trust", status: "invalid", command: "zks trust list, then choose \"Remember...\" in the next apply to sign trust.json again" });
   }
   if (field(field(report, "audit"), "ok") === false) out.push({ check: "audit", status: "broken", command: "zks audit verify" });
   const tokens = field(report, "tokens");
@@ -1440,7 +1440,10 @@ async function writeOperations(
   }
 
   const trustState = await loadTrust(trustIo(deps));
-  const trustedKeys = new Set(trustState.destinations.map((d) => d.key));
+  // A timed trust that ran out counts as not trusted: its place is NEW again.
+  const nowMs = deps.now().getTime();
+  const activeTrust = trustState.destinations.filter((d) => isTrustActive(d, nowMs));
+  const trustedKeys = new Set(activeTrust.map((d) => d.key));
   const newKeys = [...new Set(ops.map(trustKeyOf))].filter((key) => !trustedKeys.has(key));
   // A value read from the clipboard (directly or through a template/public key) always asks:
   // trust never lets clipboard content reach a destination without the human seeing it.
@@ -1469,7 +1472,15 @@ async function writeOperations(
     const record = (op: Operation, result: OperationResult["result"], extra: { version?: string; errorCode?: string }) =>
       appendOperation(deps, store, ctx, op, result, extra, approval);
 
-    const decision = dialog === null ? "once" : await deps.human.approveWithTrust(dialog.title, dialog.lines);
+    // With no new place there is nothing to remember: only Deny / Approve.
+    const decision =
+      dialog === null
+        ? "once"
+        : newKeys.length > 0
+          ? await deps.human.approveWithTrust(dialog.title, dialog.lines)
+          : (await deps.human.approve(dialog.title, dialog.lines))
+            ? "once"
+            : "deny";
     if (decision === "deny") {
       for (const op of ops) {
         const entry = record(op, "denied", { errorCode: "not_approved" });
@@ -1480,12 +1491,15 @@ async function writeOperations(
       return json(EXIT_DENIED, { ok: false, project: policy.project, ...extra, approval, results, mirror, ...trustReport, ...anchorError });
     }
 
-    let trustChange: { trusted?: string[]; trustError?: string } = {};
-    if (decision === "always") {
-      const addedAt = deps.now().toISOString();
+    let trustChange: { trusted?: string[]; trustedUntil?: string; trustError?: string } = {};
+    if (decision !== "once") {
+      const added = deps.now();
+      const addedAt = added.toISOString();
+      const until = decision === "always" ? {} : { expiresAt: new Date(added.getTime() + TRUST_DURATIONS_MS[decision]).toISOString() };
       try {
-        await saveTrust(trustIo(deps), [...trustState.destinations, ...newKeys.map((key) => ({ key, addedAt, addedBy: agent }))]);
-        trustChange = { trusted: newKeys };
+        // Expired entries are dropped here, so a place trusted again never has two entries.
+        await saveTrust(trustIo(deps), [...activeTrust, ...newKeys.map((key) => ({ key, addedAt, addedBy: agent, ...until }))]);
+        trustChange = { trusted: newKeys, ...(until.expiresAt ? { trustedUntil: until.expiresAt } : {}) };
       } catch {
         trustChange = { trustError: "could not save the trusted destinations; this apply was still approved" };
       }
@@ -2071,6 +2085,8 @@ async function audit(deps: Deps, sub: string | undefined, flags: Map<string, str
           } catch {
             compareFailed = true;
           }
+          // A timed trust that already ran out grants nothing, so it is not announced.
+          const places = trustState.destinations.filter((d) => isTrustActive(d, deps.now().getTime()));
           const restoreMessages = (await resolveMessages(deps.lang));
           const dialog = restoreMessages.restoreAudit({
             divergenceAt,
@@ -2078,9 +2094,9 @@ async function audit(deps: Deps, sub: string | undefined, flags: Map<string, str
             backupOlder: backupHead.count < current.count,
             backupRecords: backupHead.count,
             currentRecords: current.count,
-            places: trustState.destinations.slice(0, 15).map((d) => shownText(d.key, 80)),
-            morePlaces: Math.max(0, trustState.destinations.length - 15),
-            placesCount: trustState.destinations.length,
+            places: places.slice(0, 15).map((d) => shownText(d.key, 80)),
+            morePlaces: Math.max(0, places.length - 15),
+            placesCount: places.length,
           });
           if (!(await deps.human.approve(dialog.title, dialog.lines))) {
             return json(EXIT_DENIED, { ok: false, error: { code: "not_approved", message: "restore not approved" } });
@@ -2194,7 +2210,11 @@ async function trust(deps: Deps, sub: string | undefined, key: string | undefine
       return json(EXIT_OK, {
         ok: true,
         valid: state.valid,
-        destinations: state.destinations.map((d) => ({ ...d, description: describeTrustKey(d.key) })),
+        destinations: state.destinations.map((d) => ({
+          ...d,
+          ...(d.expiresAt === undefined ? {} : { expired: !isTrustActive(d, deps.now().getTime()) }),
+          description: describeTrustKey(d.key),
+        })),
       });
     }
     case "remove": {

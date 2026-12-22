@@ -75,7 +75,7 @@ for (const lang of LANGS) {
       check(h, lang, 1);
       const dialog = h.human.dialogs[0]!;
       assert.equal(dialog.kind, "approveWithTrust");
-      assert.match(dialog.lines.join("\n"), lang === "es" ? /Aprobar siempre aquí/ : /Always approve here/);
+      assert.match(dialog.lines.join("\n"), lang === "es" ? /Recordar\.\.\./ : /Remember\.\.\./);
       assert.match(dialog.lines.join("\n"), /zks trust remove/);
     }
   });
@@ -179,8 +179,8 @@ for (const lang of LANGS) {
 
 test("Spanish dialogs ask with Spanish buttons, English ones with English buttons", async () => {
   for (const [lang, labels] of [
-    ["es", ["Rechazar", "Aprobar solo esta vez", "Aprobar siempre aquí"]],
-    ["en", ["Deny", "Approve this time", "Always approve here"]],
+    ["es", ["Rechazar", "Aprobar solo esta vez", "Recordar..."]],
+    ["en", ["Deny", "Approve this time", "Remember..."]],
   ] as const) {
     const f = fakeExec(() => ({ stdout: Buffer.from("deny\n") }));
     await createMacDialogs(f.exec, "darwin", lang).approveWithTrust("t", ["a"]);
@@ -191,7 +191,7 @@ test("Spanish dialogs ask with Spanish buttons, English ones with English button
   assert.deepEqual([text.buttons.deny, text.buttons.approve], ["Rechazar", "Aprobar"]);
 });
 
-// "Always approve here" says precisely what it trusts, per kind of place (the scope of the trust key).
+// "Remember..." says precisely what it trusts, per kind of place (the scope of the trust key).
 const SCOPES: Array<[name: string, target: Record<string, unknown>, en: string, es: string]> = [
   ["vercel team", { provider: "vercel", projectId: "prj_1", teamId: "team_1", environments: ["production"] }, "Vercel team team_1 (all its projects)", "el equipo team_1 de Vercel (todos sus proyectos)"],
   ["vercel personal", { provider: "vercel", projectId: "prj_1", environments: ["production"] }, "your personal Vercel account (all its projects)", "su cuenta personal de Vercel (todos sus proyectos)"],
@@ -213,7 +213,7 @@ const SCOPES: Array<[name: string, target: Record<string, unknown>, en: string, 
 ];
 
 for (const lang of LANGS) {
-  test(`${lang}: the "Always approve here" note names what is trusted for each kind of place`, async () => {
+  test(`${lang}: the "Remember..." note names what is trusted for each kind of place`, async () => {
     for (const [name, target, en, es] of SCOPES) {
       const policy = {
         version: 1,
@@ -254,4 +254,22 @@ test("the Spanish restore and import dialogs call the log the history and a reco
     assert.match(text, /historial de auditoría/);
   }
   assert.match(dialogs[1]!.lines.join("\n"), /desde la entrada 2/);
+});
+
+test("the Remember... note keeps naming each place of an ordinary two-place apply, in both languages", async () => {
+  for (const lang of LANGS) {
+    const policy = {
+      version: 1,
+      project: "p",
+      targets: {
+        v: { provider: "vercel", projectId: "prj_1", teamId: "team_abc123", environments: ["production"] },
+        a: { provider: "aws-ssm", region: "us-east-1", prefix: "/a/", profile: "prod", roleArn: "arn:aws:iam::123456789012:role/zks-deploy" },
+      },
+      variables: { K: { sensitive: true, source: { kind: "keychain", ...keychain }, targets: ["v", "a"] } },
+    };
+    const h = harness({ policy, approve: false, lang, keychain: { "app/key": CANARY } });
+    await run(["apply"], h.deps);
+    const note = h.human.dialogs[0]!.lines.at(-1)!;
+    assert.ok(note.includes("team_abc123") && note.includes("zks-deploy@123456789012"), note);
+  }
 });
