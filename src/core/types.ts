@@ -7,7 +7,7 @@ import type { FileIo } from "../platform/files.ts";
 import type { Keychain } from "../platform/keychain.ts";
 import type { PermissionFix } from "../platform/permissions.ts";
 import type { ToolPaths } from "../platform/tools.ts";
-import type { TrustFile } from "../policy/trust.ts";
+import type { TrustStore } from "../policy/trust.ts";
 import type { Provider } from "../policy/types.ts";
 import type { TokenBucketRateLimiter } from "../rate-limit/rate-limiter.ts";
 import type { AwsClientFactory, Sink } from "../sinks/types.ts";
@@ -64,8 +64,10 @@ export interface Deps {
   readConfig(): Promise<ZksConfig>;
   writeConfig(config: ZksConfig): Promise<void>;
   /** ~/.config/zks/trust.json as stored, or null when it does not exist; verified by policy/trust.ts. */
-  readTrust(): Promise<TrustFile | null>;
-  writeTrust(file: TrustFile): Promise<void>;
+  readTrust: TrustStore["readTrust"];
+  /** Replaces it atomically, mode 600; only while lockTrust() is held. */
+  writeTrust: TrustStore["writeTrust"];
+  lockTrust: TrustStore["lockTrust"];
   doctor(): Promise<Record<string, unknown>>;
   /** `zks doctor --fix`: directory and file modes of ~/.config/zks and ~/.local/state/zks only. */
   fixPermissions(): Promise<PermissionFix>;

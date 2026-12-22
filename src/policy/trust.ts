@@ -1,8 +1,9 @@
-import { createHmac, randomBytes as nodeRandomBytes, timingSafeEqual } from "node:crypto";
+import { createHash, createHmac, randomBytes as nodeRandomBytes, timingSafeEqual } from "node:crypto";
 import { canonicalJson } from "../audit/store.ts";
 import { ZKS_KEYCHAIN_SERVICE, type Keychain } from "../platform/keychain.ts";
 import { SecretBuffer } from "../secret/secret-buffer.ts";
-import type { Operation } from "./types.ts";
+import type { Operation, Policy } from "./types.ts";
+import { valueSpecs } from "./validate.ts";
 
 /** Keychain account (service "zks") holding the HMAC key that signs trust.json. */
 export const TRUST_HMAC_ACCOUNT = "trust-hmac";
@@ -18,24 +19,44 @@ export const REMEMBER_CHOICES = {
 } as const satisfies Record<string, readonly (TrustDuration | "always")[]>;
 export type RememberKind = keyof typeof REMEMBER_CHOICES;
 
+/** One value a remembered approval covers. */
+export interface TrustedValue {
+  name: string;
+  /** valueDigest() of the approved variable. */
+  digest: string;
+}
+
 export interface TrustedDestination {
   key: string;
   addedAt: string;
   addedBy: string;
   /** ISO time the trust ends at; absent for "always". Signed with the rest of the entry. */
   expiresAt?: string;
+  /** The values that may go to the place; absent for a command, and for a place saved before 3.6.1, which covers none. */
+  values?: TrustedValue[];
 }
 
 /** An entry with no expiry is trusted always; one with an expiry only before it. */
 export const isTrustActive = (d: TrustedDestination, nowMs: number): boolean =>
   d.expiresAt === undefined || Date.parse(d.expiresAt) > nowMs;
 
-/** A copy with its keys sorted; expiresAt only when set, so files written before it existed still verify. */
+/**
+ * Digest of one exact approved value: the variable's name, `sensitive`, literal or source, and the same of every
+ * variable it is derived from. A source that names a file of the project also covers the project's folder.
+ */
+export function valueDigest(policy: Policy, name: string, cwd: string): string {
+  const variables = valueSpecs(policy, [name]);
+  const readsFile = variables.some(([, , source]) => source?.kind === "dotenv" || (source?.kind === "db-credential" && source.ca !== undefined));
+  return createHash("sha256").update(canonicalJson({ folder: readsFile ? cwd : null, variables })).digest("hex");
+}
+
+/** A copy with its keys sorted; expiresAt and values only when set, so files written before they existed still verify. */
 const entry = (d: TrustedDestination): TrustedDestination => ({
   addedAt: d.addedAt,
   addedBy: d.addedBy,
   ...(d.expiresAt === undefined ? {} : { expiresAt: d.expiresAt }),
   key: d.key,
+  ...(d.values === undefined ? {} : { values: d.values.map(({ digest, name }) => ({ digest, name })) }),
 });
 
 /** ~/.config/zks/trust.json: destinations whose writes, and exact commands whose runs, skip the approval dialog. */
@@ -58,6 +79,11 @@ export interface TrustIo {
   readTrust(): Promise<TrustFile | null>;
   writeTrust(file: TrustFile): Promise<void>;
   randomBytes?: (size: number) => Buffer;
+}
+
+export interface TrustStore extends TrustIo {
+  /** Takes the one lock every change of trust.json holds and returns its release; throws when it is not free in 5 s. */
+  lockTrust(): () => void;
 }
 
 /**
@@ -138,6 +164,9 @@ export function describeTrustKey(key: string): string {
   }
 }
 
+/** A place saved before 3.6.1 says nothing about which values were approved there, so it covers none. */
+export const coversNothing = (d: TrustedDestination): boolean => d.values === undefined && commandOfTrustKey(d.key) === null;
+
 /** canonicalJson sorts the top-level keys; each entry is built with its keys already sorted. */
 function signedText(destinations: TrustedDestination[]): string {
   return canonicalJson({
@@ -150,12 +179,16 @@ function sign(key: SecretBuffer, destinations: TrustedDestination[]): string {
   return createHmac("sha256", key.reveal()).update(signedText(destinations)).digest("hex");
 }
 
+const isValue = (v: unknown): v is TrustedValue =>
+  typeof v === "object" && v !== null && typeof (v as TrustedValue).name === "string" && /^[0-9a-f]{64}$/.test(String((v as TrustedValue).digest));
+
 const isDestination = (d: unknown): d is TrustedDestination =>
   typeof d === "object" &&
   d !== null &&
   typeof (d as TrustedDestination).key === "string" &&
   typeof (d as TrustedDestination).addedAt === "string" &&
   typeof (d as TrustedDestination).addedBy === "string" &&
+  ((d as TrustedDestination).values === undefined || (Array.isArray((d as TrustedDestination).values) && (d as TrustedDestination).values!.every(isValue))) &&
   ((d as TrustedDestination).expiresAt === undefined ||
     (typeof (d as TrustedDestination).expiresAt === "string" && Number.isFinite(Date.parse((d as TrustedDestination).expiresAt as string))));
 
@@ -179,7 +212,8 @@ export async function loadTrust(io: TrustIo): Promise<TrustState> {
   }
   return {
     valid: true,
-    destinations: f.destinations.map((d) => ({ key: d.key, addedAt: d.addedAt, addedBy: d.addedBy, ...(d.expiresAt === undefined ? {} : { expiresAt: d.expiresAt }) })),
+    // Only the signed fields.
+    destinations: f.destinations.map(entry),
   };
 }
 
@@ -196,5 +230,15 @@ export async function saveTrust(io: TrustIo, destinations: TrustedDestination[])
     await io.writeTrust({ version: 1, destinations, mac: sign(key, destinations) });
   } finally {
     key.dispose();
+  }
+}
+
+/** Reads, changes and writes trust.json under its lock, so a change another process makes meanwhile is never undone. */
+export async function updateTrust(store: TrustStore, change: (destinations: TrustedDestination[]) => TrustedDestination[]): Promise<void> {
+  const release = store.lockTrust();
+  try {
+    await saveTrust(store, change((await loadTrust(store)).destinations));
+  } finally {
+    release();
   }
 }
