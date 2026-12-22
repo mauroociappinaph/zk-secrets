@@ -48,7 +48,7 @@ npm run check         # typecheck + import cycles + the full test suite
 
 ### Security invariants (non-negotiable)
 
-- **A secret value never appears** in argv, the environment, stdout, stderr, temp files or the audit log, whether in zks or in anything zks starts for its own work. This is v1 guarantee S1. Tests use canary values and assert that they do not show up.
+- **A secret value never appears** in argv, the environment, stdout, stderr, temp files or the audit log, whether in zks or in anything zks starts for its own work. This is v1 guarantee S1. Tests use canary values and assert that they do not show up. One documented exception: while `zks deploy` pulls or uploads, the Vercel token is in a private temporary file (600, in a 700 folder), because the Vercel CLI takes it only from there or from argv.
 - **Nothing is ever written to a new destination without the approval dialog** (v1 guarantee S5). A trusted destination may skip the dialog only through the existing HMAC-signed trust check, and `rotate` and `run` always ask.
 - A pull request that touches `src/sinks`, `src/gate`, `src/capture`, `src/platform` or `install.sh` must include a **Threat-model impact** section: what it changes in the trust boundaries described in [docs/architecture.md](./docs/architecture.md), and an update to that document when the boundaries move.
 - Do not weaken a documented guarantee to make a feature fit. Write down a new limit under "Honest limits" in the README, don't hide it.

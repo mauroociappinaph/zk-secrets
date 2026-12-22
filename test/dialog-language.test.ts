@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { spawnSync } from "node:child_process";
-import { existsSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { test } from "node:test";
@@ -256,4 +256,9 @@ test("an item with no recorded capture is shown as an unknown place, in both lan
     const login = messagesFor(lang).login({ origin: "https://x.example", url: "https://x.example/l", user: "u", item: "a/b", from: UNKNOWN_PLACE, changed: true, browser: { isolated: false, space: "4", page: "p1" } });
     assert.ok(fill.lines.join("\n").includes(text) && login.lines.join("\n").includes(text), lang);
   }
+});
+
+test("the README quotes the real run dialog", () => {
+  const line = messagesFor("en").run({ project: "p", command: "/bin/x", args: "", dir: "/", variables: [], rememberable: true }).lines.at(-1)!;
+  assert.ok(readFileSync(new URL("../README.md", import.meta.url), "utf8").includes(line), line);
 });
