@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { spawnSync } from "node:child_process";
-import { existsSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { test } from "node:test";
@@ -105,6 +105,22 @@ for (const [lang, labels] of [
     await createMacDialogs(exec.exec, "darwin", lang).approveWithTrust('título "x"', ["a"]);
     const list = scripts[1]!;
     for (const [i, token] of ["15m", "1h", "8h", "always"].entries()) assert.ok(list.includes(`if c is "${labels[i]}" then return "${token}"`), list);
+    const result = compiles(list);
+    if (result) assert.ok(result.ok, `${result.stderr}\n${list}`);
+  });
+
+  test(`${lang}: the list for a command offers only 15 minutes and 1 hour, compiles and denies any other answer`, async () => {
+    const asked = async (token: string) => {
+      const scripts: string[] = [];
+      const exec = fakeExec((call) => ({ stdout: Buffer.from(scripts.push(call.input) === 1 ? "remember\n" : `${token}\n`) }));
+      return { decision: await createMacDialogs(exec.exec, "darwin", lang).approveWithTrust('título "x"', ["a"], "command"), list: scripts[1]! };
+    };
+    for (const token of ["15m", "1h"]) assert.equal((await asked(token)).decision, token);
+    for (const token of ["8h", "always", "deny", "once", ""]) assert.equal((await asked(token)).decision, "deny", token);
+    const { list } = await asked("deny");
+    assert.ok(list.includes(`choose from list {"${labels[0]}", "${labels[1]}"} with title`), list);
+    assert.ok(list.includes(`default items {"${labels[0]}"}`), list);
+    assert.match(list, lang === "es" ? /with prompt "¿Durante cuánto tiempo dejar de preguntar por este comando exacto\?/ : /with prompt "Stop asking for this exact command for how long\?/);
     const result = compiles(list);
     if (result) assert.ok(result.ok, `${result.stderr}\n${list}`);
   });
@@ -240,4 +256,9 @@ test("an item with no recorded capture is shown as an unknown place, in both lan
     const login = messagesFor(lang).login({ origin: "https://x.example", url: "https://x.example/l", user: "u", item: "a/b", from: UNKNOWN_PLACE, changed: true, browser: { isolated: false, space: "4", page: "p1" } });
     assert.ok(fill.lines.join("\n").includes(text) && login.lines.join("\n").includes(text), lang);
   }
+});
+
+test("the README quotes the real run dialog", () => {
+  const line = messagesFor("en").run({ project: "p", command: "/bin/x", args: "", dir: "/", variables: [], rememberable: true }).lines.at(-1)!;
+  assert.ok(readFileSync(new URL("../README.md", import.meta.url), "utf8").includes(line), line);
 });

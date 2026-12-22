@@ -59,7 +59,7 @@ A policy using every provider lives in [`zks.policy.example.json`](./zks.policy.
 | Sources | `generate` formats (`uuid`, `jwt-secret`, `password`, `rsa-private-key`, `ed25519-private-key`), `template` (`${NAME}`, `${NAME:url}`) and `public-key` derived in memory | [Sources](#sources) |
 | Lifecycle | `zks rotate NAME`, `zks inventory`, `plan` effects per provider, `zks doctor --fix` | [Rotate](#rotate), [Inventory](#inventory), [Plan effects](#plan-effects), [Doctor --fix](#doctor---fix) |
 | Destinations | `netlify`, `docker-swarm` (unix socket only), `compose` secret files, `dotenv` (`.env*` files, mode 600) | [Providers](#providers) |
-| Run (0.3.0) | `zks run -- <command>`: the selected secrets exist only in that child process; dialog every time | [Run](#run) |
+| Run (0.3.0) | `zks run -- <command>`: the selected secrets exist only in that child process; a dialog, unless you remembered that exact command for 15 minutes or 1 hour (3.5.0) | [Run](#run) |
 | Login (0.3.0) | `zks capture login` with recipes (`hostgator`, `cpanel`): the agent's browser logs in with a Keychain password it never sees | [Login](#login-capture-login) |
 | Clipboard (0.4.0) | `{"kind":"clipboard"}` source (to any destination, GitHub Actions included) and `zks capture clipboard --store SERVICE/ACCOUNT`; always asks, even for trusted destinations; the clipboard is cleared after reading only if unchanged | [Sources](#sources), [Clipboard capture](#clipboard-capture) |
 | File (0.5.0) | `zks capture file --store SERVICE/ACCOUNT PATH`: a downloaded key file (Google `.json`, Apple `.p8`) from `~/Downloads` or the project into the Keychain, then the file is deleted; always asks; never deleted on failure | [File capture](#file-capture) |
@@ -109,8 +109,9 @@ zks rotate NAME --check [--target t1,t2] [--policy FILE]
                                             missing or unknown; read-only, exit 0 only if all current
 zks run [--policy FILE] [--only A,B] [--agent LABEL] -- <command> [args...]
                                             Run one command with the variables as its env vars only;
-                                            always asks (shows command, args, dir, names); exits
-                                            with the command's code and prints nothing of its own
+                                            asks (shows command, args, dir, names) unless you chose
+                                            "Remember..." for this exact command (15 minutes or 1 hour);
+                                            exits with the command's code and prints nothing of its own
 zks inventory [--project P] [--policy FILE] [--older-than <N>d]
                                             Which variable is in which destination and how old
                                             (audit log metadata, no network); --older-than keeps
@@ -154,8 +155,8 @@ zks audit sync                              Push pending audit records to Google
 zks audit import --input FILE               Append exported records that continue the local hash chain (asks first)
 zks audit backup --output FILE              Tarball of audit.db, trust.json and the Keychain anchor
 zks audit restore --input FILE              Restore a backup after verifying its chain and trust.json (asks first); verifies the backup first, then replaces the rows in one SQLite transaction on the live audit.db, committed after the anchor and trust.json are written. The full-chain verifications (the backup, the live log against the Keychain anchor) run before the write lock is taken, so the lock covers only O(1) head checks, the row writes, the Keychain anchor and trust.json writes, and COMMIT; a restore of a very large log does not stall a concurrent zks process on verification (3.2.1). A concurrent zks process waits up to 5 s (busy timeout); if the restore holds the lock longer (e.g. a Keychain prompt) its audit append fails loudly (`database is locked`) and is never written to a lost file. After the COMMIT the committed log is fully verified outside the lock; if it does not verify, restore exits 1 with `error.code` `restore_unverified` (`restored: true`) and writes nothing more. If the log changed after you approved, nothing is changed. If a later step fails, the log and trust.json are put back and the Keychain anchor returns to its old value (it moves up to the log's head only when the log verified against that anchor and had records after it; a log that already disagreed with its anchor stays flagged by `zks audit verify`)
-zks trust list                              Show trusted destinations (writes there need no dialog)
-zks trust remove <key>                      Stop trusting a destination (no dialog needed)
+zks trust list                              Show trusted destinations and remembered commands (no dialog there)
+zks trust remove <key>                      Stop trusting a destination or command (no dialog needed)
 zks db-credential sweep NAME [--all]        Drop expired zks database users of NAME; --all revokes all (asks)
 zks config show
 zks config set sheets-webhook <url>         Apps Script /exec URL for the audit mirror
@@ -304,7 +305,7 @@ Every dialog zks opens is written for someone who is not a developer. It says **
 | **Deny** | **Rechazar** | Nothing happens. This is also what a timeout (3 minutes), the Esc key or a closed dialog mean. |
 | **Approve** | **Aprobar** | Do exactly what the dialog lists, this one time (runs, config changes, captures, audit import/restore, token deletion). |
 | **Approve this time** | **Aprobar solo esta vez** | Save the listed values now. The next write to the same place asks again. |
-| **Remember...** | **Recordar...** | Opens a list: **15 minutes** (preselected), **1 hour**, **8 hours** or **Always** (**15 minutos**, **1 hora**, **8 horas**, **Siempre**). Saves now, and stops asking for that time for the places marked `[NEW place]` / `[LUGAR NUEVO]`; closing the list, **Deny** or no answer in 3 minutes saves nothing. The dialog names what exactly is trusted, per kind of place: a Vercel team or personal account (all its projects), a GitHub owner (all its repositories), an AWS profile + role + region, a Railway or Supabase project, a Netlify account, a Docker Swarm host, the Compose folder, the `.env` file or the cPanel file. It applies in every project; rotations and clipboard reads still ask. Undo it with `zks trust list`, then `zks trust remove <key>`. |
+| **Remember...** | **Recordar...** | Opens a list: **15 minutes** (preselected), **1 hour**, **8 hours** or **Always** (**15 minutos**, **1 hora**, **8 horas**, **Siempre**). Saves now, and stops asking for that time for the places marked `[NEW place]` / `[LUGAR NUEVO]`; closing the list, **Deny** or no answer in 3 minutes saves nothing. The dialog names what exactly is trusted, per kind of place: a Vercel team or personal account (all its projects), a GitHub owner (all its repositories), an AWS profile + role + region, a Railway or Supabase project, a Netlify account, a Docker Swarm host, the Compose folder, the `.env` file or the cPanel file. It applies in every project; rotations and clipboard reads still ask. Undo it with `zks trust list`, then `zks trust remove <key>`. In the `zks run` dialog it remembers that exact command instead, for 15 minutes or 1 hour only (see [Run](#run)). |
 
 The hidden boxes (`zks auth set`, a `prompt` source) have **Cancel** / **Cancelar** and **Save** / **Guardar**: the value you type is hidden and the agent never sees it.
 
@@ -349,8 +350,10 @@ Folder: /Users/me/my-app
 Values it will receive:
 - DATABASE_URL (secret): read from the Keychain (saved as my-app/db)
 
-Risk: the command, and every program it starts, can read these values. zks asks every time. Approve only if you recognize the command; otherwise choose "Deny".
+Risk: the command, and every program it starts, can read these values. "Remember..." stops asking, for the time you choose, only for this exact command: same program, arguments, folder, values and files given as arguments. Other files it uses can change without asking. Approve only if you recognize the command; otherwise choose "Deny".
 ```
+
+Here **Remember...** offers only **15 minutes** (preselected) and **1 hour**. A command that reads the clipboard, or names a folder, a pipe or a file zks cannot read, has only **Deny** and **Approve**, and the text says `zks asks every time.` instead.
 
 Other dialogs, in the same style (the text is the same in both languages, translated):
 
@@ -384,6 +387,7 @@ The first write to a destination opens the dialog with three buttons: **Deny** (
 | `compose:<absolute dir>` | that Compose secrets directory |
 | `dotenv:<absolute path>` | that one `.env` file |
 | `cpanel:<user>@<origin>:<path>` | that one `.env` file of that cPanel account |
+| `run:<sha256>:<absolute executable>` | not a destination: that one exact `zks run` command, for 15 minutes or 1 hour (see [Run](#run)) |
 
 Keys trusted before this format (`vercel:<teamId>`) no longer match any write; `zks trust list` describes them as an old Vercel key format and `zks trust remove <key>` drops them. The keys live in `~/.config/zks/trust.json` (mode `600`), signed with HMAC-SHA256 by a key in the Keychain item `zks`/`trust-hmac`. A file that is unparsable or whose signature does not match trusts nothing: every write asks again and `apply` and `doctor` report `trust: "invalid"`. `zks trust list` shows the keys; `zks trust remove <key>` drops one without a dialog.
 
@@ -442,15 +446,19 @@ zks run --only DATABASE_URL,STRIPE_SECRET_KEY -- pnpm test
 ```
 
 - zks resolves the selected variables (every variable of the policy, or the `--only` names) with the same sources as `apply`, in memory, and starts the command with them as environment variables of that child process only. No value is written to disk, printed, passed as an argument or put in zks's own environment; zks zeroes its buffers once the child has started (the child's environment copy is the child's).
-- The approval dialog opens on **every** run, with **Deny** and **Approve** only: the command is chosen by the agent, so there is no trusted destination and no **Remember...** (same rule as `zks rotate`). It shows the absolute path of the executable, its arguments in full (more than 300 characters is refused with `arguments_too_long`, exit 2, before the dialog; nothing is cut), the folder it runs in and each variable name with its source. Values are resolved only after approval: a denial, a timeout or no GUI reads no secret, runs nothing, exits 3 and is audited `denied`.
+- The approval dialog opens unless you remembered this exact command and its time has not ended. Its buttons are **Deny**, **Approve this time** and **Remember...** (15 minutes, preselected, or 1 hour; never longer). It shows the absolute path of the executable, its arguments in full (more than 300 characters is refused with `arguments_too_long`, exit 2, before the dialog; nothing is cut), the folder it runs in and each variable name with its source. Values are resolved only after approval: a denial, a timeout or no GUI reads no secret, runs nothing, exits 3 and is audited `denied`.
+- **Remember...** covers one exact command. zks asks again when any of these change: the project, the executable (path, symlink target or content), the arguments or their order, the folder, the search path, the set of variables, the source or fixed value of any of them or of a variable they are built from, `package.json` of the folder, and the content (or symlink target) of every file given as an argument, also after a `=` (`--config=vercel.json`), and of every tool given as an argument by name (`env vercel`, `npx tsc`). A new value at the same source does not ask again. While it is remembered, runs open no approval dialog (a `prompt` source still opens its hidden box) and are audited `approval: "trusted"`; using it does not extend the time. `zks trust list` shows it as `command <executable>, exact arguments, folder, values and files`, without the arguments, and `zks trust remove <key>` ends it. If it cannot be saved, the approved run goes on and zks writes one line `zks: {"trustError":"..."}` to stderr.
+- A command always asks, with **Deny** and **Approve** only, when it reads the clipboard (directly or through a `template`) or names a folder, a pipe or a file zks cannot read (so `pnpm test` always asks in a project with a `test` folder).
+- Before every run starts, remembered or not, zks checks the command again, after the dialog and once the values are read. If something above changed meanwhile, nothing runs: `command_changed` (exit 1), audited `failed`. This also stops a command approved only this time when another program keeps writing a file it names, such as a log or a SQLite database; a very large file is read again at each check, which delays the start.
+- `zks dev` follows the same rules. The MCP server never runs a command, remembered or not.
 - Generated variables are skipped unless named: without `--only` they are not injected, and a `generate` variable, or a `template`/`public-key` derived from one, named in `--only` is a usage error (exit 2) before the dialog: `run cannot inject generated values; they exist only at their destinations (NAME, ...)`. zks would otherwise create a new value that matches none of its destinations.
-- The child gets `HOME`, `USER`, `LOGNAME`, `LANG`, `PATH=<cwd>/node_modules/.bin:<the fixed system PATH>` and the injected variables, nothing else from your shell. A bare command name is looked up on that `PATH`, a relative path against the current directory; anything that is not an executable file is `command_not_found` (exit 1) before any dialog. stdin, stdout and stderr are the command's own.
+- The child gets `HOME`, `USER`, `LOGNAME`, `LANG`, `PATH=<cwd>/node_modules/.bin:<the fixed system PATH>` and the injected variables, nothing else from your shell. A bare command name is looked up on that `PATH`, a relative path against the current directory; anything that is not an executable file is `command_not_found` (exit 1) before any dialog. stdin, stdout and stderr are the command's own, except that a remembered run (no dialog) gets an empty stdin.
 - On success zks prints nothing of its own on stdout and exits with the command's own exit code (`128 + N` when signal N killed it), so the exit code alone does not tell a denial apart: the command itself may exit 3. A denial is recognised by the `not_approved` JSON on stdout (exit 3). Other errors print the usual JSON error: `command_not_found`, a source error such as `source_missing`, or `run_failed` when the command cannot be started (exit 1); usage errors such as a missing `--`, `--target`, an unknown or generated `--only` name, or `arguments_too_long` (exit 2).
 - The audit anchor and mirror are updated after the command exits; if one fails, zks writes one line `zks: audit anchor/mirror: <message>` to stderr and still exits with the command's code.
 - Every run appends one record per injected variable: `action: "run"`, `provider: "run"`, `target` the executable's absolute path, result `applied`, `denied` or `failed`. Never a value and never the arguments. `zks inventory` skips these records: it is about stored destinations.
 - `SIGINT`, `SIGTERM` and `SIGHUP` sent to zks are forwarded to the command; zks itself exits only after the command does. Ctrl-C in a terminal also reaches the command through its process group.
 
-**Honest limit:** the child process holds the values. An agent that runs `zks run -- printenv` (or a script that prints or uploads its environment) sees them; that is why the dialog shows the full command every time and never offers to trust it. Read the command before approving, prefer wrapping single commands (`pnpm test`, `pnpm prisma migrate deploy`), and never wrap a whole agent session or an interactive shell.
+**Honest limit:** the child process holds the values. An agent that runs `zks run -- printenv` (or a script that prints or uploads its environment) sees them; that is why the dialog shows the full command. Remembering a command also accepts what zks does not check during that time: files the command uses without naming them as arguments (the scripts `package.json` calls, imported modules, `node_modules`, configuration files, a file named inside a longer argument such as `sh -c "node x.js"`). The agent can change those and run it again with no dialog, so choose **Approve this time** for commands that run project code you do not trust the agent with. A run without a dialog gets an empty standard input, so a remembered `bash`, `node` or `psql` cannot be fed another program (a command that needs input must be approved each time). Zks checks a named file before the start, but the command opens it afterwards: a program running as you that swaps the file at that moment, or while the command runs, is not seen, and by retrying it can succeed. Read the command before approving, prefer wrapping single commands (`pnpm test`, `pnpm prisma migrate deploy`), and never wrap a whole agent session or an interactive shell.
 
 ## Inventory
 
@@ -666,7 +674,7 @@ zks mcp          # reads NDJSON requests on stdin, writes NDJSON responses to st
 | `zks_rotate` | `zks rotate` | **no** — returns `not_approved` |
 | `zks_capture_login` / `zks_capture_read` / `zks_capture_fill` | `zks capture ...` | **no** — returns `not_approved` |
 
-The MCP server has no GUI: every operation that needs a macOS approval dialog (`apply`, `rotate`, `capture login/read/fill`) returns a structured `not_approved` result naming the command to run in the terminal instead. Read-only tools and `init`/`doctor --fix` work normally. It uses the same keychain, audit store, tool pins and trust store as the CLI, so behaviour matches `zks` exactly.
+The MCP server has no GUI: every operation that needs a macOS approval dialog (`apply`, `rotate`, `capture login/read/fill`) returns a structured `not_approved` result naming the command to run in the terminal instead. It has no `run` tool, and a remembered command does not run through it. Read-only tools and `init`/`doctor --fix` work normally. It uses the same keychain, audit store, tool pins and trust store as the CLI, so behaviour matches `zks` exactly.
 
 ## Audit
 

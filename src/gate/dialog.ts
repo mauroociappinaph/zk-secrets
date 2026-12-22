@@ -1,19 +1,20 @@
 import { SecretBuffer } from "../secret/secret-buffer.ts";
 import type { Exec } from "../platform/exec.ts";
 import { MAX_DIALOG_LINES } from "../core/limits.ts";
-import { TRUST_DURATIONS_MS, type TrustDuration } from "../policy/trust.ts";
+import { REMEMBER_CHOICES, type RememberKind, type TrustDuration } from "../policy/trust.ts";
 import { messagesFor, type Buttons, resolveLang, type LangSource } from "./messages.ts";
 
-/** Answer of the apply dialog: "always" or a duration also trusts the new places for later applies. */
+/** Answer of the apply or run dialog: "always" or a duration also trusts the new places, or the command, for later. */
 export type TrustDecision = "deny" | "once" | "always" | TrustDuration;
-const REMEMBER_TOKENS: readonly string[] = [...Object.keys(TRUST_DURATIONS_MS), "always"];
 
 /** Human channel the agent cannot read: native macOS dialogs driven through osascript stdin. */
 export interface HumanChannel {
   approve(title: string, lines: string[]): Promise<boolean>;
-  /** Deny / Approve this time / Remember... (then a list: 15 minutes, 1 hour, 8 hours, always); anything but an explicit choice is "deny". */
-  approveWithTrust(title: string, lines: string[]): Promise<TrustDecision>;
+  /** Deny / Approve this time / Remember... (then the list of REMEMBER_CHOICES for `kind`, "places" by default); anything but an explicit choice is "deny". */
+  approveWithTrust(title: string, lines: string[], kind?: RememberKind): Promise<TrustDecision>;
   promptSecret(title: string, message: string): Promise<SecretBuffer | null>;
+  /** Set where no human can be asked (the MCP server): a remembered command does not run there either. */
+  unattended?: true;
 }
 
 /** Hard cap: a dialog with more lines is denied, never truncated. Derived from the writes one dialog may list (see MAX_DIALOG_LINES). */
@@ -77,7 +78,7 @@ export function createMacDialogs(exec: Exec, platform: NodeJS.Platform = process
     async approve(title, lines) {
       return (await ask(title, lines, (b) => [[b.approve, "approve"]])) === "approve";
     },
-    async approveWithTrust(title, lines) {
+    async approveWithTrust(title, lines, kind = "places") {
       const answer = await ask(title, lines, (b) => [
         [b.approveOnce, "once"],
         [b.remember, "remember"],
@@ -86,9 +87,10 @@ export function createMacDialogs(exec: Exec, platform: NodeJS.Platform = process
       if (answer !== "remember") return "deny";
       // "Remember..." grants nothing by itself: the time is chosen in a list whose shortest entry is preselected.
       const { buttons, remember } = await messages();
-      const choices = REMEMBER_TOKENS.map((token) => [appleScriptString(remember.choices[token as TrustDuration | "always"]), token] as const);
+      const tokens: readonly string[] = REMEMBER_CHOICES[kind];
+      const choices = REMEMBER_CHOICES[kind].map((token) => [appleScriptString(remember.choices[token]), token] as const);
       const script = [
-        `set c to choose from list {${choices.map(([label]) => label).join(", ")}} with title ${appleScriptString(sanitizeLine(title))} with prompt ${appleScriptString(remember.prompt)} default items {${choices[0]![0]}} OK button name ${appleScriptString(buttons.approve)} cancel button name ${appleScriptString(buttons.deny)}`,
+        `set c to choose from list {${choices.map(([label]) => label).join(", ")}} with title ${appleScriptString(sanitizeLine(title))} with prompt ${appleScriptString(remember.prompts[kind])} default items {${choices[0]![0]}} OK button name ${appleScriptString(buttons.approve)} cancel button name ${appleScriptString(buttons.deny)}`,
         `if c is false then return "deny"`,
         `set c to item 1 of c`,
         ...choices.map(([label, token]) => `if c is ${label} then return "${token}"`),
@@ -97,7 +99,7 @@ export function createMacDialogs(exec: Exec, platform: NodeJS.Platform = process
       try {
         const res = await exec("/usr/bin/osascript", ["-"], { input: script, timeoutMs: APPROVAL_TIMEOUT_SECONDS * 1000 });
         const token = res.code === 0 ? res.stdout.toString("utf8").trim() : "";
-        return REMEMBER_TOKENS.includes(token) ? (token as TrustDecision) : "deny";
+        return tokens.includes(token) ? (token as TrustDecision) : "deny";
       } catch {
         return "deny";
       }

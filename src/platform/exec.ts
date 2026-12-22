@@ -77,14 +77,14 @@ export interface SpawnedChild {
 }
 
 /**
- * Starts path with inherited stdio in cwd. The environment is childEnv plus options.env, copied
+ * Starts path with inherited stdio in cwd; noInput gives it an empty standard input instead. The environment is childEnv plus options.env, copied
  * by spawn() before this function returns, so the caller may zero its values right after.
  */
-export type SpawnInherited = (path: string, args: string[], options: { cwd: string; env: Record<string, string> }) => SpawnedChild;
+export type SpawnInherited = (path: string, args: string[], options: { cwd: string; env: Record<string, string>; noInput?: boolean }) => SpawnedChild;
 
 export function createSpawnInherited(base: ExecBase): SpawnInherited {
   return (path, args, options) => {
-    const child = spawn(path, args, { shell: false, stdio: "inherit", cwd: options.cwd, env: { ...childEnv(base), ...options.env } });
+    const child = spawn(path, args, { shell: false, stdio: [options.noInput ? "ignore" : "inherit", "inherit", "inherit"], cwd: options.cwd, env: { ...childEnv(base), ...options.env } });
     // While the child runs zks stays alive to return its exit code: SIGINT, SIGTERM and SIGHUP
     // sent to zks are forwarded to the child (Ctrl-C also reaches it through the terminal).
     const signals = ["SIGINT", "SIGTERM", "SIGHUP"] as const;

@@ -102,6 +102,7 @@ export async function buildMcpDeps(identity: McpIdentity, keychainOverride?: Key
     tools,
     keychain,
     human: {
+      unattended: true,
       // The MCP server has no GUI: every approval is refused. This matches the contract
       // that dialog-requiring operations return not_approved instead of showing a dialog.
       async approve() {

@@ -3,7 +3,8 @@ export const HELP_TEXT = `zks - zero-knowledge secrets and env vars for Vercel, 
 Secret values never pass through argv, stdout, logs or the agent. zks reads them from a
 source (1Password, Keychain, hidden dialog, clipboard, generator or dotenv file) and writes them straight
 to the provider after you approve a native dialog (Deny / Approve this time / Remember...;
-in Spanish on a Mac set to Spanish); writes to a place you chose "Remember..." for (15 minutes, 1 hour, 8 hours or always) skip the dialog. Output is JSON with metadata only.
+in Spanish on a Mac set to Spanish); writes to a place you chose "Remember..." for (15 minutes, 1 hour, 8 hours or always) and an
+exact \`zks run\` command you chose it for (15 minutes or 1 hour) skip the dialog. Output is JSON with metadata only.
 
 Usage:
   zks init [--policy FILE] [--project NAME] [--detect] [--template NAME]
@@ -27,11 +28,12 @@ Usage:
                                               no dialog, no write, no audit; exit 0 only if all current
   zks run [--policy FILE] [--only A,B] [--agent LABEL] -- <command> [args...]
                                               Run one command with the variables as its env vars only;
-                                              always asks (shows command, args, dir, names); exits
-                                              with the command's code and prints nothing of its own
+                                              asks (shows command, args, dir, names) unless you chose
+                                              "Remember..." for this exact command (15 minutes or 1 hour);
+                                              exits with the command's code and prints nothing of its own
   zks dev [--policy FILE] -- <command> [args...]
                                               Find the dotenv target (prefers "dev" or "local") and run
-                                              the command with all variables targeting it; always asks
+                                              the command with all variables targeting it; asks like run
   zks check [--policy FILE] [--project P]
                                               Check that all variables exist in all their target
                                               destinations (audit log); exit 0 if all present, 1 if any missing
@@ -118,8 +120,8 @@ Usage:
                                               (revoke, asks first). Prints user names only; audited
                                               (action revoke, user=<name> per record, no passwords). The
                                               housekeeping sweep inside apply is not audited
-  zks trust list                              Show trusted destinations (writes there need no dialog)
-  zks trust remove <key>                      Stop trusting a destination (no dialog needed)
+  zks trust list                              Show trusted destinations and remembered commands (no dialog there)
+  zks trust remove <key>                      Stop trusting a destination or command (no dialog needed)
   zks config show
   zks config set sheets-webhook <url>         Apps Script /exec URL for the audit mirror
   zks config unset sheets-webhook
@@ -160,6 +162,11 @@ Run: the child gets HOME, USER, LOGNAME, LANG, PATH=<cwd>/node_modules/.bin:<fix
   generated variables are skipped unless named: a generated variable, or one derived from it, in --only is a
   usage error (its value exists only at its destinations). Arguments over 300 characters: arguments_too_long.
   On success zks exits with the command's own code: a denial is the not_approved JSON on stdout (exit 3).
+  Remember...: 15 minutes or 1 hour for one exact command. It asks again when the project, executable, arguments,
+  folder, variables, their sources, package.json of the folder, or a file or tool given as an argument (and its
+  "#!" interpreter) change. A run without a dialog has an empty input.
+  Other files the command uses are not checked. A command that reads the clipboard or names a folder,
+  a pipe or a file zks cannot read always asks. A change after the approval and before the start is command_changed (exit 1).
   The command holds the values: \`zks run -- printenv\` shows them, so wrap single commands, never an agent session.
 Capture: zks/<vercel|railway|supabase|netlify|sheets-hmac> only from their own site (--origin https://vercel.com,
 https://railway.com, https://supabase.com, https://app.netlify.com, https://script.google.com);
