@@ -172,7 +172,7 @@ function changingClipboardExec(reads: string[]) {
 
 const promptPolicy = { ...githubPolicy, variables: { OTHER: { sensitive: true, source: { kind: "prompt" }, targets: ["gh"] } } };
 
-/** A harness whose GitHub owner acme is already trusted ("Always approve here" on a first apply without the clipboard). */
+/** A harness whose GitHub owner acme is already trusted ("Remember..." > Always on a first apply without the clipboard). */
 async function trustedHarness(policy: unknown) {
   const h = harness({ policy: promptPolicy, prompt: "typed-value", decision: "always", exec: clipboardExec(CANARY) });
   const first = await run(["apply"], h.deps);

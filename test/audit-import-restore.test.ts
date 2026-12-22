@@ -297,7 +297,7 @@ test("restore: approval replaces audit.db, trust.json and the anchor from a veri
   const out = await restoreFrom(h, makeArchive({ records: 3 }));
   assert.equal(out.exitCode, 0);
   assert.equal(out.body.restored, true);
-  assert.match(h.human.approvals[0]!.join("\n"), /Backup: 3 audit records and 1 always-approved place:\n {2}github:acme/);
+  assert.match(h.human.approvals[0]!.join("\n"), /Backup: 3 audit records and 1 remembered place:\n {2}github:acme/);
   const store = h.deps.openAudit();
   const names = store.list({ limit: 10 }).map((r) => r.variableName);
   assert.deepEqual(names.slice(1).reverse(), ["B0", "B1", "B2"]);

@@ -75,7 +75,7 @@ for (const lang of LANGS) {
       check(h, lang, 1);
       const dialog = h.human.dialogs[0]!;
       assert.equal(dialog.kind, "approveWithTrust");
-      assert.match(dialog.lines.join("\n"), lang === "es" ? /Aprobar siempre aquí/ : /Always approve here/);
+      assert.match(dialog.lines.join("\n"), lang === "es" ? /Recordar\.\.\./ : /Remember\.\.\./);
       assert.match(dialog.lines.join("\n"), /zks trust remove/);
     }
   });
@@ -179,8 +179,8 @@ for (const lang of LANGS) {
 
 test("Spanish dialogs ask with Spanish buttons, English ones with English buttons", async () => {
   for (const [lang, labels] of [
-    ["es", ["Rechazar", "Aprobar solo esta vez", "Aprobar siempre aquí"]],
-    ["en", ["Deny", "Approve this time", "Always approve here"]],
+    ["es", ["Rechazar", "Aprobar solo esta vez", "Recordar..."]],
+    ["en", ["Deny", "Approve this time", "Remember..."]],
   ] as const) {
     const f = fakeExec(() => ({ stdout: Buffer.from("deny\n") }));
     await createMacDialogs(f.exec, "darwin", lang).approveWithTrust("t", ["a"]);
@@ -191,7 +191,7 @@ test("Spanish dialogs ask with Spanish buttons, English ones with English button
   assert.deepEqual([text.buttons.deny, text.buttons.approve], ["Rechazar", "Aprobar"]);
 });
 
-// "Always approve here" says precisely what it trusts, per kind of place (the scope of the trust key).
+// "Remember..." says precisely what it trusts, per kind of place (the scope of the trust key).
 const SCOPES: Array<[name: string, target: Record<string, unknown>, en: string, es: string]> = [
   ["vercel team", { provider: "vercel", projectId: "prj_1", teamId: "team_1", environments: ["production"] }, "Vercel team team_1 (all its projects)", "el equipo team_1 de Vercel (todos sus proyectos)"],
   ["vercel personal", { provider: "vercel", projectId: "prj_1", environments: ["production"] }, "your personal Vercel account (all its projects)", "su cuenta personal de Vercel (todos sus proyectos)"],
@@ -213,7 +213,7 @@ const SCOPES: Array<[name: string, target: Record<string, unknown>, en: string, 
 ];
 
 for (const lang of LANGS) {
-  test(`${lang}: the "Always approve here" note names what is trusted for each kind of place`, async () => {
+  test(`${lang}: the "Remember..." note names what is trusted for each kind of place`, async () => {
     for (const [name, target, en, es] of SCOPES) {
       const policy = {
         version: 1,
