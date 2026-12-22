@@ -1,6 +1,6 @@
 import { AUDIT_ANCHOR_ACCOUNT, readAuditAnchor, writeAuditAnchor } from "./audit/anchor.ts";
 import { SHEETS_WEBHOOK_URL } from "./audit/mirror.ts";
-import { AuditChangedError, openAuditStore, computeHash } from "./audit/store.ts";
+import { AuditChangedError, canonicalJson, openAuditStore, computeHash } from "./audit/store.ts";
 import type {
   ApprovalMode,
   AuditEntryInput,
@@ -10,14 +10,28 @@ import type {
   MirrorResult,
   WrittenDestination,
 } from "./audit/types.ts";
-import { MAX_LINES, sanitizeLine } from "./gate/dialog.ts";
+import { MAX_LINES, sanitizeLine, type TrustDecision } from "./gate/dialog.ts";
 import { resolveMessages, type ConfigChange, type Dialog } from "./gate/messages.ts";
 import { SAFE_PATH, resolveExecutable, type SpawnedChild } from "./platform/exec.ts";
 import { zksPaths } from "./platform/paths.ts";
 import { ZKS_KEYCHAIN_SERVICE } from "./platform/keychain.ts";
 import type { PermissionFix } from "./platform/permissions.ts";
+import { pinCommandFiles } from "./platform/tools.ts";
 import { describeDestination, describeEffect, summarizeEffects } from "./policy/describe.ts";
-import { describeTrustKey, isTrustActive, loadTrust, saveTrust, TRUST_DURATIONS_MS, trustKeyOf, type TrustFile, type TrustIo } from "./policy/trust.ts";
+import {
+  commandOfTrustKey,
+  commandTrustKey,
+  describeTrustKey,
+  isTrustActive,
+  loadTrust,
+  REMEMBER_CHOICES,
+  saveTrust,
+  TRUST_DURATIONS_MS,
+  trustKeyOf,
+  type TrustDuration,
+  type TrustFile,
+  type TrustIo,
+} from "./policy/trust.ts";
 import {
   PROJECT_NAME,
   PolicyError,
@@ -62,6 +76,7 @@ import {
 } from "./core/types.ts";
 import { json, saveAnchor } from "./core/output.ts";
 import { HELP_TEXT } from "./help.ts";
+import { createHash } from "node:crypto";
 import { chmodSync, lstatSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { constants as osConstants, tmpdir } from "node:os";
 import { basename, dirname, join, resolve as resolvePath } from "node:path";
@@ -374,6 +389,19 @@ async function approvalDialog(
 
 function trustIo(deps: Deps): TrustIo {
   return { keychain: deps.keychain, readTrust: deps.readTrust, writeTrust: deps.writeTrust, randomBytes: deps.randomBytes };
+}
+
+/**
+ * Trusts keys from now on and returns when that ends (undefined: never). trust.json is read again here, so
+ * what `zks trust remove` dropped while the dialog was open stays dropped; ended entries are dropped too.
+ */
+async function rememberTrust(deps: Deps, keys: string[], time: TrustDuration | "always", agent: string): Promise<string | undefined> {
+  const now = deps.now();
+  const until = time === "always" ? {} : { expiresAt: new Date(now.getTime() + TRUST_DURATIONS_MS[time]).toISOString() };
+  const { destinations } = await loadTrust(trustIo(deps));
+  const kept = destinations.filter((d) => isTrustActive(d, now.getTime()) && !keys.includes(d.key));
+  await saveTrust(trustIo(deps), [...kept, ...keys.map((key) => ({ key, addedAt: now.toISOString(), addedBy: agent, ...until }))]);
+  return until.expiresAt;
 }
 
 export async function run(argv: string[], deps: Deps): Promise<RunOutput> {
@@ -728,8 +756,29 @@ function describeArguments(args: string[]): string {
 }
 
 /**
- * `zks run -- <command>`: after the human approves the command in a dialog (every time, no trust),
- * resolves the selected variables in memory and starts the command with them as environment
+ * Digest of everything a `zks run` command is made of: any change to it is another command. `readable` is
+ * false when a file it names cannot be read, so a change to that file would go unseen.
+ */
+async function commandDigest(
+  policy: Policy,
+  names: string[],
+  command: { executable: string; args: string[]; cwd: string; searchPath: string },
+): Promise<{ digest: string; readable: boolean }> {
+  const files = await pinCommandFiles(command.executable, command.args, command.cwd, command.searchPath);
+  // The injected variables and every variable their values are derived from.
+  const used = new Set(names);
+  for (const name of used) for (const dep of dependenciesOf(policy.variables[name]?.source)) used.add(dep);
+  const variables = [...used].map((name) => {
+    const { sensitive, source, value } = policy.variables[name] as Policy["variables"][string];
+    return [name, sensitive, source ?? null, value ?? null];
+  });
+  const digest = createHash("sha256").update(canonicalJson({ ...command, project: policy.project, injected: names, variables, files })).digest("hex");
+  return { digest, readable: files.every(([, , sha256]) => sha256 !== null) };
+}
+
+/**
+ * `zks run -- <command>`: after the human approves the command in a dialog, or while this exact command
+ * is remembered (15 minutes or 1 hour), resolves the selected variables in memory and starts the command with them as environment
  * variables of that child only. zks prints nothing on success and exits with the child's code.
  * Generated variables (and those derived from them) are skipped unless named, then refused: their
  * value exists only at its destinations, and run would create a new one.
@@ -780,30 +829,45 @@ async function runCommand(
     });
   }
 
-  const runMessages = (await resolveMessages(deps.lang));
-  const dialog = runMessages.run({
-    project: policy.project,
-    command: executable,
-    args: shownArguments,
-    dir: deps.cwd,
-    variables: names.map((n) => ({ name: n, secret: spec(n).sensitive, source: runMessages.source(spec(n).source, deps.cwd) })),
-  });
-  const lines = dialog.lines;
-  if (lines.length > MAX_LINES) {
-    return json(EXIT_USAGE, {
-      ok: false,
-      error: { code: "too_many_operations", message: `${names.length} variables do not fit in one approval dialog; narrow with --only` },
+  const digestNow = () => commandDigest(policy, names, { executable, args, cwd: deps.cwd, searchPath });
+  const { digest, readable } = await digestNow();
+  const trustKey = commandTrustKey(digest, executable);
+  const rememberable = readable && !names.some((n) => usesClipboard(policy, n));
+  // A trust.json that cannot be read or verified remembers nothing: the dialog opens.
+  const trusted =
+    rememberable && !deps.human.unattended
+      ? (await loadTrust(trustIo(deps)).catch(() => ({ destinations: [] }))).destinations.some((d) => d.key === trustKey && isTrustActive(d, deps.now().getTime()))
+      : false;
+  const approval: ApprovalMode = trusted ? "trusted" : "dialog";
+
+  let dialog: Dialog | null = null;
+  if (!trusted) {
+    const runMessages = await resolveMessages(deps.lang);
+    dialog = runMessages.run({
+      project: policy.project,
+      command: executable,
+      args: shownArguments,
+      dir: deps.cwd,
+      variables: names.map((n) => ({ name: n, secret: spec(n).sensitive, source: runMessages.source(spec(n).source, deps.cwd) })),
+      rememberable,
     });
-  }
-  if (lines.some((line) => line.length > MAX_DIALOG_LINE) || lines.join("\n").length > MAX_DIALOG_TEXT) {
-    return json(EXIT_USAGE, {
-      ok: false,
-      error: { code: "dialog_too_long", message: "the approval text is too long for one dialog (command path, directory or a source)" },
-    });
+    const lines = dialog.lines;
+    if (lines.length > MAX_LINES) {
+      return json(EXIT_USAGE, {
+        ok: false,
+        error: { code: "too_many_operations", message: `${names.length} variables do not fit in one approval dialog; narrow with --only` },
+      });
+    }
+    if (lines.some((line) => line.length > MAX_DIALOG_LINE) || lines.join("\n").length > MAX_DIALOG_TEXT) {
+      return json(EXIT_USAGE, {
+        ok: false,
+        error: { code: "dialog_too_long", message: "the approval text is too long for one dialog (command path, directory or a source)" },
+      });
+    }
   }
 
   const agent = flags.get("--agent") ?? deps.agentId;
-  const head = { ok: false, project: policy.project, command: executable, variables: names, approval: "dialog" };
+  const head = { ok: false, project: policy.project, command: executable, variables: names, approval };
   let child: SpawnedChild | null = null;
   const store = deps.openAudit();
   try {
@@ -823,7 +887,7 @@ async function runCommand(
         result,
         providerVersion: "",
         errorCode,
-        approval: "dialog",
+        approval,
       });
     const finish = async (exitCode: number, error: Record<string, unknown>): Promise<RunOutput> => {
       const anchorError = await saveAnchor(deps, store);
@@ -831,10 +895,35 @@ async function runCommand(
       return json(exitCode, { ...head, error, mirror, ...anchorError });
     };
 
+    const changed = async (): Promise<RunOutput | null> => {
+      if ((await digestNow()).digest === digest) return null;
+      for (const name of names) record(name, "failed", "command_changed");
+      return finish(EXIT_FAILED, { code: "command_changed", message: "the command or a file it names changed after it was approved; nothing was run" });
+    };
+
     // Approve before resolving: a denied run never reads a secret.
-    if (!(await deps.human.approve(dialog.title, lines))) {
-      for (const name of names) record(name, "denied", "not_approved");
-      return await finish(EXIT_DENIED, { code: "not_approved", message: "denied or no answer in the approval dialog" });
+    if (dialog !== null) {
+      const decision: TrustDecision = rememberable
+        ? await deps.human.approveWithTrust(dialog.title, dialog.lines, "command")
+        : (await deps.human.approve(dialog.title, dialog.lines))
+          ? "once"
+          : "deny";
+      const time = REMEMBER_CHOICES.command.find((t) => t === decision);
+      if (decision !== "once" && time === undefined) {
+        for (const name of names) record(name, "denied", "not_approved");
+        return await finish(EXIT_DENIED, { code: "not_approved", message: "denied or no answer in the approval dialog" });
+      }
+      // Checked here too, so a command changed while the dialog was open reads no secret and is not remembered.
+      const refused = await changed();
+      if (refused !== null) return refused;
+      if (time !== undefined) {
+        try {
+          await rememberTrust(deps, [trustKey], time, agent);
+        } catch {
+          // The child owns stdout, so this goes to stderr as one JSON line.
+          process.stderr.write(`zks: ${JSON.stringify({ trustError: "could not remember the command; this run was still approved" })}\n`);
+        }
+      }
     }
 
     const warnings: SourceWarning[] = [];
@@ -868,9 +957,13 @@ async function runCommand(
           return await finish(EXIT_FAILED, { code, message, variable: name });
         }
       }
+      // Last step before the start: reading the values may have taken minutes (a hidden prompt, 1Password).
+      const refused = await changed();
+      if (refused !== null) return refused;
       // spawn() copies the environment before it returns; the copy belongs to the child.
       try {
-        child = deps.spawnInherited(executable, args, { cwd: deps.cwd, env: { PATH: searchPath, ...env } });
+        // Nobody sees what a remembered run is fed: with an input, "node" or "bash" would run any program.
+        child = deps.spawnInherited(executable, args, { cwd: deps.cwd, env: { PATH: searchPath, ...env }, noInput: trusted });
       } catch (error) {
         // A synchronous spawn failure takes the same audited run_failed path as an asynchronous one.
         const spawned = Promise.resolve(error instanceof Error ? error : new Error(String(error)));
@@ -1442,8 +1535,7 @@ async function writeOperations(
   const trustState = await loadTrust(trustIo(deps));
   // A timed trust that ran out counts as not trusted: its place is NEW again.
   const nowMs = deps.now().getTime();
-  const activeTrust = trustState.destinations.filter((d) => isTrustActive(d, nowMs));
-  const trustedKeys = new Set(activeTrust.map((d) => d.key));
+  const trustedKeys = new Set(trustState.destinations.filter((d) => isTrustActive(d, nowMs)).map((d) => d.key));
   const newKeys = [...new Set(ops.map(trustKeyOf))].filter((key) => !trustedKeys.has(key));
   // A value read from the clipboard (directly or through a template/public key) always asks:
   // trust never lets clipboard content reach a destination without the human seeing it.
@@ -1493,13 +1585,9 @@ async function writeOperations(
 
     let trustChange: { trusted?: string[]; trustedUntil?: string; trustError?: string } = {};
     if (decision !== "once") {
-      const added = deps.now();
-      const addedAt = added.toISOString();
-      const until = decision === "always" ? {} : { expiresAt: new Date(added.getTime() + TRUST_DURATIONS_MS[decision]).toISOString() };
       try {
-        // Expired entries are dropped here, so a place trusted again never has two entries.
-        await saveTrust(trustIo(deps), [...activeTrust, ...newKeys.map((key) => ({ key, addedAt, addedBy: agent, ...until }))]);
-        trustChange = { trusted: newKeys, ...(until.expiresAt ? { trustedUntil: until.expiresAt } : {}) };
+        const trustedUntil = await rememberTrust(deps, newKeys, decision, agent);
+        trustChange = { trusted: newKeys, ...(trustedUntil ? { trustedUntil } : {}) };
       } catch {
         trustChange = { trustError: "could not save the trusted destinations; this apply was still approved" };
       }
@@ -2094,7 +2182,8 @@ async function audit(deps: Deps, sub: string | undefined, flags: Map<string, str
             backupOlder: backupHead.count < current.count,
             backupRecords: backupHead.count,
             currentRecords: current.count,
-            places: places.slice(0, 15).map((d) => shownText(d.key, 80)),
+            // A command key starts with a 64-character digest that would hide its executable.
+            places: places.slice(0, 15).map((d) => shownText(commandOfTrustKey(d.key) ?? d.key, 80)),
             morePlaces: Math.max(0, places.length - 15),
             placesCount: places.length,
           });

@@ -154,16 +154,16 @@ export function fakeHuman(options: { approve?: boolean; prompt?: string | null; 
   const approvals: string[][] = [];
   const prompts: string[] = [];
   /** Every dialog in order: its kind, title and text (prompts hold their message in `lines`). */
-  const dialogs: Array<{ kind: "approve" | "approveWithTrust" | "promptSecret"; title: string; lines: string[] }> = [];
+  const dialogs: Array<{ kind: "approve" | "approveWithTrust" | "promptSecret"; title: string; lines: string[]; remember?: "places" | "command" }> = [];
   const human: HumanChannel = {
     async approve(title, lines) {
       approvals.push(lines);
       dialogs.push({ kind: "approve", title, lines });
       return options.approve ?? true;
     },
-    async approveWithTrust(title, lines) {
+    async approveWithTrust(title, lines, remember) {
       approvals.push(lines);
-      dialogs.push({ kind: "approveWithTrust", title, lines });
+      dialogs.push({ kind: "approveWithTrust", title, lines, remember });
       return options.decision ?? ((options.approve ?? true) ? "once" : "deny");
     },
     async promptSecret(title, message) {

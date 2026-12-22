@@ -11,6 +11,13 @@ export const TRUST_HMAC_ACCOUNT = "trust-hmac";
 export const TRUST_DURATIONS_MS = { "15m": 15 * 60_000, "1h": 60 * 60_000, "8h": 8 * 60 * 60_000 } as const;
 export type TrustDuration = keyof typeof TRUST_DURATIONS_MS;
 
+/** What "Remember..." may remember, and for how long: a command never for more than 1 hour. */
+export const REMEMBER_CHOICES = {
+  places: ["15m", "1h", "8h", "always"],
+  command: ["15m", "1h"],
+} as const satisfies Record<string, readonly (TrustDuration | "always")[]>;
+export type RememberKind = keyof typeof REMEMBER_CHOICES;
+
 export interface TrustedDestination {
   key: string;
   addedAt: string;
@@ -31,7 +38,7 @@ const entry = (d: TrustedDestination): TrustedDestination => ({
   key: d.key,
 });
 
-/** ~/.config/zks/trust.json: destinations whose writes skip the approval dialog. */
+/** ~/.config/zks/trust.json: destinations whose writes, and exact commands whose runs, skip the approval dialog. */
 export interface TrustFile {
   version: 1;
   destinations: TrustedDestination[];
@@ -85,7 +92,15 @@ export function trustKeyOf(op: Operation): string {
   }
 }
 
+/** The key of one exact `zks run` command: the digest of everything it is made of, and its executable. */
+export const commandTrustKey = (digest: string, executable: string): string => `run:${digest}:${executable}`;
+const COMMAND_KEY = /^run:[0-9a-f]{64}:(\/.*)$/s;
+/** The executable of a command key; null for any other key. */
+export const commandOfTrustKey = (key: string): string | null => COMMAND_KEY.exec(key)?.[1] ?? null;
+
 export function describeTrustKey(key: string): string {
+  const command = commandOfTrustKey(key);
+  if (command !== null) return `command ${command}, exact arguments, folder, values and files`;
   const parts = key.split(":");
   const [provider, first] = parts;
   if (first === undefined || first === "") return "unknown destination";

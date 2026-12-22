@@ -1,6 +1,8 @@
 import { createHash } from "node:crypto";
 import { createReadStream } from "node:fs";
-import { SAFE_PATH, type Exec } from "./exec.ts";
+import { realpath, stat } from "node:fs/promises";
+import { join, resolve as resolvePath } from "node:path";
+import { SAFE_PATH, resolveExecutable, type Exec } from "./exec.ts";
 
 /** Absolute paths of the external tools zks runs; null when the tool is not available. */
 export interface ToolPaths {
@@ -81,6 +83,42 @@ export function sha256File(path: string): Promise<string> {
       .on("error", reject)
       .on("end", () => resolve(hash.digest("hex")));
   });
+}
+
+/** One file a command names: its path, real path and sha256; sha256 is null when zks cannot read it. */
+export type FilePin = [path: string, realPath: string | null, sha256: string | null];
+
+/**
+ * The files a command names, sorted by path: its executable, package.json of cwd, every argument (and
+ * what follows each "=" in it) that is a regular file, and every one without "/" that is a command on
+ * searchPath ("env vercel" names vercel). Files the command uses in any other way are not found here.
+ */
+export async function pinCommandFiles(executable: string, args: string[], cwd: string, searchPath: string): Promise<FilePin[]> {
+  const paths = new Set([executable, join(cwd, "package.json")]);
+  for (const arg of args) {
+    const parts = arg.split("=");
+    for (let i = 0; i < parts.length; i++) {
+      const word = parts.slice(i).join("=");
+      paths.add(resolvePath(cwd, word));
+      const tool = word.includes("/") ? null : resolveExecutable(word, cwd, searchPath);
+      if (tool !== null) paths.add(tool);
+    }
+  }
+  const pins: FilePin[] = [];
+  for (const path of [...paths].sort()) {
+    let real: string | null = null;
+    let sha256: string | null = null;
+    try {
+      if (!(await stat(path)).isFile()) continue;
+      real = await realpath(path);
+      // /dev/stdin and /dev/fd/N share their position with the command: reading them here would eat its input.
+      if (!real.startsWith("/dev/")) sha256 = await sha256File(path);
+    } catch (error) {
+      if (["ENOENT", "ENOTDIR", "ENAMETOOLONG"].includes((error as NodeJS.ErrnoException).code ?? "")) continue;
+    }
+    pins.push([path, real, sha256]);
+  }
+  return pins;
 }
 
 export class ToolChangedError extends Error {

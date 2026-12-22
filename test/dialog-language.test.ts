@@ -108,6 +108,22 @@ for (const [lang, labels] of [
     const result = compiles(list);
     if (result) assert.ok(result.ok, `${result.stderr}\n${list}`);
   });
+
+  test(`${lang}: the list for a command offers only 15 minutes and 1 hour, compiles and denies any other answer`, async () => {
+    const asked = async (token: string) => {
+      const scripts: string[] = [];
+      const exec = fakeExec((call) => ({ stdout: Buffer.from(scripts.push(call.input) === 1 ? "remember\n" : `${token}\n`) }));
+      return { decision: await createMacDialogs(exec.exec, "darwin", lang).approveWithTrust('título "x"', ["a"], "command"), list: scripts[1]! };
+    };
+    for (const token of ["15m", "1h"]) assert.equal((await asked(token)).decision, token);
+    for (const token of ["8h", "always", "deny", "once", ""]) assert.equal((await asked(token)).decision, "deny", token);
+    const { list } = await asked("deny");
+    assert.ok(list.includes(`choose from list {"${labels[0]}", "${labels[1]}"} with title`), list);
+    assert.ok(list.includes(`default items {"${labels[0]}"}`), list);
+    assert.match(list, lang === "es" ? /with prompt "¿Durante cuánto tiempo dejar de preguntar por este comando exacto\?/ : /with prompt "Stop asking for this exact command for how long\?/);
+    const result = compiles(list);
+    if (result) assert.ok(result.ok, `${result.stderr}\n${list}`);
+  });
 }
 
 test("a dialog answers by its token; a label, a timeout or any failure is a denial", async () => {
