@@ -208,7 +208,8 @@ export function harness(
   } = {},
 ): TestHarness {
   const dir = tempDir();
-  const auditDb = join(dir, "state", "audit.db");
+  // Outside the folder commands run in, as the real one is: a remembered command covers that folder.
+  const auditDb = join(tempDir(), "audit.db");
   const files = new Map(Object.entries(options.files ?? {}).map(([k, v]) => [join(dir, k), v]));
   if (options.policy !== undefined) files.set(join(dir, "zks.policy.json"), JSON.stringify(options.policy));
   const exec = fakeExec(options.exec ?? ghTokenExec);

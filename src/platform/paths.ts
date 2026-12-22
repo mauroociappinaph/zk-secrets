@@ -7,6 +7,9 @@ export interface ZksPaths {
   trustFile: string;
   stateDir: string;
   auditDb: string;
+  /** Where install.sh puts a user install, and the command that starts it. */
+  installDir: string;
+  launcher: string;
 }
 
 /** zks paths under the real home directory (os.userInfo().homedir); $HOME is never used. */
@@ -20,6 +23,8 @@ export function zksPaths(home: string): ZksPaths {
     trustFile: join(configDir, "trust.json"),
     stateDir,
     auditDb: join(stateDir, "audit.db"),
+    installDir: join(home, ".local", "libexec", "zks"),
+    launcher: join(home, ".local", "bin", "zks"),
   };
 }
 

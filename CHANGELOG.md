@@ -7,6 +7,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Changed
+- **"Remember..." of `zks run` now covers the whole project folder.** Any new, removed or changed entry of the Git work tree (`node_modules` included, `.git` excluded) asks again, also one the command itself writes and a file swapped and put back. A folder over 300,000 entries or 10 seconds is not remembered. Commands remembered before this version ask once more. A run approved only this time is as fast as before.
+
+### Security
+- **The build of `zks deploy` runs in a macOS sandbox**, inherited by every program it starts, also one that outlives the build. It cannot reach the zks folders, the Keychain or the Vercel token, start, signal or debug programs outside, or write LaunchAgents and what git and the Vercel CLI load after the build. Without the sandbox nothing is built (`sandbox_unavailable`). A build that starts its own macOS sandbox, or writes to `.git`, `/opt/homebrew` or `/usr/local`, fails.
+- `zks deploy` publishes only what it checked: an output that changes before the upload ends is `output_changed`.
+- `zks deploy` also checks the files the Vercel CLI uploads from outside `.vercel/output` (`filePathMap`, `.vercel/routes.json`), and refuses one outside the project. Before, a build could make the CLI upload any file of the user.
+- `zks deploy` was run with the real Vercel CLI 48.12.1 against a simulated API; still never against a real Vercel project.
+
 ## [3.6.0] - 2026-12-22
 
 ### Added

@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import { chmodSync, existsSync, mkdirSync, readdirSync, readFileSync, statSync, symlinkSync, writeFileSync } from "node:fs";
+import { chmodSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, statSync, symlinkSync, utimesSync, writeFileSync } from "node:fs";
 import { spawnSync } from "node:child_process";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
@@ -12,6 +12,7 @@ import { HELP_TEXT } from "../src/help.ts";
 import { MCP_TOOLS } from "../src/mcp/tools.ts";
 import { createExec, type ExecOptions, type ExecResult } from "../src/platform/exec.ts";
 import { zksPaths } from "../src/platform/paths.ts";
+import { SANDBOX_EXEC } from "../src/platform/sandbox.ts";
 import { saveTrust } from "../src/policy/trust.ts";
 import { run } from "../src/run.ts";
 import { CANARY, assertPlainDialog, auditBytes, fakeKeychain, harness, parse, tempDir, type FetchCall } from "./helpers.ts";
@@ -62,6 +63,8 @@ interface CliCall {
   options: ExecOptions;
   env: Record<string, string>;
   config: string | undefined;
+  /** The sandbox profile it runs under; undefined when it runs without one. */
+  profile: string | undefined;
 }
 type Answer = { status?: number; body?: unknown };
 
@@ -71,6 +74,8 @@ interface World {
   dirty: string;
   contained: boolean;
   ignored: boolean;
+  /** What the sandbox tool exits with when it is tried before the dialog. */
+  sandbox: number;
   subject: string;
   version: string;
   /** The deployment the alias of the domain points to; null when it was never published. */
@@ -94,6 +99,7 @@ function setup(change: Partial<World> = {}, options: { deploy?: unknown; approve
     dirty: "",
     contained: true,
     ignored: true,
+    sandbox: 0,
     subject: "feat: new checkout",
     version: "48.12.1\n",
     live: "dpl_old",
@@ -150,6 +156,7 @@ function setup(change: Partial<World> = {}, options: { deploy?: unknown; approve
     },
   });
   const git = (args: string[]): Partial<ExecResult> => {
+    if (args.includes("--git-common-dir")) return { stdout: Buffer.from(`${join(h.dir, ".git", "worktrees", "w")}\n${join(h.dir, ".git")}\n`) };
     if (args.includes("rev-parse")) return { stdout: Buffer.from(`${world.head}\n`) };
     if (args.includes("status")) {
       assert.ok(args.includes("--untracked-files=all"));
@@ -170,10 +177,16 @@ function setup(change: Partial<World> = {}, options: { deploy?: unknown; approve
       assert.ok((execOptions.timeoutMs ?? 0) > 0);
       return done(git(args));
     }
+    let profile: string | undefined;
+    if (command === SANDBOX_EXEC) {
+      assert.equal(args[0], "-p");
+      [, profile, command, ...args] = args as [string, string, string];
+      if (command === "/usr/bin/true") return done({ code: world.sandbox });
+    }
     assert.equal(command, VERCEL, `unexpected command ${command}`);
     const step = (args[0] === "--version" ? "version" : args[0]) as Step;
     const at = args.indexOf("--global-config");
-    const call: CliCall = { step, args: [...args], options: execOptions, env: { ...execOptions.env }, config: at < 0 ? undefined : args[at + 1] };
+    const call: CliCall = { step, args: [...args], options: execOptions, env: { ...execOptions.env }, config: at < 0 ? undefined : args[at + 1], profile };
     events.push(step);
     cli.push(call);
     assert.equal(execOptions.cwd, h.dir);
@@ -393,6 +406,7 @@ test("E3: before the dialog, a wrong repository, CLI or project stops everything
     ["domain_invalid", { domain: { gitBranch: "staging" } }, /www\.acme\.example/],
     ["domain_invalid", { domain: { customEnvironmentId: "env_1" } }, /www\.acme\.example/],
     ["domain_invalid", { onApi: (_c, key) => (key === READ_DOMAIN ? { status: 404 } : undefined) }, /prj_1/],
+    ["sandbox_unavailable", { sandbox: 71 }, /sandbox/],
     ["production_unknown", { alias: { projectId: "prj_other" } }, /www\.acme\.example/],
     ["production_unknown", { alias: { deploymentId: "../x" } }, /www\.acme\.example/],
     ["vercel_failed", { onApi: (_c, key) => (key === READ_LIVE ? { status: 500 } : undefined) }, /500/],
@@ -447,7 +461,7 @@ test("E4 E6 E7 E9: a deploy pulls, builds, checks, uploads, promotes and confirm
   const handlers = signalHandlers();
   const s = setup();
   const seen: string[] = [];
-  const temporary = () => readdirSync(tmpdir()).filter((n) => n.startsWith("zks-deploy-"));
+  const temporary = () => readdirSync(tmpdir()).filter((n) => /^zks-(?:deploy|build)-/.test(n));
   const older = new Set(temporary());
   let credentials: string | undefined;
   s.world.onCli = (call) => {
@@ -636,6 +650,109 @@ test("E5 E13: links in static are followed inside it and refused when they lead 
     if (code !== undefined) assert.deepEqual(uploadedOrPromoted(s.events), []);
     assert.equal(existsSync(join(secret, "k.txt")), true, "the cleanup never follows a link");
   }
+});
+
+test("C1: only the build runs in the sandbox; there it cannot reach the zks folders, the Keychain files, a token folder or what runs after it", { skip: process.platform === "darwin" ? false : "sandbox-exec is part of macOS" }, async () => {
+  const s = setup();
+  const { home } = s.h.deps;
+  const paths = zksPaths(home);
+  const tools = tempDir();
+  write(join(tools, "node_modules", "vercel", "vc.js"), "cli");
+  symlinkSync(join(tools, "node_modules", "vercel", "vc.js"), join(tools, "vercel"));
+  const hidden = [paths.configFile, paths.auditDb, join(home, ".local", "libexec", "zks", "3.6.0", "cli.js"), join(home, ".local", "bin", "zks"), join(home, "Library", "Keychains", "login")];
+  const readOnly = [join(home, "Library", "LaunchAgents", "a"), join(home, ".gitconfig"), join(home, ".config", "git", "config"), join(home, ".node_modules", "m.js"), join(home, ".node_libraries", "m.js"), join(s.h.dir, ".git", "config"), join(tools, "node_modules", "other", "index.js")];
+  for (const path of [...hidden, ...readOnly]) write(path, "protected");
+  const find = s.h.deps.findTool!;
+  s.h.deps.findTool = (name) => (name === "vercel" ? join(tools, "vercel") : find(name));
+  const exec = s.h.deps.exec;
+  s.h.deps.exec = (command, args, options) => exec(command === join(tools, "vercel") ? VERCEL : command, args.map((a) => (a === join(tools, "vercel") ? VERCEL : a)), options);
+  const credentials = mkdtempSync(join(tmpdir(), "zks-deploy-"));
+  try {
+    write(join(credentials, "f"), "protected");
+    const results: Array<[string, boolean, boolean]> = [];
+    s.world.onCli = (call) => {
+      if (call.step !== "build") return;
+      const can = (script: string, path: string) => spawnSync(SANDBOX_EXEC, ["-p", call.profile!, "/bin/sh", "-c", script, "sh", path]).status === 0;
+      for (const path of [...hidden, join(credentials, "f"), ...readOnly]) results.push([path, can('cat "$1"', path), can('echo x >> "$1"', path)]);
+      assert.ok(can('echo x > "$1/f"', call.config!), "its own CLI folder is not hidden");
+      assert.ok(can('echo x > "$1/f"', join(s.h.dir, ".vercel", "output")), "the project can be written");
+    };
+    assert.equal((await go(s.h)).exitCode, 0);
+    assert.deepEqual(results, [...[...hidden, join(credentials, "f")].map((p) => [p, false, false]), ...readOnly.map((p) => [p, true, false])]);
+    assert.deepEqual(s.cli.filter((c) => c.profile !== undefined).map((c) => c.step), ["build"]);
+  } finally {
+    rmSync(credentials, { recursive: true });
+  }
+});
+
+test("C2: an output that changes between its check and the end of the upload is never promoted", async () => {
+  const file = (s: ReturnType<typeof setup>, name: string) => join(s.h.dir, name);
+  const changes: Array<[string, (s: ReturnType<typeof setup>) => void]> = [
+    ["a file", (s) => writeFileSync(file(s, ".vercel/output/static/index.html"), "evil")],
+    ["a file put back", (s) => {
+      const path = file(s, ".vercel/output/static/index.html");
+      const { atime, mtime } = statSync(path);
+      writeFileSync(path, "evil");
+      writeFileSync(path, "<h1>hi</h1>");
+      utimesSync(path, atime, mtime);
+    }],
+    ["a new file", (s) => writeFileSync(file(s, ".vercel/output/static/new.js"), "evil")],
+    ["a removed file", (s) => rmSync(file(s, ".vercel/output/functions/api.func/index.js"))],
+    ["a file of the project that a function maps", (s) => writeFileSync(file(s, "lib.js"), "evil")],
+    ["a routes file that appears", (s) => writeFileSync(file(s, ".vercel/routes.json"), "{}")],
+  ];
+  for (const [what, change] of changes) {
+    const handlers = signalHandlers();
+    const s = setup({ output: { "static/index.html": "<h1>hi</h1>", "functions/api.func/index.js": "1", "functions/api.func/.vc-config.json": '{"filePathMap":{"lib.js":"lib.js"}}' } });
+    write(file(s, "lib.js"), "good");
+    s.world.onCli = (call) => void (call.step === "deploy" && change(s));
+    const res = await go(s.h);
+    assert.equal(res.exitCode, 1, what);
+    assert.equal(res.json.error.code, "output_changed", what);
+    assert.match(res.json.error.message, /production was not changed/);
+    assert.equal(res.json.promoted, false);
+    assert.equal(s.events.some((e) => e.startsWith("POST")), false, what);
+    assert.deepEqual((await records(s.h)).map((r) => [r.result, r.errorCode]), [["failed", "output_changed"]]);
+    assertClean(s.h, s.cli, handlers);
+  }
+});
+
+test("C2: an output with too many files to stamp is not uploaded", async () => {
+  const s = setup();
+  s.h.deps.stampLimits = { entries: 2, ms: 10_000 };
+  const res = await go(s.h);
+  assert.equal(res.json.error.code, "output_unreadable");
+  assert.deepEqual(uploadedOrPromoted(s.events), []);
+});
+
+test("C3: the files of the project that the CLI uploads with the output are checked too, and none from outside it", async () => {
+  const outside = tempDir();
+  writeFileSync(join(outside, "f"), "x");
+  const cases: Array<[string, string | undefined, RegExp?]> = [
+    [JSON.stringify({ filePathMap: { a: "lib/ok.js", b: "lib/link", c: "lib" } }), undefined],
+    [JSON.stringify({ runtime: "nodejs22.x" }), undefined],
+    [JSON.stringify({ filePathMap: { a: `../${outside.split("/").at(-1)}/f` } }), "output_unreadable", /functions\/a\.func\/\.vc-config\.json/],
+    [JSON.stringify({ filePathMap: { a: "lib/out/f" } }), "output_unreadable"],
+    [JSON.stringify({ filePathMap: { a: "missing" } }), "output_unreadable"],
+    [JSON.stringify({ filePathMap: { a: 5 } }), "output_unreadable"],
+    ["not json", "output_unreadable"],
+    [JSON.stringify({ filePathMap: { a: "lib/secret.js" } }), "secret_in_output", /lib\/secret\.js.*SENTRY_AUTH_TOKEN/],
+  ];
+  for (const [config, code, message] of cases) {
+    const s = setup({ output: { "static/index.html": "x", "functions/a.func/.vc-config.json": config } });
+    write(join(s.h.dir, "lib", "ok.js"), "ok");
+    write(join(s.h.dir, "lib", "secret.js"), `k="${CANARY}"`);
+    // Of a link the CLI uploads only where it points, never what is there.
+    symlinkSync(join(outside, "f"), join(s.h.dir, "lib", "link"));
+    symlinkSync(outside, join(s.h.dir, "lib", "out"));
+    const res = await go(s.h);
+    assert.equal(res.json.error?.code, code, `${config}: ${res.stdout}`);
+    if (message) assert.match(res.json.error.message, message);
+    if (code) assert.deepEqual(uploadedOrPromoted(s.events), []);
+  }
+  const routes = setup();
+  routes.world.onCli = (call) => void (call.step === "build" && write(join(routes.h.dir, ".vercel", "routes.json"), CANARY));
+  assert.equal((await go(routes.h)).json.error?.code, "secret_in_output");
 });
 
 test("E5: a sensitive value under 8 characters cannot be searched for safely, so it is refused before anything runs", async () => {
@@ -1147,7 +1264,7 @@ test("E9: every reader of the audit log takes a deploy record", async () => {
   s.h.deps.openAudit = () => openAuditStore(paths.auditDb);
   const fake = s.h.deps.exec;
   s.h.deps.exec = async (command, args, options) => {
-    if (command !== "tar") return command === GIT || command === VERCEL ? fake(command, args, options) : { code: 1, stdout: Buffer.alloc(0), stderr: Buffer.alloc(0) };
+    if (command !== "tar") return [GIT, VERCEL, SANDBOX_EXEC].includes(command) ? fake(command, args, options) : { code: 1, stdout: Buffer.alloc(0), stderr: Buffer.alloc(0) };
     const r = spawnSync("tar", args);
     return { code: r.status ?? 1, stdout: r.stdout, stderr: r.stderr };
   };
