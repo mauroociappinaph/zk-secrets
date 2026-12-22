@@ -844,6 +844,19 @@ test("R3-001: a captcha iframe or code input already on the login page is not pe
   assert.deepEqual((await runLogin(loginSpec(), moved.page)).printed, [`ZKS_RESULT {"ok":true,"loggedIn":false,"finalOrigin":"${ORIGIN}","pending":"2fa"}`]);
 });
 
+test("R3-001: a code input already on the login page is not pending when the time runs out during the last check", async () => {
+  const real = Date.now;
+  let clock = 0;
+  // Each read of the clock is 1 ms later: with waitMs 2 the deadline passes right after the page was judged.
+  Date.now = () => ++clock;
+  try {
+    const p = loginPage({ extra: [new FakeInput(['input[type="tel"]'], "tel")] });
+    assert.deepEqual((await runLogin(loginSpec({}, { waitMs: 2 }), p.page)).printed, [`ZKS_RESULT {"ok":true,"loggedIn":false,"finalOrigin":"${ORIGIN}","pending":"unknown"}`]);
+  } finally {
+    Date.now = real;
+  }
+});
+
 test("R3-001: a found --success-selector wins over captcha and code-input detection", async () => {
   const p = loginPage({
     afterSubmit: (s) => s.nodes.push(new FakeNode(["#dashboard"]), new FakeIframe("https://www.recaptcha.net/anchor"), new FakeInput(['input[type="tel"]'], "tel")),
