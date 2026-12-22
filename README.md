@@ -510,7 +510,7 @@ zks run --only DATABASE_URL,STRIPE_SECRET_KEY -- pnpm test
 | `provider`, `teamId`, `projectId` | yes | `"vercel"` and the full ids (`team_...`, `prj_...`) |
 | `branch` | yes | the commit must be in `origin/<branch>` |
 | `domain` | yes | the production domain visitors use, as a bare lower-case host name (`www.example.com`): a verified domain of the project, not a redirect and not tied to a branch or custom environment. **What is live** always means the version the Vercel alias of this domain points to |
-| `cli` | yes | exact version of the Vercel CLI, for example `48.12.1` (its options and files were read in the published code of that version), installed in the fixed system `PATH`: `npm install -g vercel@48.12.1` |
+| `cli` | yes | `48.12.1`, the only version of the Vercel CLI `zks deploy` accepts, installed in the fixed system `PATH`: `npm install -g vercel@48.12.1`. Its code was read and it was run with the sandbox. Newer ones do more: 65.11.0 runs the `vercel.ts` of the project outside the sandbox while the token is on disk. A new version is added to zks only after the same check |
 | `variables` | yes | names of policy variables the build receives; may be `[]`. Clipboard and generated variables (and those built from one) are refused |
 | `commitVariable` | no | environment variable of the build that receives the commit SHA; not a variable of the policy |
 | `healthUrl` | no | `https://` address, without user or password, checked after publishing |
@@ -533,7 +533,7 @@ What it does, in order. Every step has a time limit, and any failure, time-out o
 - **The token.** Only `vercel pull` and `vercel deploy` get it, in the CLI's own credentials file (mode 600) inside a private temporary folder that exists only while that command runs, never as an argument or environment variable. The build gets an empty CLI folder, so it does not use your own `vercel login` either.
 - **The sandbox of the build.** The build and every program it starts, also one that keeps running afterwards, can do everything except:
   - read or write the folders of zks (configuration, state, install), `~/Library/Keychains` and the temporary token folders, under any name or link, or use the Keychain services;
-  - read or write your other logins: the Vercel CLI (`~/Library/Application Support/com.vercel.cli`), `~/.aws`, `~/.config/gh`, `~/.ssh`, `~/.netrc`, `~/.git-credentials` and 1Password (`~/.config/op` and its group container);
+  - read or write your other logins: the Vercel CLI (`~/Library/Application Support/com.vercel.cli`), `~/.aws`, `~/.config/gh`, `~/.ssh`, `~/.netrc`, `~/.git-credentials`, `~/.config/git/credentials`, `~/.docker`, `~/.kube`, `~/.config/gcloud`, `~/.azure` and 1Password (`~/.config/op` and its group container). Logins of other tools stay readable;
   - run `security`, `osascript`, `launchctl`, `open`, `at` or `crontab`, open apps, send Apple events, or signal or debug a process outside the sandbox. macOS also refuses programs that run as root (`sudo`);
   - write `~/Library/LaunchAgents`, the Git data and settings (`.git`, also of submodules, worktrees and the folders up to the top of the repository, `~/.gitconfig`, `~/.config/git`), `/opt/homebrew`, `/usr/local`, the Vercel CLI and every `node_modules` it could load from, the Node that runs zks, `~/.node_modules` and `~/.node_libraries`.
 

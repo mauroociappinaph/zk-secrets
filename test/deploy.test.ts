@@ -76,6 +76,8 @@ interface World {
   ignored: boolean;
   /** What git answers when zks asks for its top level and its two data folders; absent: a linked worktree. */
   gitPlaces?: string;
+  /** What `git ls-files --stage -z` answers; absent: nothing. */
+  index?: string;
   /** What the sandbox tool exits with when it is tried before the dialog. */
   sandbox: number;
   subject: string;
@@ -159,7 +161,7 @@ function setup(change: Partial<World> = {}, options: { deploy?: unknown; approve
   });
   const git = (args: string[]): Partial<ExecResult> => {
     if (args.includes("--git-common-dir")) return { stdout: Buffer.from(world.gitPlaces ?? `${h.dir}\n${join(h.dir, ".git", "worktrees", "w")}\n${join(h.dir, ".git")}\n`) };
-    if (args.includes("ls-files")) return {};
+    if (args.includes("ls-files")) return { stdout: Buffer.from(world.index ?? "") };
     if (args.includes("rev-parse")) return { stdout: Buffer.from(`${world.head}\n`) };
     if (args.includes("status")) {
       assert.ok(args.includes("--untracked-files=all"));
@@ -287,8 +289,10 @@ test("E1: the deploy object is validated strictly and every issue is listed", as
     [{ domain: "www.acme.example:443" }, /^deploy\.domain: must be a bare host name/],
     [{ domain: "WWW.acme.example" }, /^deploy\.domain: must be a bare host name/],
     [{ domain: "acme" }, /^deploy\.domain: must be a bare host name/],
-    [{ cli: "latest" }, /^deploy\.cli: must be an exact version/],
-    [{ cli: "^48.12.1" }, /^deploy\.cli: must be an exact version/],
+    [{ cli: "latest" }, /^deploy\.cli: must be "48\.12\.1"/],
+    [{ cli: "^48.12.1" }, /^deploy\.cli: must be "48\.12\.1"/],
+    // A real version, but one zks was not checked with: it runs the vercel.ts of the project next to the token.
+    [{ cli: "65.11.0" }, /^deploy\.cli: must be "48\.12\.1"/],
     [{ variables: "SENTRY_AUTH_TOKEN" }, /^deploy\.variables: must be a list/],
     [{ variables: ["NOPE"] }, /^deploy\.variables: unknown variable "NOPE"$/],
     [{ variables: ["SENTRY_AUTH_TOKEN", "SENTRY_AUTH_TOKEN"] }, /^deploy\.variables: "SENTRY_AUTH_TOKEN" is repeated$/],
@@ -674,7 +678,7 @@ test("C1: only the build runs in the sandbox; there it cannot reach the zks fold
   write(join(tools, "node_modules", "vercel", "vc.js"), "cli");
   symlinkSync(join(tools, "node_modules", "vercel", "vc.js"), join(tools, "vercel"));
   const hidden = [paths.configFile, paths.auditDb, join(home, ".local", "libexec", "zks", "3.6.0", "cli.js"), join(home, ".local", "bin", "zks"), join(home, "Library", "Keychains", "login"),
-    ...["Library/Application Support/com.vercel.cli/f", "Library/Group Containers/2BUA8C4S2C.com.1password/t/f", ".config/op/f", ".config/gh/f", ".aws/f", ".ssh/f", ".netrc", ".git-credentials"].map((path) => join(home, path))];
+    ...["Library/Application Support/com.vercel.cli/f", "Library/Group Containers/2BUA8C4S2C.com.1password/t/f", ".config/op/f", ".config/gh/f", ".aws/f", ".ssh/f", ".netrc", ".git-credentials", ".config/git/credentials", ".docker/f", ".kube/f", ".config/gcloud/f", ".azure/f"].map((path) => join(home, path))];
   const readOnly = [join(home, "Library", "LaunchAgents", "a"), join(home, ".gitconfig"), join(home, ".config", "git", "config"), join(home, ".node_modules", "m.js"), join(home, ".node_libraries", "m.js"), join(s.h.dir, ".git", "config"), join(tools, "node_modules", "other", "index.js")];
   for (const path of [...hidden, ...readOnly]) write(path, "protected");
   const find = s.h.deps.findTool!;
@@ -852,6 +856,16 @@ test("C4: a program the user's own Git settings name, changed by the build, runs
     assert.equal(t.stolen, "", name);
     assert.equal(t.res.exitCode, 0, `${name}: ${t.res.stdout}`);
   }
+});
+
+test("C4: the build cannot write the .git entry of the folder or of a submodule, also where the sandbox itself cannot be tried", async () => {
+  const s = setup();
+  const top = realpathSync(s.h.dir);
+  s.world.index = [`100644 ${"a".repeat(40)} 0\ta.txt`, `160000 ${"b".repeat(40)} 0\tlibs/sub one`, ""].join("\0");
+  s.world.gitPlaces = `${top}\n${join(top, ".git")}\n${join(top, ".git")}\n`;
+  await go(s.h);
+  const denied = s.cli.find((c) => c.step === "build")!.profile!.split("\n").find((line) => line.startsWith("(deny file-write* "))!;
+  for (const place of [join(top, ".git"), join(top, "libs", "sub one", ".git")]) assert.ok(denied.includes(`(subpath "${place}")`), denied);
 });
 
 test("C2: an output that changes between its check and the end of the upload is never promoted", async () => {

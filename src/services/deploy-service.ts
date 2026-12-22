@@ -70,6 +70,11 @@ const CREDENTIALS = [
   ".ssh",
   ".netrc",
   ".git-credentials",
+  ".config/git/credentials",
+  ".docker",
+  ".kube",
+  ".config/gcloud",
+  ".azure",
 ];
 /** Where Homebrew and npm -g put git, node and the Vercel CLI. */
 const TOOL_FOLDERS = ["/opt/homebrew", "/usr/local"];

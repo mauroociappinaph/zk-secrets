@@ -179,7 +179,7 @@ Run: the child gets HOME, USER, LOGNAME, LANG, PATH=<cwd>/node_modules/.bin:<fix
   a pipe or a file zks cannot read always asks. A change after the approval and before the start is command_changed (exit 1);
   the folder of a remembered command that cannot be checked again in time is folder_unchecked (exit 1).
   The command holds the values: \`zks run -- printenv\` shows them, so wrap single commands, never an agent session.
-Deploy (deploy in the policy): {provider: "vercel", teamId, projectId, branch, domain: production host name, cli: exact version,
+Deploy (deploy in the policy): {provider: "vercel", teamId, projectId, branch, domain: production host name, cli: "48.12.1",
   variables: [names], commitVariable?, healthUrl?}. Live means the version the Vercel alias of domain points to.
   Run it at the root of the repository, with dependencies installed and .vercel in .gitignore. Clipboard and
   generated variables are refused, and so is a secret under 8 characters (value_too_short).
