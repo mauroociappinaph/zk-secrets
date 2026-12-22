@@ -324,7 +324,8 @@ zks wants to save 2 values for project "my-app". Values are never shown here. Ap
 - API_KEY (secret) -> Vercel project prj_abc (production); value: from the Keychain my-app/api [NEW place]
 - API_KEY (secret) -> GitHub acme/web, as secret; value: from the Keychain my-app/api [NEW place]
 
-"Remember..." saves now and stops asking, for a time you choose, for the values marked NEW, at: Vercel team my-team (all its projects); GitHub owner acme (all its repositories). Another value, or another source for the same name, asks again. Rotations and clipboard reads still ask. Undo: zks trust list, then zks trust remove <key>.
+"Remember..." saves now and stops asking, for a time you choose, in every project, for the values marked NEW, at: Vercel team my-team (all its projects); GitHub owner acme (all its repositories).
+Another value, or another source for the same name, asks again. Rotations and clipboard reads still ask. Undo: zks trust list, then zks trust remove <key>.
 ```
 
 The same dialog in Spanish:
@@ -337,7 +338,8 @@ zks quiere guardar 2 valores del proyecto "my-app". Aquí nunca se muestran los 
 - API_KEY (secreto) -> Vercel, proyecto prj_abc (production); valor: del Llavero my-app/api [LUGAR NUEVO]
 - API_KEY (secreto) -> GitHub acme/web, como secreto; valor: del Llavero my-app/api [LUGAR NUEVO]
 
-"Recordar..." guarda y, por un tiempo a elegir, no pregunta por los valores marcados NUEVO, en: el equipo my-team de Vercel (todos sus proyectos); el dueño acme de GitHub (todos sus repositorios). Otro valor, u otra fuente del mismo nombre, vuelve a preguntar. Las rotaciones y las lecturas del portapapeles siguen preguntando. Deshacer: zks trust list y zks trust remove <clave>.
+"Recordar..." guarda y deja de preguntar, por un tiempo, en todo proyecto, por los valores marcados NUEVO, en: el equipo my-team de Vercel (todos sus proyectos); el dueño acme de GitHub (todos sus repositorios).
+Otro valor, u otra fuente del mismo nombre, vuelve a preguntar. Las rotaciones y las lecturas del portapapeles siguen preguntando. Deshacer: zks trust list y zks trust remove <clave>.
 ```
 
 Running a command (`zks run`):
@@ -373,7 +375,7 @@ Other dialogs, in the same style (the text is the same in both languages, transl
 | `zks audit import` / `restore` | `zks wants to add N records from a file to its audit log` / `zks wants to REPLACE its audit log, its list of remembered places and its tamper check with the ones in a backup.` with WARNING lines first when the backup is older or differs. |
 | `zks config set`/`unset` | `zks wants to send a copy of its audit log (names, places and times, never values) to this Google Sheets address: ...`, or to use/stop using a separate browser profile for captures. |
 
-A dialog is never cut: at most 25 lines (20 writes plus 5 lines of header and notes), 420 characters per line and 6000 in total (`too_many_operations` / `dialog_too_long` otherwise). Control, direction and zero-width characters in names or paths are shown as `?`; the accented letters of Spanish, French, German and Portuguese (`á ñ ü ç ã œ`...), `¿` and `¡` are kept; look-alike letters from other alphabets (Cyrillic, Greek, `ǀ ı ſ`...) are also shown as `?`, and so are letters outside Latin-1 (for example Polish, Czech, Hungarian or Romanian `ł ő ș ž`): this is on purpose, as protection against look-alike characters. The language is looked up when the first dialog is about to be shown, never for commands that do not ask. An apply whose writes are all covered by a remembered approval shows no dialog, so these size limits do not apply to it.
+A dialog is never cut: at most 26 lines (20 writes plus 6 lines of header and notes), 420 characters per line and 6000 in total (`too_many_operations` / `dialog_too_long` otherwise). Control, direction and zero-width characters in names or paths are shown as `?`; the accented letters of Spanish, French, German and Portuguese (`á ñ ü ç ã œ`...), `¿` and `¡` are kept; look-alike letters from other alphabets (Cyrillic, Greek, `ǀ ı ſ`...) are also shown as `?`, and so are letters outside Latin-1 (for example Polish, Czech, Hungarian or Romanian `ł ő ș ž`): this is on purpose, as protection against look-alike characters. The language is looked up when the first dialog is about to be shown, never for commands that do not ask. An apply whose writes are all covered by a remembered approval shows no dialog, so these size limits do not apply to it.
 
 ## Trusted destinations
 

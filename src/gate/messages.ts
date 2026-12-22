@@ -347,22 +347,22 @@ function kindText(lang: Lang, op: Operation): string {
   }
 }
 
-/** The line under the writes that explains "Remember..."; one line, within the limit. */
-function alwaysNote(lang: Lang, buttons: Buttons, places: Operation[]): string {
+/** The two lines under the writes that explain "Remember...": the places it covers, and what still asks. */
+function alwaysNote(lang: Lang, buttons: Buttons, places: Operation[]): [covers: string, asks: string] {
   const en = lang === "en";
   const head = en
-    ? `"${buttons.remember}" saves now and stops asking, for a time you choose, for the values marked NEW, at: `
-    : `"${buttons.remember}" guarda y, por un tiempo a elegir, no pregunta por los valores marcados NUEVO, en: `;
+    ? `"${buttons.remember}" saves now and stops asking, for a time you choose, in every project, for the values marked NEW, at: `
+    : `"${buttons.remember}" guarda y deja de preguntar, por un tiempo, en todo proyecto, por los valores marcados NUEVO, en: `;
   const tail = en
-    ? ". Another value, or another source for the same name, asks again. Rotations and clipboard reads still ask. Undo: zks trust list, then zks trust remove <key>."
-    : ". Otro valor, u otra fuente del mismo nombre, vuelve a preguntar. Las rotaciones y las lecturas del portapapeles siguen preguntando. Deshacer: zks trust list y zks trust remove <clave>.";
+    ? "Another value, or another source for the same name, asks again. Rotations and clipboard reads still ask. Undo: zks trust list, then zks trust remove <key>."
+    : "Otro valor, u otra fuente del mismo nombre, vuelve a preguntar. Las rotaciones y las lecturas del portapapeles siguen preguntando. Deshacer: zks trust list y zks trust remove <clave>.";
   const scopes = [...new Set(places.map((op) => scopeText(lang, op)))].join("; ");
   // Too many places to name each one: say which kind of place each line marked NEW has.
   const kinds = [...new Set(places.map((op) => kindText(lang, op)))].join(", ");
   const generic = en ? `the whole place of each of those lines (${kinds})` : `el lugar completo de cada una de esas líneas (${kinds})`;
   const bare = en ? "the whole place of each of those lines" : "el lugar completo de cada una de esas líneas";
-  const room = DIALOG_LINE_LIMIT - head.length - tail.length;
-  return head + [scopes, generic, bare].find((text) => text.length <= room)! + tail;
+  const room = DIALOG_LINE_LIMIT - head.length - 1;
+  return [`${head}${[scopes, generic, bare].find((text) => text.length <= room)!}.`, tail];
 }
 
 /** The lines of an apply or rotate dialog: header, one line per write, a blank line and the notes. */
@@ -401,7 +401,7 @@ function writesLines(lang: Lang, buttons: Buttons, input: Parameters<Messages["w
   }
   const footer: string[] = [];
   if (clipboard.length > 0) footer.push(en ? `This reads the clipboard: ${clipboard.join(", ")}.` : `Esto lee el portapapeles: ${clipboard.join(", ")}.`);
-  if (newPlaces.length > 0) footer.push(alwaysNote(lang, buttons, newPlaces));
+  if (newPlaces.length > 0) footer.push(...alwaysNote(lang, buttons, newPlaces));
   return footer.length > 0 ? [...lines, "", ...footer] : lines;
 }
 

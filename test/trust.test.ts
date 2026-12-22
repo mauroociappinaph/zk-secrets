@@ -121,7 +121,8 @@ test("S10: a mixed apply shows every write and marks only the new destinations",
     "- STRIPE (secret) -> GitHub ACME/api, as secret; value: from the Keychain app/stripe",
     "- STRIPE (secret) -> AWS SSM /app/STRIPE (sa-east-1, role w@123456789012, profile prod); value: from the Keychain app/stripe [NEW place]",
     "",
-    '"Remember..." saves now and stops asking, for a time you choose, for the values marked NEW, at: AWS profile prod, role w@123456789012, region sa-east-1 (any name). Another value, or another source for the same name, asks again. Rotations and clipboard reads still ask. Undo: zks trust list, then zks trust remove <key>.',
+    '"Remember..." saves now and stops asking, for a time you choose, in every project, for the values marked NEW, at: AWS profile prod, role w@123456789012, region sa-east-1 (any name).',
+    'Another value, or another source for the same name, asks again. Rotations and clipboard reads still ask. Undo: zks trust list, then zks trust remove <key>.',
   ]);
 });
 
@@ -242,7 +243,7 @@ test("S10: the three-button dialog maps only explicit answers; everything else d
   const linux = answer("always\n");
   assert.equal(await createMacDialogs(linux.exec, "linux").approveWithTrust("t", ["a"]), "deny");
   const big = answer("always\n");
-  assert.equal(await createMacDialogs(big.exec, "darwin").approveWithTrust("t", Array(26).fill("x")), "deny");
+  assert.equal(await createMacDialogs(big.exec, "darwin").approveWithTrust("t", Array(27).fill("x")), "deny");
   assert.equal(linux.calls.length + big.calls.length, 0);
 });
 

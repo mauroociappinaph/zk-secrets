@@ -16,7 +16,7 @@ import { SYSTEM_LIBEXEC, installLayout, zksPaths } from "./platform/paths.ts";
 import { fixPermissions } from "./platform/permissions.ts";
 import { NO_PINS, TOOLS_FILE, TOOL_NAMES, parseToolPins, pinnedExec, resolveTools, sha256File, type ToolPaths, type ToolPins } from "./platform/tools.ts";
 import { createTrustFile } from "./policy/trust-file.ts";
-import { isTrustActive, loadTrust } from "./policy/trust.ts";
+import { coversNothing, isTrustActive, loadTrust } from "./policy/trust.ts";
 import { TOKEN_ACCOUNTS, run, type Deps, type ZksConfig } from "./run.ts";
 import { createAwsClientFactory } from "./sinks/aws-clients.ts";
 import { createSinks } from "./sinks/index.ts";
@@ -154,7 +154,7 @@ export async function main(identity: Identity): Promise<number> {
         mirror: { sheetsWebhook: Boolean((await readConfig()).sheets?.webhookUrl) },
         trust: trust.valid ? "ok" : "invalid",
         // A place may have several entries, one per approval.
-        trustedDestinations: new Set(trust.destinations.filter((d) => isTrustActive(d, Date.now())).map((d) => d.key)).size,
+        trustedDestinations: new Set(trust.destinations.filter((d) => isTrustActive(d, Date.now()) && !coversNothing(d)).map((d) => d.key)).size,
       };
     },
     fixPermissions: () => fixPermissions(paths),

@@ -107,7 +107,7 @@ Capture straight into the Keychain item the app expects. Example: a tool that re
 - If the human pastes a secret in chat: do not use it, do not repeat it, do not write it anywhere. Say it is now exposed and recommend rotating it, then capture a new one yourself.
 - Literal `value` is only for `sensitive: false` variables. Every `source` needs `"sensitive": true`; zks rejects a source on a non-sensitive variable. If in doubt, mark it sensitive.
 - Never use the Keychain service `zks` as a source: it holds zks's own tokens and is rejected. `zks capture` writes it only for `vercel`, `railway`, `supabase` and `sheets-hmac`, from their pinned origins, and never fills from it.
-- At most 20 writes per apply (`too_many_operations`), 300 characters per dialog line and 6000 per dialog (`dialog_too_long`); split with `--only` / `--target`.
+- At most 20 writes per apply (`too_many_operations`), 420 characters per dialog line and 6000 per dialog (`dialog_too_long`); split with `--only` / `--target`.
 - Never edit `~/.config/zks/trust.json` or read the `zks`/`trust-hmac` Keychain item. Only the human adds trust, with **Remember...** in the dialog (15 minutes, 1 hour, 8 hours or always for a destination; 15 minutes or 1 hour for one exact `zks run` command); never tell them which time to pick, and expect the dialog again once a timed trust ends (`trustedUntil` in the output), and for any value not approved at that destination; you may run `zks trust list` and `zks trust remove <key>`.
 
 ## Workflow

@@ -37,8 +37,9 @@ export function lockTrustFile(paths: ZksPaths): () => void {
   const lock = new DatabaseSync(paths.trustLock);
   try {
     lock.exec("PRAGMA busy_timeout=5000; BEGIN EXCLUSIVE");
-  } catch {
+  } catch (error) {
     lock.close();
+    if (!/locked|busy/i.test(String(error))) throw new Error(`cannot lock trust.json with ${paths.trustLock}; nothing was changed`, { cause: error });
     throw new Error("another zks process is changing trust.json; nothing was changed, try again");
   }
   return () => lock.close();

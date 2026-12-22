@@ -111,7 +111,8 @@ test("S5: the approval dialog shows the real destination of every write", async 
     "- STRIPE_SECRET_KEY (secret) -> Railway project p1 (environment e1, service s1); value: from the Keychain hismia/stripe [NEW place]",
     "- STRIPE_SECRET_KEY (secret) -> Supabase project abcdefghijklmnopqrst; value: from the Keychain hismia/stripe [NEW place]",
     "",
-    '"Remember..." saves now and stops asking, for a time you choose, for the values marked NEW, at: the whole place of each of those lines (Vercel team, AWS profile + role + region, GitHub owner, Railway project, Supabase project). Another value, or another source for the same name, asks again. Rotations and clipboard reads still ask. Undo: zks trust list, then zks trust remove <key>.',
+    '"Remember..." saves now and stops asking, for a time you choose, in every project, for the values marked NEW, at: Vercel team team_1 (all its projects); AWS profile prod, role w@123456789012, region sa-east-1 (any name); AWS profile default, no role, region sa-east-1 (any name); GitHub owner acme (all its repositories); Railway project p1; Supabase project abcdefghijklmnopqrst.',
+    'Another value, or another source for the same name, asks again. Rotations and clipboard reads still ask. Undo: zks trust list, then zks trust remove <key>.',
   ]);
 });
 
@@ -151,7 +152,7 @@ test("S5: dialog lines are reduced to printable ASCII and an oversized dialog is
   assert.ok(script.includes('with title "t?"'));
 
   const big = fakeExec(() => ({ stdout: Buffer.from("approve\n") }));
-  assert.equal(await createMacDialogs(big.exec, "darwin").approve("t", Array(26).fill("x")), false);
+  assert.equal(await createMacDialogs(big.exec, "darwin").approve("t", Array(27).fill("x")), false);
   assert.equal(big.calls.length, 0);
 });
 

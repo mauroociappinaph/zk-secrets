@@ -32,6 +32,7 @@ import {
   updateTrust,
   valueDigest,
   type TrustDuration,
+  type TrustedDestination,
   type TrustedValue,
   type TrustFile,
   type TrustStore,
@@ -403,13 +404,20 @@ function trustIo(deps: Deps): TrustStore {
 /**
  * Trusts from now on a command, or the values approved at each place, and returns when that ends (undefined: never).
  * trust.json is read again here, so what `zks trust remove` dropped while the dialog was open stays dropped. Ended
- * entries are dropped too, and so is one without values (a command, or a place saved before 3.6.1) that is saved again.
+ * entries are dropped too, and so is what this approval replaces: a command, a place saved before 3.6.1, and an
+ * older value of the same name at the same place.
  */
 async function rememberTrust(deps: Deps, approved: Array<{ key: string; values?: TrustedValue[] }>, time: TrustDuration | "always", agent: string): Promise<string | undefined> {
   const now = deps.now();
   const until = time === "always" ? {} : { expiresAt: new Date(now.getTime() + TRUST_DURATIONS_MS[time]).toISOString() };
+  const keep = (d: TrustedDestination): TrustedDestination[] => {
+    const replaced = approved.find((a) => a.key === d.key);
+    if (!isTrustActive(d, now.getTime()) || (replaced && d.values === undefined)) return [];
+    const values = d.values?.filter((v) => !replaced?.values?.some((r) => r.name === v.name));
+    return values === undefined ? [d] : values.length === 0 ? [] : [{ ...d, values }];
+  };
   await updateTrust(trustIo(deps), (destinations) => [
-    ...destinations.filter((d) => isTrustActive(d, now.getTime()) && !(d.values === undefined && approved.some((a) => a.key === d.key))),
+    ...destinations.flatMap(keep),
     ...approved.map((a) => ({ ...a, addedAt: now.toISOString(), addedBy: agent, ...until })),
   ]);
   return until.expiresAt;

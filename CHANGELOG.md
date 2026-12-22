@@ -14,6 +14,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ### Changed
 - Places remembered before this version ask once more: they do not say which values were approved. Choose "Remember..." again to replace them. Remembered `zks run` commands are not affected.
 - `zks trust list` shows in `values` the names each entry covers. A place may have several entries, each with its own end; `zks trust remove` drops them all.
+- The note about "Remember..." takes two lines, so it names more places before it falls back to their kinds. Approving another source for a name at a place ends the approval of the old one.
 - A `trust.json` that is a symlink is refused when zks has to change it.
 
 ## [3.6.0] - 2026-12-22

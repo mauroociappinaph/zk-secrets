@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { spawn } from "node:child_process";
-import { existsSync, mkdirSync, readFileSync, readdirSync, realpathSync, statSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, readFileSync, lstatSync, readdirSync, realpathSync, renameSync, statSync, symlinkSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { DatabaseSync } from "node:sqlite";
 import { test } from "node:test";
@@ -246,10 +246,10 @@ test("A4: the dialog says what Remember... covers, in both languages", async () 
     const t = await setup(BASE, lang);
     const first = await t.go(["apply", "--only", "API_KEY"], "always");
     assert.ok(lineOf(first.lines, "API_KEY").endsWith(marks[0]), first.lines.join("\n"));
-    assert.match(first.lines.at(-1)!, note);
+    assert.match(first.lines.slice(-2).join(" "), note);
     const second = await t.go(["apply", "--only", "DB_HOST"]);
     assert.ok(lineOf(second.lines, "DB_HOST").endsWith(marks[1]), second.lines.join("\n"));
-    assert.match(second.lines.at(-1)!, note);
+    assert.match(second.lines.slice(-2).join(" "), note);
   }
 });
 
@@ -327,6 +327,7 @@ test("A5: a write cut in the middle leaves the old trust.json whole, and the fil
   // The system cuts the write of the other process: no file of it may pass 2 blocks, and trust.json is larger.
   const child = removeInAnotherProcess(t, "github:owner-0", join(t.cwd, "ready"), ["/bin/sh", "-c", 'ulimit -f 2; exec "$@"', "sh"]);
   assert.notEqual(await child.exited, 0, child.output());
+  assert.ok(existsSync(join(t.cwd, "ready")), "it was cut while changing the file, not before");
   assert.equal(t.trustText(), before);
   if (child.output() !== "") assert.match(child.output(), /cannot write .*trust\.json/);
   assert.equal((await t.go(["trust", "remove", "github:owner-0"])).exitCode, 0);
@@ -356,4 +357,39 @@ test("A5: a lock that cannot be taken in 5 s is an error and never trust", async
   }
   await assertAsksAndDenies(t, "DB_PASSWORD");
   assert.deepEqual(readdirSync(t.paths.configDir), ["trust.json"], "no temporary file is left");
+});
+
+test("A2: approving another source for a name ends the approval of the old one, and of no other name", async () => {
+  const t = await setup();
+  await t.go(["apply", "--only", "API_KEY,DB_PASSWORD"], "always");
+  t.write({ ...BASE, API_KEY: secret("other") });
+  assert.equal((await t.go(["apply", "--only", "API_KEY"], "1h")).exitCode, 0);
+  assert.deepEqual(t.trusted().map((d) => [d.values!.map((v) => v.name), d.expiresAt !== undefined]), [[["DB_PASSWORD"], false], [["API_KEY"], true]]);
+  t.write(BASE);
+  await assertAsksAndDenies(t, "API_KEY");
+  assert.deepEqual((await t.go(["apply", "--only", "DB_PASSWORD"])).dialogs, []);
+});
+
+test("A5: a trust.json that is a link is never written through, and a broken lock file is not blamed on another process", async () => {
+  const t = await setup();
+  await t.go(["apply", "--only", "API_KEY"], "always");
+  const real = join(t.cwd, "real-trust.json");
+  renameSync(t.paths.trustFile, real);
+  symlinkSync(real, t.paths.trustFile);
+  const before = readFileSync(real, "utf8");
+  assert.equal((await t.go(["trust", "remove", t.key])).exitCode, 1);
+  assert.equal(readFileSync(real, "utf8"), before);
+  assert.ok(lstatSync(t.paths.trustFile).isSymbolicLink());
+
+  writeFileSync(t.paths.trustLock, "not a database, and long enough to be read as one ".repeat(20));
+  const out = await t.go(["trust", "remove", t.key]);
+  assert.equal(out.exitCode, 1);
+  assert.match(out.body.error.message, /cannot lock trust\.json/);
+});
+
+test("A3: doctor does not count a place whose entry covers nothing", async () => {
+  const t = await setup();
+  await saveTrust(t.deps, [{ key: "github:acme", addedAt: "2026-10-01T00:00:00.000Z", addedBy: "x" }]);
+  await t.go(["apply", "--only", "API_KEY"], "always");
+  assert.equal((await t.deps.doctor()).trustedDestinations, 1);
 });
