@@ -402,6 +402,16 @@ export function dependenciesOf(source: SourceSpec | undefined): string[] {
   return [];
 }
 
+/** What the values of `names` are made of: each of them and every variable they are derived from, without its targets. */
+export function valueSpecs(policy: Policy, names: string[]): Array<[name: string, sensitive: boolean, source: SourceSpec | null, value: string | null]> {
+  const used = new Set(names);
+  for (const name of used) for (const dep of dependenciesOf(policy.variables[name]?.source)) used.add(dep);
+  return [...used].map((name) => {
+    const { sensitive, source, value } = policy.variables[name] as VariableSpec;
+    return [name, sensitive, source ?? null, value ?? null];
+  });
+}
+
 /** Reports each reference cycle once, at the variable where it is first entered. */
 function validateCycles(variables: Json, issues: string[]): void {
   const state = new Map<string, "visiting" | "done">();

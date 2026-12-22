@@ -7,6 +7,18 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [3.6.1] - 2026-12-22
+
+### Security
+- **A remembered place now covers only the values you approved there.** Before, "Remember..." skipped the dialog for any variable sent to that place, so an agent that edited the policy could send another Keychain or 1Password item to a remembered file, repository or project without asking. Now a new variable, another source for the same name, a changed fixed value, a changed `sensitive` or a change in a variable it is built from asks again, marked `[NEW value for this place]`.
+- A `zks trust remove` is no longer undone by another zks process that remembers something at the same moment, and `zks audit restore` refuses when the remembered places changed after you approved it. `trust.json` is changed under a lock and replaced whole, so an interrupted write leaves the old file.
+
+### Changed
+- Places remembered before this version ask once more: they do not say which values were approved. Choose "Remember..." again to replace them. Remembered `zks run` commands are not affected.
+- `zks trust list` shows in `values` the names each entry covers. A place may have several entries, each with its own end; `zks trust remove` drops them all.
+- The note about "Remember..." takes two lines, so it names more places before it falls back to their kinds. Approving another source for a name at a place ends the approval of the old one.
+- A `trust.json` that is a symlink is refused when zks has to change it.
+
 ## [3.6.0] - 2026-12-22
 
 ### Added

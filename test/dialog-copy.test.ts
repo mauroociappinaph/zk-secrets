@@ -224,7 +224,7 @@ for (const lang of LANGS) {
       const h = harness({ policy, approve: false, lang, keychain: { "app/key": CANARY } });
       assert.equal((await run(["apply"], h.deps)).exitCode, 3, name);
       check(h, lang, 1);
-      const note = h.human.dialogs[0]!.lines.at(-1)!;
+      const note = h.human.dialogs[0]!.lines.slice(-2).join(" ");
       assert.ok(note.includes(lang === "es" ? es : en), `${name}: ${note}`);
       assert.match(note, lang === "es" ? /rotaciones y las lecturas del portapapeles siguen preguntando/ : /Rotations and clipboard reads still ask/);
       assert.match(note, /zks trust list/);
@@ -269,7 +269,24 @@ test("the Remember... note keeps naming each place of an ordinary two-place appl
     };
     const h = harness({ policy, approve: false, lang, keychain: { "app/key": CANARY } });
     await run(["apply"], h.deps);
-    const note = h.human.dialogs[0]!.lines.at(-1)!;
+    const note = h.human.dialogs[0]!.lines.slice(-2).join(" ");
     assert.ok(note.includes("team_abc123") && note.includes("zks-deploy@123456789012"), note);
+  }
+});
+
+test("the Remember... note names three ordinary places in full, in both languages, each line within the limit", async () => {
+  const aws = { provider: "aws-ssm", region: "us-east-1", prefix: "/a/", profile: "production", roleArn: "arn:aws:iam::123456789012:role/zks-deploy" };
+  const github = { provider: "github", repo: "acme-corporation/web" };
+  const vercel = { provider: "vercel", projectId: "prj_1", teamId: "team_abc123", environments: ["production"] };
+  for (const [lang, words] of [
+    ["en", ["all its repositories", "all its projects", "any name"]],
+    ["es", ["todos sus repositorios", "todos sus proyectos", "cualquier nombre"]],
+  ] as const) {
+    const policy = { version: 1, project: "p", targets: { aws, github, vercel }, variables: { K: { sensitive: true, source: { kind: "keychain", ...keychain }, targets: ["aws", "github", "vercel"] } } };
+    const h = harness({ policy, approve: false, lang, keychain: { "app/key": CANARY } });
+    await run(["apply"], h.deps);
+    check(h, lang, 1);
+    const note = h.human.dialogs[0]!.lines.at(-2)!;
+    for (const word of words) assert.ok(note.includes(word), note);
   }
 });

@@ -13,6 +13,8 @@ import { createSpawnInherited, type Exec, type ExecOptions, type ExecResult } fr
 import { createFileIo } from "../src/platform/files.ts";
 import type { Keychain } from "../src/platform/keychain.ts";
 import type { ToolPaths } from "../src/platform/tools.ts";
+import { zksPaths } from "../src/platform/paths.ts";
+import { lockTrustFile } from "../src/policy/trust-file.ts";
 import type { TrustFile } from "../src/policy/trust.ts";
 import type { Deps, ZksConfig } from "../src/run.ts";
 import { TokenBucketRateLimiter } from "../src/rate-limit/rate-limiter.ts";
@@ -208,6 +210,7 @@ export function harness(
   } = {},
 ): TestHarness {
   const dir = tempDir();
+  const home = tempDir();
   const auditDb = join(dir, "state", "audit.db");
   const files = new Map(Object.entries(options.files ?? {}).map(([k, v]) => [join(dir, k), v]));
   if (options.policy !== undefined) files.set(join(dir, "zks.policy.json"), JSON.stringify(options.policy));
@@ -271,6 +274,7 @@ export function harness(
     writeTrust: async (file) => {
       h.trust = structuredClone(file);
     },
+    lockTrust: () => lockTrustFile(zksPaths(home)),
     doctor: async () => ({ doctor: "fake" }),
     // Never the real fixer: it would chmod the user's ~/.config/zks.
     fixPermissions: async () => ({ fixed: [], failed: [] }),
@@ -278,7 +282,7 @@ export function harness(
     spawnInherited: createSpawnInherited({ home: dir, user: "tester" }),
     randomBytes: (n) => Buffer.alloc(n, 7),
     // A separate temp dir, so ~/Downloads is never the cwd; the real fs calls only touch temp dirs.
-    home: tempDir(),
+    home,
     fileIo: createFileIo(),
   };
   return h;
