@@ -7,6 +7,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Fixed
+- `zks capture login` no longer reports `pending: "2fa"` or `"captcha"` for something that was already on the login page when its time runs out right after the last check.
+
 ## [3.5.0] - 2026-12-22
 
 ### Added

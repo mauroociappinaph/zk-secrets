@@ -379,14 +379,15 @@ async function settle(page, before) {
   for (;;) {
     await sleep(Math.min(250, spec.waitMs));
     const state = await loginState(page);
+    // Read once: a page that is not away must always be returned judged.
+    const late = Date.now() >= deadline;
     if (state.away) {
-      if (++away >= 2) return state;
+      if (++away >= 2 || late) return state;
     } else {
       away = 0;
       const judged = judge(before, state);
-      if (judged.done || Date.now() >= deadline) return judged;
+      if (judged.done || late) return judged;
     }
-    if (Date.now() >= deadline) return state;
   }
 }
 
