@@ -7,7 +7,7 @@ import { callTool, MCP_TOOLS } from "./tools.ts";
 
 const MCP_VERSION = "2024-11-05";
 const SERVER_NAME = "zks";
-const SERVER_VERSION = "3.6.0";
+const SERVER_VERSION = "3.6.1";
 
 interface JsonRpcRequest {
   jsonrpc: "2.0";
