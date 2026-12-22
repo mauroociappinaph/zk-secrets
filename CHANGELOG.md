@@ -7,6 +7,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [3.6.2] - 2026-12-22
+
 ### Changed
 - **"Remember..." of `zks run` now covers the whole project folder.** Any new, removed or changed entry of the Git work tree (`node_modules` included, `.git` excluded) asks again, also one the command itself writes and a file swapped and put back. A folder over 300,000 entries or 10 seconds is not remembered. Commands remembered before this version ask once more. A run approved only this time is as fast as before. When the folder cannot be checked again right before the start, nothing runs: `folder_unchecked`.
 
