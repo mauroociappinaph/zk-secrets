@@ -7,6 +7,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [3.4.0] - 2026-12-22
+
 ### Added
 - **Approve a place for a limited time.** The third button of the apply dialog is now "Remember..." ("Recordar..."). It opens a list: 15 minutes (preselected), 1 hour, 8 hours or Always. When the time ends, zks asks again.
 - `apply` reports `trustedUntil`, and `zks trust list` shows `expiresAt` and `expired` for timed entries.

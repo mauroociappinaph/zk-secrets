@@ -88,5 +88,8 @@ Audit fixes for 3.0.0 (odd/tasks/audit-fixes-3.1.md): db-credential hardening, a
 ### 3.3.0 — released 2026-12-20
 Plain-language approval dialogs in the Mac's language (English or Spanish), with clearer buttons, compact lines and the full KMS key identity. The README explains what each dialog says and what to choose (odd/tasks/release-3.2.1-dialogs.md T6).
 
+### 3.4.0 — released 2026-12-22
+Approve a destination for a limited time: "Remember..." in the apply dialog offers 15 minutes, 1 hour, 8 hours or always, with the end time signed in trust.json.
+
 ### Next
 Nothing is queued. New findings go here with their version, why they were deferred, and their cost while open.
