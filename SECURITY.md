@@ -29,4 +29,6 @@ In scope: anything that lets an agent or another process
 
 Out of scope: the limits zks already documents as limits, above all what an agent running as the **same macOS user** can do (read Keychain items with `/usr/bin/security`, edit `~/.aws/config` or `~/.config/gh`, replace Homebrew binaries, rewrite the local audit log in a tamper-evident way). They are described in the threat model in [docs/architecture.md](./docs/architecture.md) and in the "Honest limits" part of [README.md](./README.md#what-is-guaranteed-and-what-is-not). They are not vulnerabilities; a way around one of zks's checks that does **not** rely on them is.
 
+The same goes for code that `zks deploy` builds and that leaves its process group: it keeps running after the build and, as a program of the same user, could read the token file or the Keychain item (see [Deploy](./README.md#deploy)). `zks deploy` has not been run by the authors against a real Vercel project.
+
 Also out of scope: the providers' own access rules after a write (who can read an SSM SecureString, a Railway variable), and vulnerabilities in `gh`, `op`, `docker`, ego-browser or the providers themselves (report those to their vendors).

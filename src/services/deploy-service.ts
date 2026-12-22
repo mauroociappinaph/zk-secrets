@@ -26,7 +26,7 @@ import { Redactor, secretForms } from "../secret/redactor.ts";
 import { SecretBuffer } from "../secret/secret-buffer.ts";
 import { withToken } from "../sinks/http.ts";
 import { SinkError } from "../sinks/types.ts";
-import { promote, readDeployment, readProject, rollback, type DeploymentState, type ProjectState } from "../sinks/vercel-deploy.ts";
+import { isDeploymentId, isProductionDomain, promote, readDeployment, readLive, readProject, rollback, type AliasJob, type DeploymentState } from "../sinks/vercel-deploy.ts";
 import { SourceError, createResolver } from "../sources/resolve.ts";
 
 const MINUTE = 60_000;
@@ -35,6 +35,7 @@ const LIMITS = { git: MINUTE, version: MINUTE, pull: 5 * MINUTE, build: 45 * MIN
 const POLL_MS = 3_000;
 const READY_POLLS = 100;
 const LIVE_POLLS = 40;
+const CHECK_MS = 5 * MINUTE;
 const HEALTH_MS = 5_000;
 const HEALTH_POLLS = 20;
 const HEALTH_TIMEOUT_MS = 10_000;
@@ -44,6 +45,10 @@ const HEALTHY_IN_A_ROW = 3;
 const STALE_JOB_MS = 3 * MINUTE;
 /** A shorter value matches unrelated text of a bundle, so a search for it says nothing either way. */
 const MIN_SEARCHABLE = 8;
+/** The same for the variables Vercel returned: nobody declared them secret, so shorter ones are not searched. */
+const MIN_PULLED_SEARCHABLE = 16;
+/** Names that frameworks publish on purpose. */
+const PUBLIC_NAME = /^(?:NEXT_PUBLIC|NUXT_PUBLIC|NUXT_ENV|EXPO_PUBLIC|PUBLIC|VITE|REACT_APP|VUE_APP|GATSBY|REDWOOD_ENV|SANITY_STUDIO|STORYBOOK)_/;
 const MAX_SUBJECT = 120;
 /** The credentials file the Vercel CLI reads in its --global-config folder: {"token": "..."}. */
 const CLI_CREDENTIALS = "auth.json";
@@ -87,13 +92,25 @@ interface Context {
 const sleep = (ms: number) => new Promise<void>((resolve) => setTimeout(resolve, ms));
 const pause = (deps: Deps, ms: number) => sleep(deps.deployWaitMs ?? ms);
 
+/** Says on stderr that a step started and, once per minute, that it goes on. The label is fixed text, never a value. */
+async function step<T>(label: string, work: () => Promise<T>): Promise<T> {
+  process.stderr.write(`zks: ${label}\n`);
+  let minutes = 0;
+  const timer = setInterval(() => process.stderr.write(`zks: still ${label} (${++minutes} min)\n`), MINUTE);
+  try {
+    return await work();
+  } finally {
+    clearInterval(timer);
+  }
+}
+
 /**
  * `zks deploy`: builds the approved commit, checks the output, uploads it without publishing, publishes it and
  * puts the previous version back when the health check fails. One dialog, always. stdout is one JSON result.
  */
 export async function deploy(deps: Deps, policy: Policy, agent: string, redactor: Redactor): Promise<RunOutput> {
   const config = policy.deploy;
-  if (config === undefined) throw new PolicyError(["deploy: is missing; describe the project, branch and CLI version there (see README, Deploy)"]);
+  if (config === undefined) throw new PolicyError(["deploy: is missing; describe the project, branch, domain and CLI version there (see README, Deploy)"]);
   const facts: Facts = { promoted: false };
   let lock: DatabaseSync | undefined;
   let store: AuditStore | undefined;
@@ -219,7 +236,7 @@ async function checkCommit(ctx: Context): Promise<void> {
 }
 
 /** Everything that can refuse a deploy without asking and without reading a secret of the project. */
-async function checkBeforeAsking(ctx: Context): Promise<ProjectState> {
+async function checkBeforeAsking(ctx: Context): Promise<AliasJob | null> {
   const { deps, config, facts } = ctx;
   facts.commit = await cleanCommit(ctx);
   const contained = await git(ctx, "merge-base", "--is-ancestor", facts.commit, `refs/remotes/origin/${config.branch}`);
@@ -244,15 +261,24 @@ async function checkBeforeAsking(ctx: Context): Promise<ProjectState> {
   if (project.rolling) {
     throw new DeployError("rolling_release_unsupported", "this project uses Rolling Releases, where zks cannot confirm one live version; turn them off in the Vercel project settings");
   }
-  const { job, production } = project;
-  if (job && ["pending", "in-progress"].includes(job.status) && !(job.requestedAt !== null && job.requestedAt < deps.now().getTime() - STALE_JOB_MS)) {
-    throw new DeployError("production_unknown", `a promotion or rollback to ${job.to} is in progress; wait until it ends`);
+  if (project.job && isRunning(deps, project.job)) {
+    throw new DeployError("production_unknown", `a ${project.job.type} to ${project.job.to} is in progress; wait until it ends`);
   }
-  if (production && !production.serving) {
-    throw new DeployError("production_unknown", `Vercel names ${production.id} as production but says visitors do not get it; promote or delete it in Vercel, then deploy again`);
+  if (!(await isProductionDomain(deps, config))) {
+    throw new DeployError("domain_invalid", `${config.domain} is not a verified production domain of project ${config.projectId} (or it redirects); correct deploy.domain, or the domain in the Vercel project settings`);
   }
-  facts.previous = production?.id ?? null;
-  return project;
+  facts.previous = await readLive(deps, config);
+  return project.job;
+}
+
+/** Vercel gives up a promotion or rollback after STALE_JOB_MS, although it may name it for longer. */
+function isRunning(deps: Deps, job: AliasJob): boolean {
+  return ["pending", "in-progress"].includes(job.status) && !(job.requestedAt !== null && job.requestedAt < deps.now().getTime() - STALE_JOB_MS);
+}
+
+/** The same request, whatever became of it. */
+function isSameJob(a: AliasJob | null, b: AliasJob | null): boolean {
+  return a?.to === b?.to && a?.type === b?.type && a?.requestedAt === b?.requestedAt;
 }
 
 async function deployDialog(ctx: Context) {
@@ -266,6 +292,7 @@ async function deployDialog(ctx: Context) {
     commit: facts.commit!,
     subject: subject.length > MAX_SUBJECT ? `${subject.slice(0, MAX_SUBJECT)}...` : subject,
     branch: config.branch,
+    domain: config.domain,
     dir: deps.cwd,
     variables: config.variables.map((name) => {
       const spec = policy.variables[name] as VariableSpec;
@@ -285,7 +312,7 @@ async function deployDialog(ctx: Context) {
 }
 
 /** After the approval: build, check, upload, promote, verify. Everything it writes is removed on every way out. */
-async function publish(ctx: Context, before: ProjectState, redactor: Redactor, notRemoved: string[]): Promise<void> {
+async function publish(ctx: Context, before: AliasJob | null, redactor: Redactor, notRemoved: string[]): Promise<void> {
   const { deps, policy, config, facts } = ctx;
   const vercelDir = join(deps.cwd, ".vercel");
   const output = join(vercelDir, "output");
@@ -303,6 +330,7 @@ async function publish(ctx: Context, before: ProjectState, redactor: Redactor, n
   for (const signal of SIGNALS) process.on(signal, onSignal);
 
   const secrets = new Map<string, string>();
+  let pulled = new Map<string, string[]>();
   const env: Record<string, string> = {};
   const resolver = createResolver(
     policy.variables,
@@ -327,16 +355,16 @@ async function publish(ctx: Context, before: ProjectState, redactor: Redactor, n
   );
 
   /** Runs one CLI command in its own config folder, which exists only meanwhile and holds the token or nothing. */
-  const cli = async (step: "pull" | "build" | "deploy", args: string[], extra: Record<string, string>, token: string | null, umask?: number): Promise<string> => {
+  const cli = async (command: "pull" | "build" | "deploy", args: string[], extra: Record<string, string>, token: string | null, umask?: number): Promise<string> => {
     const folder = mkdtempSync(join(tmpdir(), "zks-deploy-"));
     let res;
     try {
       if (token !== null) writeFileSync(join(folder, CLI_CREDENTIALS), JSON.stringify({ token }), { flag: "wx", mode: 0o600 });
       res = await deps
-        .exec(ctx.vercel, [step, ...args, "--global-config", folder], {
+        .exec(ctx.vercel, [command, ...args, "--global-config", folder], {
           cwd: deps.cwd,
           env: { ...extra, VERCEL_TELEMETRY_DISABLED: "1" },
-          timeoutMs: LIMITS[step],
+          timeoutMs: LIMITS[command],
           stop: stop.signal,
           umask,
         })
@@ -344,19 +372,24 @@ async function publish(ctx: Context, before: ProjectState, redactor: Redactor, n
     } finally {
       rmSync(folder, { recursive: true, force: true });
     }
-    if (step === "pull") registerPulled(join(vercelDir, PULLED_VARIABLES), log);
-    if (res) process.stderr.write(log.scrub(`${res.stdout.toString("utf8")}${res.stderr.toString("utf8")}`));
+    if (command === "pull") {
+      pulled = readPulled(join(vercelDir, PULLED_VARIABLES));
+      for (const form of [...pulled.values()].flat()) log.register(SecretBuffer.fromString(form));
+    }
+    for (const text of res ? [res.stdout, res.stderr].map((bytes) => log.scrub(bytes.toString("utf8")).trimEnd()) : []) {
+      if (text !== "") process.stderr.write(`${text}\n`);
+    }
     interrupted();
     if (res === null || res.code !== 0) {
-      const why = res === null ? "could not start" : `failed (exit ${res.code}, or more than ${LIMITS[step] / MINUTE} minutes)`;
-      throw new DeployError(step === "deploy" ? "upload_failed" : `${step}_failed`, `vercel ${step} ${why}; its output is on stderr`);
+      const why = res === null ? "could not start" : `failed (exit ${res.code}, or more than ${LIMITS[command] / MINUTE} minutes)`;
+      throw new DeployError(command === "deploy" ? "upload_failed" : `${command}_failed`, `vercel ${command} ${why}; its output is on stderr`);
     }
     return res.stdout.toString("utf8");
   };
-  const withCredentials = (step: "pull" | "deploy", args: string[]): Promise<string> =>
+  const withCredentials = (command: "pull" | "deploy", args: string[]): Promise<string> =>
     withToken(deps.keychain, "vercel", (token) => {
       log.register(SecretBuffer.fromString(token));
-      return cli(step, args, { VERCEL_ORG_ID: config.teamId, VERCEL_PROJECT_ID: config.projectId }, token);
+      return cli(command, args, { VERCEL_ORG_ID: config.teamId, VERCEL_PROJECT_ID: config.projectId }, token);
     });
 
   try {
@@ -372,26 +405,29 @@ async function publish(ctx: Context, before: ProjectState, redactor: Redactor, n
     if (config.commitVariable) env[config.commitVariable] = facts.commit!;
     interrupted();
     for (const path of written) rmSync(path, { recursive: true, force: true });
-    await withCredentials("pull", ["--yes", "--environment=production"]);
+    await step("pulling the project settings and production variables", () => withCredentials("pull", ["--yes", "--environment=production"]));
     await checkCommit(ctx);
     // 022, as in a terminal: a function runs as another user and must be able to read its files.
-    await cli("build", ["--prod"], env, null, 0o022);
-    await checkOutput(output, secrets);
+    await step("building", () => cli("build", ["--prod"], env, null, 0o022));
+    await step("checking the build output", () => checkOutput(ctx, output, secrets, pulled, interrupted));
+    interrupted();
     await checkCommit(ctx);
-    const printed = await withCredentials("deploy", ["--prebuilt", "--prod", "--skip-domain", "--yes"]);
-    const uploaded = await waitReady(ctx, printed, interrupted);
+    interrupted();
+    const printed = await step("uploading", () => withCredentials("deploy", ["--prebuilt", "--prod", "--skip-domain", "--yes"]));
+    const uploaded = await step("waiting until Vercel has the new version ready", () => waitReady(ctx, printed, interrupted));
 
-    const now = await readProject(deps, config);
-    // Vercel may name our own upload here, as the newest production build or because it is the project's first one.
-    const same = now.production?.id === uploaded || (now.production?.id ?? null) === facts.previous;
-    if (!same || JSON.stringify(now.job) !== JSON.stringify(before.job)) {
+    const { job } = await readProject(deps, config);
+    const live = await readLive(deps, config);
+    // Vercel may publish the first version of a project at once.
+    if ((live !== facts.previous && live !== uploaded) || !isSameJob(job, before)) {
       throw new DeployError("production_changed", `production is no longer the version seen before the approval (${facts.previous ?? "none"}); check it in Vercel, then deploy again`);
     }
     interrupted();
-    await goLive(ctx, uploaded);
+    await goLive(ctx, uploaded, before);
   } finally {
     resolver.dispose();
     secrets.clear();
+    pulled.clear();
     log.clear();
     for (const name of Object.keys(env)) delete env[name];
     for (const path of written) {
@@ -405,48 +441,85 @@ async function publish(ctx: Context, before: ProjectState, redactor: Redactor, n
   }
 }
 
-/** The values `vercel pull` wrote (NAME="value", line breaks escaped) are kept out of the shown output too. */
-function registerPulled(path: string, log: Redactor): void {
+/**
+ * The variables `vercel pull` wrote as NAME="value", each with every text its line may stand for: the CLI writes
+ * line breaks as \n and \r and leaves quotes and backslashes as they are; other versions may escape those too.
+ */
+function readPulled(path: string): Map<string, string[]> {
+  const pulled = new Map<string, string[]>();
   let text: string;
   try {
     text = readFileSync(path, "utf8");
   } catch {
-    return;
+    return pulled;
   }
-  for (const [, value] of text.matchAll(/^[^#=\n]+="(.*)"$/gm)) {
-    if (value!.length < MIN_SEARCHABLE) continue;
-    for (const form of [value!, value!.replaceAll("\\n", "\n").replaceAll("\\r", "\r")]) log.register(SecretBuffer.fromString(form));
+  for (const [, name, written] of text.matchAll(/^([^#=\n]+)="(.*)"\r?$/gm)) {
+    const raw = written!.replaceAll("\\n", "\n").replaceAll("\\r", "\r");
+    const unescaped = written!.replace(/\\(.)/g, (_all, c: string) => (c === "n" ? "\n" : c === "r" ? "\r" : c));
+    pulled.set(name!, [...new Set([written!, raw, unescaped])]);
   }
+  return pulled;
 }
 
-/** Refuses an output that publishes the sources or holds a secret. Errors name the file and variable, never the value. */
-async function checkOutput(output: string, secrets: Map<string, string>): Promise<void> {
+/** Whether a pulled variable must not be in the public files. VERCEL_* are facts of the build, except its tokens. */
+function isPrivatePulled(name: string, value: string): boolean {
+  if (value.length < MIN_PULLED_SEARCHABLE || PUBLIC_NAME.test(name)) return false;
+  if (/^VERCEL_/.test(name) && !/TOKEN|SECRET/.test(name)) return false;
+  if (!/^https?:\/\//i.test(value) || !URL.canParse(value)) return true;
+  const url = new URL(value);
+  return url.username !== "" || url.password !== "" || url.search !== "";
+}
+
+/**
+ * Refuses an output that publishes the sources or holds a secret. Errors name the file and variable, never the
+ * value. Everything in static is public; the rest (functions, configuration) stays on the server.
+ */
+async function checkOutput(ctx: Context, output: string, secrets: Map<string, string>, pulled: Map<string, string[]>, interrupted: () => void): Promise<void> {
   const staticDir = join(output, "static");
   if (!lstatSync(staticDir, { throwIfNoEntry: false })?.isDirectory()) {
     throw new DeployError("output_missing", "the build left no .vercel/output/static folder; run zks deploy where vercel build writes it (the root of the repository)");
   }
-  const needles: Needle[] = [...secrets].filter(([, value]) => value.length >= MIN_SEARCHABLE).flatMap(([variable, value]) => secretForms(value).map((form) => ({ variable, bytes: Buffer.from(form) })));
-  const publicNeedles: Needle[] = [...needles, { variable: null, bytes: Buffer.from("sourceMappingURL=") }];
-  const root = await realpath(output);
-  const unreadable = (path: string) => new DeployError("output_unreadable", `zks cannot check ${path} of the build output (a broken link, or one that leaves the output)`);
+  const deadline = Date.now() + (ctx.deps.deployCheckMs ?? CHECK_MS);
+  const goOn = () => {
+    interrupted();
+    if (Date.now() >= deadline) throw new DeployError("check_timeout", `the build output could not be checked in ${CHECK_MS / MINUTE} minutes; make it smaller`);
+  };
+  const toNeedles = (variable: string, value: string): Needle[] => secretForms(value).map((form) => ({ variable, bytes: Buffer.from(form) }));
+  const needles = [...secrets].filter(([, value]) => value.length >= MIN_SEARCHABLE).flatMap(([name, value]) => toNeedles(name, value));
+  // The same value under a public name, or as a plain value of the policy, is public.
+  const published = new Set([...pulled].filter(([name]) => PUBLIC_NAME.test(name)).flatMap(([, forms]) => forms));
+  for (const { sensitive, value } of Object.values(ctx.policy.variables)) if (!sensitive && value !== undefined) published.add(value);
+  const publicNeedles: Needle[] = [
+    ...needles,
+    ...[...pulled].flatMap(([name, forms]) => forms.filter((form) => isPrivatePulled(name, form) && !published.has(form)).flatMap((form) => toNeedles(name, form))),
+    { variable: null, bytes: Buffer.from("sourceMappingURL=") },
+  ];
+  const inside = { output: `${await realpath(output)}/`, public: `${await realpath(staticDir)}/` };
+  const unreadable = (path: string) =>
+    new DeployError("output_unreadable", `zks cannot check ${path} of the build output (a broken link, or one to a folder outside ${path.startsWith("static/") ? "static" : "the output"})`);
   const walk = async (dir: string, isPublic: boolean): Promise<void> => {
     for (const entry of await readdir(dir, { withFileTypes: true })) {
+      goOn();
       const path = join(dir, entry.name);
       const shown = sanitizeLine(relative(output, path));
       const info = await stat(path).catch(() => null);
       if (info?.isDirectory()) {
         if (!entry.isSymbolicLink()) await walk(path, isPublic || path === staticDir);
-        // A linked folder of the output is checked where it really is.
-        else if (!`${await realpath(path)}/`.startsWith(`${root}/`)) throw unreadable(shown);
+        // A linked folder is checked where it really is, by the rules of that place: static may only link to static.
+        else if (!`${await realpath(path)}/`.startsWith(isPublic ? inside.public : inside.output)) throw unreadable(shown);
         continue;
       }
       if (!info?.isFile()) throw unreadable(shown);
-      const hit = isPublic && /\.map$/i.test(entry.name) ? { variable: null } : await searchFile(path, isPublic ? publicNeedles : needles);
+      const isMap = isPublic && (/\.map$/i.test(entry.name) || /\.map$/i.test(await realpath(path)));
+      const hit = isMap ? { variable: null } : await searchFile(path, isPublic ? publicNeedles : needles, goOn);
       if (hit === null) continue;
       if (hit.variable === null) {
         throw new DeployError("source_map_in_output", `${shown} is a source map or names one, which would publish the source code; turn off browser source maps, or delete them in the build`);
       }
-      throw new DeployError("secret_in_output", `${shown} contains the value of ${hit.variable}; stop the build from writing it (a public prefix such as NEXT_PUBLIC_ does) and replace that secret if it was published before`);
+      throw new DeployError(
+        "secret_in_output",
+        `${shown} contains the value of ${sanitizeLine(hit.variable)}; stop the build from writing it (a public prefix such as NEXT_PUBLIC_ does) and replace that secret if it was published before`,
+      );
     }
   };
   await walk(output, false);
@@ -459,10 +532,11 @@ interface Needle {
 }
 
 /** The first needle a file holds. Read in pieces; the end of each is kept so a needle cut in two is found. */
-async function searchFile(path: string, needles: Needle[]): Promise<Needle | null> {
+async function searchFile(path: string, needles: Needle[], goOn: () => void): Promise<Needle | null> {
   const overlap = Math.max(1, ...needles.map((n) => n.bytes.length)) - 1;
   let tail: Buffer = Buffer.alloc(0);
   for await (const chunk of createReadStream(path)) {
+    goOn();
     const text = Buffer.concat([tail, chunk as Buffer]);
     const hit = needles.find((n) => text.includes(n.bytes));
     if (hit) return hit;
@@ -481,7 +555,7 @@ async function waitReady(ctx: Context, printed: string, interrupted: () => void)
   for (let i = 0; i < READY_POLLS; i++) {
     found = await readDeployment(deps, config, host);
     interrupted();
-    if (typeof found.id !== "string" || !/^dpl_[A-Za-z0-9_]+$/.test(found.id) || found.url !== host || found.projectId !== config.projectId || found.target !== "production") {
+    if (!isDeploymentId(found.id) || found.url !== host || found.projectId !== config.projectId || found.target !== "production") {
       throw new DeployError("deployment_mismatch", `Vercel does not confirm that ${host} is a production build of project ${config.projectId}`);
     }
     facts.deployment = found.id;
@@ -493,17 +567,16 @@ async function waitReady(ctx: Context, printed: string, interrupted: () => void)
   throw new DeployError("deployment_not_ready", `the new version (${facts.deployment}) is ${sanitizeLine(String(found?.readyState))}, not READY; see it in Vercel`);
 }
 
-/** What visitors get, or "unknown" while Vercel does not say so clearly (or its move to target is not finished). */
-function liveVersion(project: ProjectState, target: string): string {
-  if (project.job?.to === target && !["succeeded", "skipped"].includes(project.job.status)) return UNKNOWN;
-  return project.production?.serving ? project.production.id : UNKNOWN;
+/** After a promotion: what visitors get, or "unknown" when Vercel does not say it. */
+function liveNow(ctx: Context): Promise<string> {
+  return readLive(ctx.deps, ctx.config).then((id) => id ?? UNKNOWN, () => UNKNOWN);
 }
 
 /** Reads the live version until it is target or the time is over; the last answer is the result. */
 async function waitLive(ctx: Context, target: string): Promise<string> {
   let live = UNKNOWN;
   for (let i = 0; i < LIVE_POLLS; i++) {
-    live = await readProject(ctx.deps, ctx.config).then((project) => liveVersion(project, target), () => UNKNOWN);
+    live = await liveNow(ctx);
     if (live === target) break;
     await pause(ctx.deps, POLL_MS);
   }
@@ -528,44 +601,58 @@ async function healthy(deps: Deps, url: string): Promise<boolean> {
 }
 
 /** From here on a signal does not stop zks: it ends knowing what is live, or saying that it does not know. */
-async function goLive(ctx: Context, uploaded: string): Promise<void> {
+async function goLive(ctx: Context, uploaded: string, before: AliasJob | null): Promise<void> {
   const { deps, config, facts } = ctx;
   facts.promoted = true;
   facts.live = UNKNOWN;
-  const refused = await promote(deps, config, uploaded).then(() => null, (error: Error) => error.message);
-  facts.live = await waitLive(ctx, uploaded);
-  if (facts.live !== uploaded) {
-    const back = facts.previous ? ` (the version before was ${facts.previous})` : "";
-    throw new DeployError("promote_failed", `zks could not confirm the promotion of ${uploaded}${refused ? `: ${refused}` : ""}; the live version is ${facts.live}${back}; check production in Vercel now`);
-  }
-  if (config.healthUrl === undefined) facts.health = "not_checked";
-  else if (await healthy(deps, config.healthUrl)) facts.health = "ok";
+  const refused = await step("promoting it and confirming what is live", async () => {
+    const error = await promote(deps, config, uploaded).then(() => null, (e: Error) => e.message);
+    facts.live = await waitLive(ctx, uploaded);
+    return error;
+  });
+  const unconfirmed = `zks could not confirm the promotion of ${uploaded}${refused ? `: ${refused}` : ""}; the live version is ${facts.live}${facts.previous ? ` (the version before was ${facts.previous})` : ""}`;
+  if (facts.live !== uploaded && facts.live !== UNKNOWN) throw new DeployError("promote_failed", `${unconfirmed}; check production in Vercel now`);
+
+  // Ours is live, or nobody can say what is: then too, visitors may be getting it.
+  const { healthUrl } = config;
+  if (healthUrl === undefined) facts.health = "not_checked";
   else {
-    facts.health = "failed";
-    await restore(ctx, uploaded);
+    facts.health = (await step("checking the health address", () => healthy(deps, healthUrl))) ? "ok" : "failed";
+    if (facts.health === "failed") await restore(ctx, uploaded, before);
+  }
+  if (facts.live !== uploaded) {
+    throw new DeployError("promote_failed", `${unconfirmed}; ${facts.health === "ok" ? "the health address answers well" : "the site was not checked"}; check production in Vercel now`);
   }
   if (refused !== null) {
     throw new DeployError("promote_unconfirmed", `Vercel answered the promotion with an error (${refused}), but ${uploaded} is live; check production in Vercel before you deploy again`);
   }
 }
 
-/** After a failed health check: puts the previous version back and always throws, saying what is live. */
-async function restore(ctx: Context, uploaded: string): Promise<never> {
+/** After a failed health check: puts the previous version back, asking once, and always throws, saying what is live. */
+async function restore(ctx: Context, uploaded: string, before: AliasJob | null): Promise<never> {
   const { deps, config, facts } = ctx;
-  const failed = `the health check of ${uploaded} failed`;
-  if (facts.previous == null) {
-    throw new DeployError("health_failed", `${failed} and there is no previous version to restore: ${uploaded} is still live; fix it and deploy again`);
+  const failed = `the health check failed after promoting ${uploaded}`;
+  facts.live = await liveNow(ctx);
+  const liveIs = () => `the live version is ${facts.live}`;
+  if (facts.live !== uploaded && facts.live !== UNKNOWN) {
+    throw new DeployError("health_failed", `${failed}, but visitors no longer get it: zks restored nothing and ${liveIs()}`);
   }
-  const current = await readProject(deps, config).then((project) => liveVersion(project, uploaded), () => UNKNOWN);
-  if (current !== uploaded && current !== UNKNOWN) {
-    facts.live = current;
-    throw new DeployError("health_failed", `${failed}; someone else published ${current} meanwhile, so zks restored nothing and ${current} is live`);
+  const { job } = await readProject(deps, config).catch(() => ({ job: null }));
+  // Not ours, not the one seen before the dialog, and one that moved production or still may.
+  if (job && job.to !== uploaded && !isSameJob(job, before) && (isRunning(deps, job) || job.status === "succeeded")) {
+    throw new DeployError("health_failed", `${failed}, but someone else asked for a ${job.type} to ${job.to} (${sanitizeLine(job.status)}), so zks restored nothing; ${liveIs()}; check production in Vercel now`);
   }
-  facts.live = UNKNOWN;
-  const refused = await rollback(deps, config, facts.previous).then(() => null, (error: Error) => error.message);
-  facts.live = await waitLive(ctx, facts.previous);
-  if (facts.live === facts.previous) {
-    throw new DeployError("health_failed", `${failed}; ${facts.previous} is live again. Vercel does not publish new pushes by itself after a restore until the next promotion`);
+  const { previous } = facts;
+  if (previous == null) {
+    throw new DeployError("health_failed", `${failed} and there is no previous version to restore; ${liveIs()}; fix it and deploy again`);
   }
-  throw new DeployError("restore_failed", `${failed} and zks could not confirm the restore${refused ? ` (${refused})` : ""}; the live version is ${facts.live}; run vercel rollback ${facts.previous} now`);
+  const refused = await step("restoring the previous version", async () => {
+    const error = await rollback(deps, config, previous).then(() => null, (e: Error) => e.message);
+    facts.live = await waitLive(ctx, previous);
+    return error;
+  });
+  if (facts.live === previous) {
+    throw new DeployError("health_failed", `${failed}; ${previous} is live again. Vercel does not publish new pushes by itself after a restore until the next promotion`);
+  }
+  throw new DeployError("restore_failed", `${failed} and zks could not confirm the restore${refused ? ` (${refused})` : ""}; ${liveIs()}; run vercel rollback ${previous} now`);
 }

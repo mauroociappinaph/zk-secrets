@@ -363,7 +363,7 @@ Other dialogs, in the same style (the text is the same in both languages, transl
 | Command | What the dialog says (English) |
 | --- | --- |
 | `zks rotate NAME` | `zks wants to rotate NAME in project "my-app": a NEW value replaces the current one in 3 places.` The old value is not cancelled at the services. Always asks. |
-| `zks deploy` | `zks wants to build project "my-app" and publish it in production on Vercel (project prj_..., team team_...).` with the commit, folder, values, the version that is live and what happens if the health check fails. Always asks. |
+| `zks deploy` | `zks wants to build project "my-app" and publish it at www.example.com, in production on Vercel (project prj_..., team team_...).` with the commit, folder, values, the version that is live and what happens if the health check fails. Always asks. |
 | `zks db-credential sweep NAME --all` | `zks wants to delete every temporary database login it created for NAME (...), even the ones that have not expired.` Apps that still use one lose access right now. |
 | `zks capture clipboard`, `capture file` | `zks wants to save what is on the clipboard in the Keychain as SERVICE/ACCOUNT.` (or the file and its size). With an existing item: `zks wants to REPLACE the secret saved ...`. |
 | `zks capture read`/`fill` over an existing item | `zks wants to REPLACE the secret saved in the Keychain as SERVICE/ACCOUNT.` and where the new value comes from. |
@@ -474,6 +474,7 @@ zks run --only DATABASE_URL,STRIPE_SECRET_KEY -- pnpm test
   "teamId": "team_REPLACE_ME",
   "projectId": "prj_REPLACE_ME",
   "branch": "main",
+  "domain": "app.example.com",
   "cli": "48.12.1",
   "variables": ["SENTRY_AUTH_TOKEN", "NEXT_PUBLIC_SITE_URL"],
   "commitVariable": "RELEASE_SHA",
@@ -485,24 +486,27 @@ zks run --only DATABASE_URL,STRIPE_SECRET_KEY -- pnpm test
 |---|---|---|
 | `provider`, `teamId`, `projectId` | yes | `"vercel"` and the full ids (`team_...`, `prj_...`) |
 | `branch` | yes | the commit must be in `origin/<branch>` |
-| `cli` | yes | exact version of the Vercel CLI, for example `48.12.1` (the one zks was checked with), installed in the fixed system `PATH`: `npm install -g vercel@48.12.1` |
+| `domain` | yes | the production domain visitors use, as a bare lower-case host name (`www.example.com`): a verified domain of the project, not a redirect and not tied to a branch or custom environment. **What is live** always means the version the Vercel alias of this domain points to |
+| `cli` | yes | exact version of the Vercel CLI, for example `48.12.1` (its options and files were read in the published code of that version), installed in the fixed system `PATH`: `npm install -g vercel@48.12.1` |
 | `variables` | yes | names of policy variables the build receives; may be `[]`. Clipboard and generated variables (and those built from one) are refused |
 | `commitVariable` | no | environment variable of the build that receives the commit SHA; not a variable of the policy |
 | `healthUrl` | no | `https://` address, without user or password, checked after publishing |
+
+**New, and not yet proven.** The authors have only run `zks deploy` against simulated Git, Vercel CLI and Vercel API, never against a real Vercel project. Use it first on a throwaway project with its own domain, and try a failing `healthUrl` there too, before you point it at a site that matters.
 
 Before the first one: run it in the root of the repository (where `vercel build` writes `.vercel/output`), with `.vercel` in `.gitignore`, the dependencies installed, workspace packages built, and a `zks/vercel` token for that team.
 
 What it does, in order. Every step has a time limit, and any failure, time-out or Ctrl-C before step 6 leaves production as it was:
 
-1. **Checks, before asking.** No file is changed or untracked, the commit is in `origin/<branch>`, the CLI is the exact version, and the project belongs to the team. No variable is read.
-2. **One dialog, every time.** **Deny** or **Approve**, never remembered: project and team, commit and its message, branch, folder, variables with their sources, the version that is live, the health address and what happens if it fails (or that there is no version to restore).
+1. **Checks, before asking.** No file is changed or untracked, the commit is in `origin/<branch>`, the CLI is the exact version, the project belongs to the team, `domain` is a verified production domain of it, and no promotion or rollback is running. No variable is read.
+2. **One dialog, every time.** **Deny** or **Approve**, never remembered: domain, project and team, commit and its message, branch, folder, variables with their sources, the version that is live, the health address and what happens if it fails (or that there is no version to restore).
 3. **Build.** `vercel pull` and `vercel build --prod`. The build gets the listed variables and never the Vercel token.
-4. **Check of the output.** Refused when `.vercel/output/static` is missing, a file there is a source map or contains `sourceMappingURL=`, or any file of `.vercel/output` contains the value of a sensitive variable the build received (as is, or JSON-escaped, URL-encoded, base64, base64url or hex). The commit and the folder are checked again.
+4. **Check of the output.** Refused when `.vercel/output/static` is missing, a file there is a source map or contains `sourceMappingURL=`, or any file of `.vercel/output` contains the value of a sensitive variable the build received (as is, or JSON-escaped, HTML-escaped, with `\u00XX`, URL-encoded, base64, base64url or hex). `static` is also searched for the variables `vercel pull` wrote, when they have 16 characters or more. Not searched: public names (`NEXT_PUBLIC_`, `VITE_`, `PUBLIC_`, `REACT_APP_` and similar), `VERCEL_*` other than tokens, plain `http(s)` addresses without user, password or query, and values that are also under a public name. A linked folder in `static` must stay in `static`. The check takes at most 5 minutes (`check_timeout`). The commit and the folder are checked again.
 5. **Upload without publishing.** `vercel deploy --prebuilt --prod --skip-domain`; Vercel must say it is READY, for production and of this project. If production changed since the dialog, zks stops (`production_changed`).
-6. **Publish and confirm.** zks promotes it and reads from Vercel which version is live.
-7. **Health check.** `healthUrl` must answer 2xx three times in a row within 20 tries (a redirect is a failure). If it does not, zks restores the previous version, confirms it and exits 1. From step 6 on, a signal does not stop zks until it knows what is live.
+6. **Publish and confirm.** zks promotes it and reads the alias of `domain` until it points to the new version.
+7. **Health check.** `healthUrl` must answer 2xx three times in a row within 20 tries (a redirect is a failure). If it does not, zks restores the previous version, confirms it and exits 1. If Vercel does not say what is live after the promotion, the health check still runs: a good answer leaves things as they are (`promote_failed`, `live: "unknown"`, exit 1), a bad one asks for the restore, once. zks does not restore over a promotion or rollback that someone else asked for meanwhile: `health_failed` names it. From step 6 on, a signal does not stop zks until it knows what is live.
 
-- stdout is one JSON object: `commit`, `previous` (`null` when nothing was live), `deployment`, `url`, `promoted`, `live` (a deployment id, or `"unknown"`), `health` (`ok`, `failed` or `not_checked`) and `error`. Exit 0 only when the new version is confirmed live and healthy (or has no health check). What the CLI prints goes to stderr after each step, with the secrets removed.
+- stdout is one JSON object: `commit`, `previous` (`null` when nothing was live), `deployment`, `url`, `promoted`, `live` (a deployment id, or `"unknown"`), `health` (`ok`, `failed` or `not_checked`) and `error`. Exit 0 only when the new version is confirmed live and healthy (or has no health check). stderr says when each step starts and, once per minute, that it goes on; what the CLI prints follows after each step, with the secrets removed.
 - **The token.** Only `vercel pull` and `vercel deploy` get it, in the CLI's own credentials file (mode 600) inside a private temporary folder that exists only while that command runs, never as an argument or environment variable. The build gets an empty CLI folder, so it does not use your own `vercel login` either.
 - **Cleanup.** `.vercel/output` and `.vercel/.env.production.local` (the production variables `vercel pull` writes) are removed on every way out. A file that cannot be removed is named in `notRemoved`.
 - **One at a time** per folder (`deploy_in_progress`).
@@ -513,7 +517,8 @@ What it does, in order. Every step has a time limit, and any failure, time-out o
 | `worktree_dirty`, `commit_changed`, `commit_not_on_branch` | commit or ignore the files it names; push or merge, `git fetch`, and deploy again. A build that rewrites tracked files (for example `next-env.d.ts`) must commit the result or stop writing it |
 | `cli_not_found`, `cli_version_mismatch`, `git_not_found`, `vercel_dir_invalid` | run the command, or make the change, in the message |
 | `value_too_short` | a sensitive variable under 8 characters is refused: so short a text appears in a bundle by chance, so a search for it proves nothing. Use a longer value, or a plain `value` if it is not secret |
-| `source_map_in_output`, `secret_in_output`, `output_missing`, `output_unreadable` | correct the build; the message names the file and the variable, never the value. A public variable must be a plain `value` with `"sensitive": false` |
+| `domain_invalid` | write the production domain exactly as the Vercel project shows it, or verify it there |
+| `source_map_in_output`, `secret_in_output`, `output_missing`, `output_unreadable`, `check_timeout` | correct the build; the message names the file and the variable, never the value. A public variable must be a plain `value` with `"sensitive": false` |
 | `rolling_release_unsupported`, `production_unknown`, `production_changed` | look at the project in Vercel first |
 | `promote_failed`, `promote_unconfirmed`, `restore_failed` | the message and `live` say what visitors get; check production now |
 
@@ -521,9 +526,10 @@ What it does, in order. Every step has a time limit, and any failure, time-out o
 
 - **What zks does not do:** install dependencies, build workspace packages, deploy an API or a database, or check that they fit this version. Do that first, without secrets.
 - **The build code sees its variables**, and also everything `vercel pull` writes: the production variables of the project that Vercel lets the token read. That includes your dependencies, and the install command if the Vercel project runs one. Approve only code you trust. An agent of the same macOS user can also read those files while the build runs, and the token file while pull or upload run (it can read the Keychain too).
-- **The check of the output finds known forms only.** It does not find a value that is compressed, encrypted, split or encoded in another way, the variables Vercel itself returned, or project files a server function takes from outside `.vercel/output`.
+- **Code of the build can outlive it.** When the build ends, zks ends what is left of its process group. A process that left the group on purpose (`setsid`, a daemon) keeps running. Like any program of your user, it could then read the token file during the upload, or the Keychain item. For a hard boundary, build as another macOS user.
+- **The check of the output finds known forms only.** It does not find a value that is compressed, encrypted, split or encoded in another way, a pulled variable in a server function (or a short or excluded one), or project files a server function takes from outside `.vercel/output`.
 - **"Clean" is what git says.** Ignored files (`node_modules`, local `.env*` files) and files git was told not to watch take part in the build and are not checked. `origin/<branch>` is your local copy of it: zks does not contact the Git server.
-- The health check sees one address from your Mac. A restore changes the site only, not a database, and Vercel then stops publishing new pushes by itself until the next promotion.
+- `live` is about `domain` only. Other domains of the project normally move with it, but zks does not read them. The health check sees one address from your Mac. A restore changes the site only, not a database, and Vercel then stops publishing new pushes by itself until the next promotion.
 - If zks or the Mac is killed (`kill -9`, power loss), the cleanup does not run: the token file can stay in `/tmp/zks-deploy-*` until a restart, and production stays as it was at that moment. The next deploy of the folder removes the old `.vercel` files.
 
 ## Inventory

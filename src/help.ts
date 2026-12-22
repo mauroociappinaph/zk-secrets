@@ -175,9 +175,10 @@ Run: the child gets HOME, USER, LOGNAME, LANG, PATH=<cwd>/node_modules/.bin:<fix
   Other files the command uses are not checked. A command that reads the clipboard or names a folder,
   a pipe or a file zks cannot read always asks. A change after the approval and before the start is command_changed (exit 1).
   The command holds the values: \`zks run -- printenv\` shows them, so wrap single commands, never an agent session.
-Deploy (deploy in the policy): {provider: "vercel", teamId, projectId, branch, cli: exact version, variables: [names],
-  commitVariable?, healthUrl?}. Run it at the root of the repository, with dependencies installed and .vercel in
-  .gitignore. Clipboard and generated variables are refused, and so is a secret under 8 characters (value_too_short).
+Deploy (deploy in the policy): {provider: "vercel", teamId, projectId, branch, domain: production host name, cli: exact version,
+  variables: [names], commitVariable?, healthUrl?}. Live means the version the Vercel alias of domain points to.
+  Run it at the root of the repository, with dependencies installed and .vercel in .gitignore. Clipboard and
+  generated variables are refused, and so is a secret under 8 characters (value_too_short).
 Capture: zks/<vercel|railway|supabase|netlify|sheets-hmac> only from their own site (--origin https://vercel.com,
 https://railway.com, https://supabase.com, https://app.netlify.com, https://script.google.com);
 zks/cpanel_<user>_<host>[_<port>] only with --origin https://<host>[:<port>]; never from the clipboard

@@ -6,6 +6,7 @@
     "teamId": "team_REPLACE_ME",
     "projectId": "prj_REPLACE_ME",
     "branch": "main",
+    "domain": "shop.example.com",
     "cli": "48.12.1",
     "variables": ["LOG_LEVEL"],
     "commitVariable": "RELEASE_SHA",

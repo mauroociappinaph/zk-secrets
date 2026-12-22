@@ -1,17 +1,22 @@
 import assert from "node:assert/strict";
 import { chmodSync, existsSync, mkdirSync, readdirSync, readFileSync, statSync, symlinkSync, writeFileSync } from "node:fs";
+import { spawnSync } from "node:child_process";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { test } from "node:test";
 import { setTimeout as sleep } from "node:timers/promises";
+import { createSheetsMirror } from "../src/audit/mirror.ts";
+import { openAuditStore } from "../src/audit/store.ts";
 import type { Lang } from "../src/gate/messages.ts";
 import { HELP_TEXT } from "../src/help.ts";
 import { MCP_TOOLS } from "../src/mcp/tools.ts";
 import { createExec, type ExecOptions, type ExecResult } from "../src/platform/exec.ts";
+import { zksPaths } from "../src/platform/paths.ts";
+import { saveTrust } from "../src/policy/trust.ts";
 import { run } from "../src/run.ts";
-import { CANARY, assertPlainDialog, auditBytes, harness, parse, tempDir, type FetchCall } from "./helpers.ts";
+import { CANARY, assertPlainDialog, auditBytes, fakeKeychain, harness, parse, tempDir, type FetchCall } from "./helpers.ts";
 
-// E1-E9 of `zks deploy`, through run([...], deps) with a fake git, Vercel CLI and Vercel API.
+// E1-E14 of `zks deploy`, through run([...], deps) with a fake git, Vercel CLI and Vercel API.
 
 const TOKEN = "vcp_zks0canary0vercel0token";
 const PULLED = "pulled-production-value-91c4";
@@ -20,6 +25,7 @@ const OTHER_SHA = "f".repeat(40);
 const GIT = "/fake/bin/git";
 const VERCEL = "/fake/bin/vercel";
 const HOST = "acme-web-abc123.vercel.app";
+const DOMAIN = "www.acme.example";
 const HEALTH = "https://acme.example/api/health";
 const API = "https://api.vercel.com";
 
@@ -28,6 +34,7 @@ const deployPolicy = {
   teamId: "team_1",
   projectId: "prj_1",
   branch: "main",
+  domain: DOMAIN,
   cli: "48.12.1",
   variables: ["SENTRY_AUTH_TOKEN", "NEXT_PUBLIC_URL"],
   commitVariable: "RELEASE_SHA",
@@ -66,9 +73,12 @@ interface World {
   ignored: boolean;
   subject: string;
   version: string;
-  /** targets.production of the project, or null when nothing was ever published. */
-  live: { id: string; readySubstate?: string } | null;
+  /** The deployment the alias of the domain points to; null when it was never published. */
+  live: string | null;
   project: Record<string, unknown>;
+  /** Fields of the project domain and of its alias that differ from a healthy production domain. */
+  domain: Record<string, unknown>;
+  alias: Record<string, unknown>;
   deployment: Record<string, unknown>;
   health: (n: number) => number;
   /** Files the build writes under .vercel/output. */
@@ -86,8 +96,10 @@ function setup(change: Partial<World> = {}, options: { deploy?: unknown; approve
     ignored: true,
     subject: "feat: new checkout",
     version: "48.12.1\n",
-    live: { id: "dpl_old", readySubstate: "PROMOTED" },
+    live: "dpl_old",
     project: {},
+    domain: {},
+    alias: {},
     deployment: {},
     health: () => 200,
     output: { "static/index.html": "<h1>hi</h1>", "functions/api.func/index.js": "module.exports = 1" },
@@ -119,14 +131,21 @@ function setup(change: Partial<World> = {}, options: { deploy?: unknown; approve
       const custom = world.onApi(call, key);
       if (custom !== undefined) return custom;
       if (key === "GET /v9/projects/prj_1") {
-        return { body: { id: "prj_1", accountId: "team_1", rollingRelease: null, targets: { production: world.live }, lastAliasRequest: null, ...world.project } };
+        assert.equal(url.searchParams.get("rollbackInfo"), "true");
+        // targets.production lies on purpose: only the alias of the domain says what visitors get.
+        return { body: { id: "prj_1", accountId: "team_1", rollingRelease: null, targets: { production: { id: "dpl_decoy", readySubstate: "PROMOTED" } }, lastAliasRequest: null, ...world.project } };
+      }
+      if (key === READ_DOMAIN) return { body: { name: DOMAIN, projectId: "prj_1", verified: true, redirect: null, gitBranch: null, ...world.domain } };
+      if (key === READ_LIVE) {
+        if (world.live === null) return { status: 404, body: { error: { code: "not_found" } } };
+        return { body: { uid: "a1", alias: DOMAIN, projectId: "prj_1", deploymentId: world.live, ...world.alias } };
       }
       if (key === `GET /v13/deployments/${HOST}`) {
         return { body: { id: "dpl_new", url: HOST, projectId: "prj_1", target: "production", readyState: "READY", readySubstate: "STAGED", ...world.deployment } };
       }
       const moved = /^POST \/(?:v10\/projects\/prj_1\/promote|v1\/projects\/prj_1\/rollback)\/(dpl_\w+)$/.exec(key);
       assert.ok(moved, `unexpected API call ${key}`);
-      world.live = { id: moved[1]!, readySubstate: "PROMOTED" };
+      world.live = moved[1]!;
       return { status: 201, body: {} };
     },
   });
@@ -210,8 +229,13 @@ async function go(h: ReturnType<typeof harness>, argv = ["deploy"]) {
 }
 
 const records = async (h: ReturnType<typeof harness>) => parse((await run(["audit", "list"], h.deps)).stdout).records as Array<Record<string, any>>;
+const READ_PROJECT = "GET /v9/projects/prj_1";
+const READ_DOMAIN = `GET /v9/projects/prj_1/domains/${DOMAIN}`;
+const READ_LIVE = `GET /v4/aliases/${DOMAIN}`;
 const PROMOTE = "POST /v10/projects/prj_1/promote/dpl_new";
 const RESTORE = "POST /v1/projects/prj_1/rollback/dpl_old";
+/** A promote or rollback as the project reports it, requested `age` ms before the (fixed) clock of the harness. */
+const job = (to: string, status: string, age = 1_000) => ({ toDeploymentId: to, jobStatus: status, type: "promote", requestedAt: Date.parse("2026-11-04T12:00:00.000Z") - age });
 const uploadedOrPromoted = (events: string[]) => events.filter((e) => e === "deploy" || e.startsWith("POST"));
 
 /** Nothing of the deploy is left: build output, pulled variables, credentials, signal handlers. */
@@ -241,6 +265,12 @@ test("E1: the deploy object is validated strictly and every issue is listed", as
     [{ teamId: "acme" }, /^deploy\.teamId: must match/],
     [{ projectId: "../x" }, /^deploy\.projectId: must match/],
     [{ branch: "a..b" }, /^deploy\.branch: must match/],
+    [{ domain: undefined }, /^deploy\.domain: must be a bare host name/],
+    [{ domain: "https://www.acme.example" }, /^deploy\.domain: must be a bare host name/],
+    [{ domain: "www.acme.example/x" }, /^deploy\.domain: must be a bare host name/],
+    [{ domain: "www.acme.example:443" }, /^deploy\.domain: must be a bare host name/],
+    [{ domain: "WWW.acme.example" }, /^deploy\.domain: must be a bare host name/],
+    [{ domain: "acme" }, /^deploy\.domain: must be a bare host name/],
     [{ cli: "latest" }, /^deploy\.cli: must be an exact version/],
     [{ cli: "^48.12.1" }, /^deploy\.cli: must be an exact version/],
     [{ variables: "SENTRY_AUTH_TOKEN" }, /^deploy\.variables: must be a list/],
@@ -264,6 +294,15 @@ test("E1: the deploy object is validated strictly and every issue is listed", as
     assert.equal(res.json.error.issues.length, 1, JSON.stringify(change));
     assert.deepEqual(events, []);
   }
+  // All of them in one answer, also the ones that follow the sources of the variables, whatever else is wrong.
+  const all = setup({}, { deploy: { ...deployPolicy, cli: "latest", token: "x", variables: ["PASTED", "SIGNING_URL", "NOPE"] } });
+  const listed = (await go(all.h)).json.error.issues.join("\n");
+  for (const issue of [/deploy\.cli/, /deploy\.token/, /"PASTED" reads the clipboard/, /"SIGNING_URL" is generated/, /unknown variable "NOPE"/]) assert.match(listed, issue);
+  // Broken variables are reported too, never followed into an exception.
+  const broken = setup({}, { deploy: { ...deployPolicy, variables: ["A", "B", "C", "D", "E"] } });
+  const odd = { A: null, B: "x", C: { source: { kind: "template", template: 5 } }, D: { source: { kind: "public-key" } }, E: { source: { kind: "template", template: "${E}${NOPE}" } } };
+  broken.h.files.set(join(broken.h.dir, "zks.policy.json"), JSON.stringify({ ...policyWith({ ...deployPolicy, variables: Object.keys(odd) }), variables: odd }));
+  assert.equal((await go(broken.h)).json.error.code, "invalid_policy");
   const missing = setup({}, { deploy: undefined });
   const res = await go(missing.h);
   assert.equal(res.exitCode, 2);
@@ -295,11 +334,11 @@ for (const lang of ["en", "es"] as const) {
     assert.equal(dialog.kind, "approve", "never the dialog with Remember...");
     assertPlainDialog(dialog, lang, [CANARY, TOKEN]);
     const text = dialog.lines.join("\n");
-    for (const part of ["prj_1", "team_1", SHA, "feat: new checkout", "main", h.dir, "SENTRY_AUTH_TOKEN", "app/sentry", "NEXT_PUBLIC_URL", "RELEASE_SHA", HEALTH, "dpl_old"]) {
+    for (const part of ["prj_1", "team_1", SHA, "feat: new checkout", "main", h.dir, "SENTRY_AUTH_TOKEN", "app/sentry", "NEXT_PUBLIC_URL", "RELEASE_SHA", HEALTH, DOMAIN, "dpl_old"]) {
       assert.ok(text.includes(part), `${part} is shown`);
     }
     assert.match(text, lang === "es" ? /vuelve a poner la versión anterior/ : /puts the previous version .* back/);
-    assert.deepEqual(events, ["version", "GET /v9/projects/prj_1", "dialog"], "no secret is read and nothing else runs");
+    assert.deepEqual(events, ["version", READ_PROJECT, READ_DOMAIN, READ_LIVE, "dialog"], "no secret is read and nothing else runs");
     assert.deepEqual(cli.map((c) => c.step), ["version"]);
     const audit = await records(h);
     assert.deepEqual(
@@ -347,7 +386,16 @@ test("E3: before the dialog, a wrong repository, CLI or project stops everything
     ["git_failed", { head: "" }, /git/],
     ["project_mismatch", { project: { accountId: "team_other" } }, /team_1/],
     ["rolling_release_unsupported", { project: { rollingRelease: { stages: [] } } }, /Rolling Releases/],
-    ["production_unknown", { live: { id: "dpl_x", readySubstate: "STAGED" } }, /dpl_x/],
+    ["domain_invalid", { domain: { verified: false } }, /www\.acme\.example.*verified/],
+    ["domain_invalid", { domain: { name: "other.example" } }, /www\.acme\.example/],
+    ["domain_invalid", { domain: { projectId: "prj_other" } }, /prj_1/],
+    ["domain_invalid", { domain: { redirect: "acme.example" } }, /www\.acme\.example/],
+    ["domain_invalid", { domain: { gitBranch: "staging" } }, /www\.acme\.example/],
+    ["domain_invalid", { domain: { customEnvironmentId: "env_1" } }, /www\.acme\.example/],
+    ["domain_invalid", { onApi: (_c, key) => (key === READ_DOMAIN ? { status: 404 } : undefined) }, /prj_1/],
+    ["production_unknown", { alias: { projectId: "prj_other" } }, /www\.acme\.example/],
+    ["production_unknown", { alias: { deploymentId: "../x" } }, /www\.acme\.example/],
+    ["vercel_failed", { onApi: (_c, key) => (key === READ_LIVE ? { status: 500 } : undefined) }, /500/],
     ["production_unknown", { project: { lastAliasRequest: { toDeploymentId: "dpl_x", jobStatus: "in-progress", type: "promote" } } }, /in progress/],
     ["vercel_forbidden", { onApi: () => ({ status: 403, body: { error: { code: "forbidden" } } }) }, /capture a new token/],
   ];
@@ -433,16 +481,19 @@ test("E4 E6 E7 E9: a deploy pulls, builds, checks, uploads, promotes and confirm
   assert.deepEqual(seen, ["pull", "build", "deploy"]);
   assert.deepEqual(s.events, [
     "version",
-    "GET /v9/projects/prj_1",
+    READ_PROJECT,
+    READ_DOMAIN,
+    READ_LIVE,
     "dialog",
     "secret",
     "pull",
     "build",
     "deploy",
     `GET /v13/deployments/${HOST}`,
-    "GET /v9/projects/prj_1",
+    READ_PROJECT,
+    READ_LIVE,
     PROMOTE,
-    "GET /v9/projects/prj_1",
+    READ_LIVE,
     "health",
     "health",
     "health",
@@ -573,10 +624,10 @@ test("E5: a build output with a source map, a secret or no static folder is neve
   assert.equal((await go(fine.h)).exitCode, 0);
 });
 
-test("E5: links in the output are followed inside it and refused when they lead to another folder", async () => {
+test("E5 E13: links in static are followed inside it and refused when they lead to another folder", async () => {
   const secret = tempDir();
   write(join(secret, "k.txt"), CANARY);
-  for (const [target, code] of [[secret, "output_unreadable"], [join(secret, "k.txt"), "secret_in_output"], ["missing", "output_unreadable"], ["../functions", undefined]] as const) {
+  for (const [target, code] of [[secret, "output_unreadable"], [join(secret, "k.txt"), "secret_in_output"], ["missing", "output_unreadable"], ["../functions", "output_unreadable"], ["../static", undefined]] as const) {
     const s = setup();
     s.world.onCli = (call) => void (call.step === "build" && symlinkSync(target, join(s.h.dir, ".vercel", "output", "static", "link")));
     const res = await go(s.h);
@@ -597,6 +648,145 @@ test("E5: a sensitive value under 8 characters cannot be searched for safely, so
   assert.equal((await go(setup({}, { secret: "12345678" }).h)).exitCode, 0);
 });
 
+test("E13: a source map or another folder reached through a link in static is never uploaded", async () => {
+  const s = setup({ output: { "static/index.html": "x", "functions/x.func/app.js.map": "{}" } });
+  s.world.onCli = (call) => void (call.step === "build" && symlinkSync("../functions/x.func", join(s.h.dir, ".vercel", "output", "static", "assets")));
+  const res = await go(s.h);
+  assert.equal(res.exitCode, 1);
+  assert.equal(res.json.error.code, "output_unreadable");
+  assert.match(res.json.error.message, /static\/assets/);
+  assert.deepEqual(uploadedOrPromoted(s.events), []);
+  // A link to one map file under another name.
+  const renamed = setup({ output: { "static/index.html": "x", "functions/x.func/app.js.map": "{}" } });
+  renamed.world.onCli = (call) => void (call.step === "build" && symlinkSync("../functions/x.func/app.js.map", join(renamed.h.dir, ".vercel", "output", "static", "data.json")));
+  assert.equal((await go(renamed.h)).json.error.code, "source_map_in_output");
+});
+
+test("E13: a secret is found HTML-escaped and with \\u00XX escapes", async () => {
+  const secret = `Pa55&word<x>"q'y9`;
+  for (const text of [
+    "Pa55&amp;word&lt;x&gt;&quot;q&#x27;y9",
+    "Pa55&amp;word&lt;x&gt;&#34;q&#39;y9",
+    `Pa55&amp;word&lt;x&gt;"q'y9`,
+    `Pa55\\u0026word\\u003cx\\u003e\\"q'y9`,
+    `Pa55\\u0026word\\u003Cx\\u003E\\u0022q\\u0027y9`,
+    "{&quot;k&quot;:&quot;Pa55&amp;word&lt;x&gt;\\&quot;q&#x27;y9&quot;}",
+  ]) {
+    const s = setup({ output: { "static/index.html": `<p title="${text}">` } }, { secret });
+    const res = await go(s.h);
+    assert.equal(res.json.error?.code, "secret_in_output", text);
+    assert.match(res.json.error.message, /static\/index\.html.*SENTRY_AUTH_TOKEN/);
+    assert.deepEqual(uploadedOrPromoted(s.events), []);
+  }
+});
+
+/** What the fake `vercel pull` writes instead of its one default variable. */
+const pulls = (s: ReturnType<typeof setup>, text: string) => (call: CliCall) => {
+  if (call.step === "pull") write(join(s.h.dir, ".vercel", readdirSync(join(s.h.dir, ".vercel")).find((n) => n.startsWith(".env"))!), text);
+};
+
+test("E13: a production variable that Vercel returned is not published either, unless it is public by its name or kind", async () => {
+  const value = "0123456789abcdef";
+  const cases: Array<[string, string, string | undefined]> = [
+    [`DATABASE_PASSWORD="${value}"`, value, "DATABASE_PASSWORD"],
+    [`DATABASE_PASSWORD="${value}"`, Buffer.from(value).toString("base64"), "DATABASE_PASSWORD"],
+    [`VERCEL_OIDC_TOKEN="${value}"`, value, "VERCEL_OIDC_TOKEN"],
+    [`DB="postgres://u:p@db.example/x"`, "postgres://u:p@db.example/x", "DB"],
+    [`HOOK="https://user:pass@hooks.example/x"`, "https://user:pass@hooks.example/x", "HOOK"],
+    [`HOOK="https://hooks.example/x?key=1"`, "https://hooks.example/x?key=1", "HOOK"],
+    [`SHORT="${value.slice(1)}"`, value.slice(1), undefined],
+    [`NEXT_PUBLIC_KEY="${value}"`, value, undefined],
+    [`VITE_KEY="${value}"`, value, undefined],
+    [`VERCEL_GIT_COMMIT_MESSAGE="${value}"`, value, undefined],
+    [`APP_URL="https://app.acme.example/path"`, "https://app.acme.example/path", undefined],
+    [`ANON_KEY="${value}"\nNEXT_PUBLIC_ANON_KEY="${value}"`, value, undefined],
+  ];
+  for (const [pulled, published, name] of cases) {
+    const s = setup({ output: { "static/app.js": `x="${published}"` } });
+    s.world.onCli = pulls(s, `# Created by Vercel CLI\n${pulled}\n`);
+    const res = await go(s.h);
+    assert.equal(res.json.error?.code, name && "secret_in_output", `${pulled}: ${res.stdout}`);
+    if (name) assert.ok(res.json.error.message.includes(`the value of ${name};`));
+    assert.equal(`${res.stdout}${res.stderr}`.includes(value), false);
+  }
+  // Server functions are not public: the value may be there.
+  const server = setup({ output: { "static/a.js": "1", "functions/a.func/index.js": value } });
+  server.world.onCli = pulls(server, `DATABASE_PASSWORD="${value}"\n`);
+  assert.equal((await go(server.h)).exitCode, 0);
+});
+
+test("E9: short pulled values, and ones with quotes or backslashes, are removed from the forwarded output", async () => {
+  const s = setup();
+  const lines = [`PIN="4821"`, `CODE="q7Zk2p"`, `RAW="pa"ss\\wo-rd"`, `ESCAPED="to\\"ken\\\\end-1"`, `MULTI="line-one\\nline-two"`];
+  const values = ["4821", "q7Zk2p", `pa"ss\\wo-rd`, `to"ken\\end-1`, "line-one\nline-two"];
+  const write_ = pulls(s, `${lines.join("\n")}\n`);
+  s.world.onCli = (call) => {
+    write_(call);
+    if (call.step === "build") return { stdout: Buffer.from(values.map((v) => `[${v}]`).join(" ")) };
+  };
+  const res = await go(s.h);
+  assert.equal(res.exitCode, 0, res.stdout);
+  assert.ok(res.stderr.includes(values.map(() => "[[REDACTED]]").join(" ")), res.stderr);
+});
+
+test("E13: the output check stops on a signal and when its time is over", async () => {
+  for (const [how, code] of [["signal", "interrupted"], ["time", "check_timeout"]] as const) {
+    const handlers = signalHandlers();
+    // The build published a secret: stopping wins, the search does not go on to find it.
+    const s = setup({ output: { "static/app.js": CANARY } });
+    if (how === "time") s.h.deps.deployCheckMs = 0;
+    else s.world.onCli = (call) => void (call.step === "build" && setImmediate(() => process.emit("SIGINT", "SIGINT")));
+    const res = await go(s.h);
+    assert.equal(res.json.error?.code, code, res.stdout);
+    assert.match(res.json.error.message, /production was not changed/);
+    assert.deepEqual(uploadedOrPromoted(s.events), []);
+    assertClean(s.h, s.cli, handlers);
+  }
+});
+
+test("E4: a signal during the last check of the commit stops zks before it reads the token again", async () => {
+  const s = setup();
+  let statuses = 0;
+  let tokens = 0;
+  const exec = s.h.deps.exec;
+  s.h.deps.exec = async (command, args, options) => {
+    if (args.includes("status") && ++statuses === 3) process.emit("SIGTERM", "SIGTERM");
+    return exec(command, args, options);
+  };
+  const get = s.h.deps.keychain.get;
+  s.h.deps.keychain.get = async (service, account) => {
+    if (service === "zks" && account === "vercel" && statuses >= 3) tokens++;
+    return get(service, account);
+  };
+  const res = await go(s.h);
+  assert.equal(statuses, 3);
+  assert.equal(res.json.error.code, "interrupted");
+  assert.deepEqual([tokens, uploadedOrPromoted(s.events)], [0, []]);
+});
+
+test("E14: each step says on stderr that it started, and once per minute that it goes on; never a value", async (t) => {
+  const s = setup();
+  t.mock.timers.enable({ apis: ["setInterval"] });
+  s.world.onCli = (call) => void (call.step === "build" && t.mock.timers.tick(125_000));
+  const res = await go(s.h);
+  assert.equal(res.exitCode, 0, res.stdout);
+  const lines = res.stderr.split("\n").filter((l) => l.startsWith("zks: "));
+  assert.deepEqual(lines, [
+    "zks: pulling the project settings and production variables",
+    "zks: building",
+    "zks: still building (1 min)",
+    "zks: still building (2 min)",
+    "zks: checking the build output",
+    "zks: uploading",
+    "zks: waiting until Vercel has the new version ready",
+    "zks: promoting it and confirming what is live",
+    "zks: checking the health address",
+  ]);
+  for (const secret of [TOKEN, CANARY, PULLED]) assert.equal(res.stderr.includes(secret), false);
+  const broken = setup({ health: () => 500 });
+  assert.match((await go(broken.h)).stderr, /^zks: restoring the previous version$/m);
+});
+
 test("E6: an upload that is not READY, not of this project or not confirmed is never promoted", async () => {
   const cases: Array<[string, Partial<World>]> = [
     ["deployment_not_ready", { deployment: { readyState: "ERROR" } }],
@@ -615,7 +805,7 @@ test("E6: an upload that is not READY, not of this project or not confirmed is n
     assert.equal(res.json.error.code, code);
     assert.match(res.json.error.message, /production was not changed/);
     assert.equal(s.events.some((e) => e.startsWith("POST")), false, code);
-    assert.equal(s.world.live!.id, "dpl_old");
+    assert.equal(s.world.live, "dpl_old");
     assertClean(s.h, s.cli, handlers);
   }
   // Still building at first: zks waits.
@@ -626,7 +816,7 @@ test("E6: an upload that is not READY, not of this project or not confirmed is n
 });
 
 test("E6: when someone else changed production after the dialog, nothing is promoted", async () => {
-  for (const live of [{ id: "dpl_hotfix", readySubstate: "PROMOTED" }, null]) {
+  for (const live of ["dpl_hotfix", null]) {
     const s = setup();
     s.world.onCli = (call) => void (call.step === "deploy" && (s.world.live = live));
     const res = await go(s.h);
@@ -636,23 +826,31 @@ test("E6: when someone else changed production after the dialog, nothing is prom
     assert.equal(s.events.some((e) => e.startsWith("POST")), false);
     assert.deepEqual((await records(s.h)).map((r) => [r.errorCode, r.providerVersion]), [["production_changed", `commit=${SHA} deployment=dpl_new`]]);
   }
-  // Our own upload listed as the newest production build, still STAGED, is not a change.
-  const staged = setup();
-  staged.world.onCli = (call) => void (call.step === "deploy" && (staged.world.live = { id: "dpl_new", readySubstate: "STAGED" }));
-  assert.equal((await go(staged.h)).exitCode, 0);
   // The first version of a project may be live at once: it is still confirmed, never reported as unchanged.
   const first = setup({ live: null, onApi: (_c, key) => (key === PROMOTE ? { status: 409 } : undefined) });
-  first.world.onCli = (call) => void (call.step === "deploy" && (first.world.live = { id: "dpl_new", readySubstate: "PROMOTED" }));
+  first.world.onCli = (call) => void (call.step === "deploy" && (first.world.live = "dpl_new"));
   const already = await go(first.h);
   assert.deepEqual([already.exitCode, already.json.error.code, already.json.live], [1, "promote_unconfirmed", "dpl_new"]);
-  // Ours is named, but a rollback happened meanwhile.
+  // The same version is live, but someone asked for another promotion meanwhile.
   const moved = setup();
-  moved.world.onCli = (call) => {
-    if (call.step !== "deploy") return;
-    moved.world.live = { id: "dpl_new", readySubstate: "STAGED" };
-    moved.world.project = { lastAliasRequest: { toDeploymentId: "dpl_older", jobStatus: "succeeded", type: "rollback", requestedAt: 5 } };
-  };
+  moved.world.onCli = (call) => void (call.step === "deploy" && (moved.world.project = { lastAliasRequest: job("dpl_older", "in-progress") }));
   assert.equal((await go(moved.h)).json.error.code, "production_changed");
+});
+
+test("E6: a promotion or rollback Vercel left unfinished does not block, and a new one is still seen", async () => {
+  const stale = job("dpl_x", "in-progress", 4 * 60_000);
+  const blocked = setup({ project: { lastAliasRequest: job("dpl_x", "pending", 2 * 60_000) } });
+  assert.equal((await go(blocked.h)).json.error.code, "production_unknown");
+  const same = setup({ project: { lastAliasRequest: stale } });
+  assert.equal((await go(same.h)).exitCode, 0);
+  // Vercel closing the old one is not a change of production; a new request is.
+  for (const [later, code] of [[{ ...stale, jobStatus: "failed" }, undefined], [job("dpl_x", "in-progress"), "production_changed"]] as const) {
+    const s = setup({ project: { lastAliasRequest: stale } });
+    s.world.onCli = (call) => void (call.step === "deploy" && (s.world.project = { lastAliasRequest: later }));
+    const res = await go(s.h);
+    assert.equal(res.json.error?.code, code, res.stdout);
+    assert.equal(s.events.includes(PROMOTE), code === undefined);
+  }
 });
 
 test("E7: a promotion that fails or cannot be confirmed is never a success; the live version is read again", async () => {
@@ -676,31 +874,68 @@ test("E7: a promotion that fails or cannot be confirmed is never a success; the 
   await check(noPromote(409), "promote_failed", "dpl_old", false);
   // Accepted but it never happens.
   await check(noPromote(201), "promote_failed", "dpl_old", false);
-  // Accepted, but the background job fails: some addresses may have moved.
-  await check(
-    noPromote(201, (w) => {
-      w.live = { id: "dpl_new", readySubstate: "PROMOTED" };
-      w.project = { lastAliasRequest: { toDeploymentId: "dpl_new", jobStatus: "failed", type: "promote" } };
-    }),
-    "promote_failed",
-    "unknown",
-    false,
-  );
   // An error answer although it went live and works: reported, not called a success.
-  await check(noPromote(500, (w) => (w.live = { id: "dpl_new", readySubstate: "PROMOTED" })), "promote_unconfirmed", "dpl_new", false);
+  await check(noPromote(500, (w) => (w.live = "dpl_new")), "promote_unconfirmed", "dpl_new", false);
   // The same with a broken version: it is restored.
-  await check(noPromote(500, (w) => (w.live = { id: "dpl_new", readySubstate: "PROMOTED" })), "health_failed", "dpl_old", true, { health: () => 500 });
-  // Vercel stops answering after the request.
-  let promoted = false;
-  await check(
-    () => (_c, key) => {
-      if (key === PROMOTE) promoted = true;
-      return promoted ? { status: 503 } : undefined;
-    },
-    "promote_failed",
-    "unknown",
-    false,
-  );
+  await check(noPromote(500, (w) => (w.live = "dpl_new")), "health_failed", "dpl_old", true, { health: () => 500 });
+});
+
+test("E12: when nobody can say what is live after the promotion, the health check decides whether to restore", async () => {
+  // The alias stops answering from the promotion on; `back` makes it answer again after the restore.
+  const blind = (options: { health: number; back?: boolean; live?: string | null; healthUrl?: undefined }) => {
+    let from = false;
+    const s = setup(
+      {
+        ...("live" in options ? { live: options.live } : {}),
+        health: () => options.health,
+        onApi: (_c, key) => {
+          if (key === PROMOTE) from = true;
+          if (key === RESTORE && options.back) from = false;
+          return from && key === READ_LIVE ? { status: 503 } : undefined;
+        },
+      },
+      "healthUrl" in options ? { deploy: { ...deployPolicy, healthUrl: undefined } } : {},
+    );
+    return s;
+  };
+  for (const [options, code, live, restores, health] of [
+    [{ health: 200 }, "promote_failed", "unknown", 0, "ok"],
+    [{ health: 500 }, "restore_failed", "unknown", 1, "failed"],
+    [{ health: 500, back: true }, "health_failed", "dpl_old", 1, "failed"],
+    [{ health: 500, live: null }, "health_failed", "unknown", 0, "failed"],
+    [{ health: 500, healthUrl: undefined }, "promote_failed", "unknown", 0, "not_checked"],
+  ] as const) {
+    const s = blind(options);
+    const res = await go(s.h);
+    const label = JSON.stringify(options);
+    assert.equal(res.exitCode, 1, label);
+    assert.deepEqual([res.json.error.code, res.json.live, res.json.health], [code, live, health], `${label} ${res.stdout}`);
+    assert.ok(res.json.error.message.includes(live), label);
+    assert.equal(s.events.filter((e) => e.includes("rollback")).length, restores, label);
+    assert.equal((await records(s.h))[0]!.errorCode, code);
+  }
+});
+
+test("E12: no restore is asked while a promotion or rollback of someone else is pending or done; it is named", async () => {
+  for (const status of ["in-progress", "pending", "succeeded"]) {
+    // Asked during the health check; the alias still names our version.
+    const s = setup({ health: (n) => (n === 5 && (s.world.project = { lastAliasRequest: job("dpl_hotfix", status) }), 500) });
+    const res = await go(s.h);
+    assert.equal(res.exitCode, 1);
+    assert.equal(res.json.error.code, "health_failed", res.stdout);
+    assert.match(res.json.error.message, /dpl_hotfix/);
+    assert.equal(s.events.some((e) => e.includes("rollback")), false, status);
+    assert.equal(res.json.live, "dpl_new");
+  }
+  // Neither is a request that was already there before the dialog.
+  const old = setup({ project: { lastAliasRequest: job("dpl_older", "succeeded", 9_000_000) }, health: () => 500 });
+  assert.equal((await go(old.h)).json.live, "dpl_old");
+  // Our own promotion, a failed one and one Vercel gave up are no reason to leave a broken version live.
+  for (const other of [job("dpl_new", "succeeded"), job("dpl_hotfix", "failed"), job("dpl_hotfix", "in-progress", 4 * 60_000)]) {
+    const s = setup({ health: (n) => (n === 5 && (s.world.project = { lastAliasRequest: other }), 500) });
+    assert.equal((await go(s.h)).json.live, "dpl_old", JSON.stringify(other));
+    assert.equal(s.events.filter((e) => e === RESTORE).length, 1);
+  }
 });
 
 test("E7: a failed health check restores the previous version, confirms it and exits 1", async () => {
@@ -713,7 +948,7 @@ test("E7: a failed health check restores the previous version, confirms it and e
     assert.match(res.json.error.message, /dpl_old is live again/);
     assert.deepEqual([res.json.live, res.json.health, res.json.promoted], ["dpl_old", "failed", true]);
     assert.ok(s.events.indexOf(RESTORE) > s.events.lastIndexOf("health"));
-    assert.equal(s.events.at(-1), "GET /v9/projects/prj_1", "the restore is confirmed");
+    assert.equal(s.events.at(-1), READ_LIVE, "the restore is confirmed");
     assert.deepEqual((await records(s.h)).map((r) => [r.result, r.errorCode, r.providerVersion]), [["failed", "health_failed", `commit=${SHA} deployment=dpl_new live=dpl_old`]]);
   }
   const flaky = setup({ health: (n) => (n < 3 ? 502 : 200) });
@@ -749,7 +984,7 @@ test("E7: a restore that fails, cannot be confirmed or has nothing to restore sa
   assert.equal(first.events.some((e) => e.includes("rollback")), false);
 
   // Someone published a fix during the health check: zks does not undo it.
-  const fixed = setup({ health: (n) => (n === 20 ? ((fixed.world.live = { id: "dpl_hotfix" }), 500) : 500) });
+  const fixed = setup({ health: (n) => (n === 20 ? ((fixed.world.live = "dpl_hotfix"), 500) : 500) });
   const kept = await go(fixed.h);
   assert.equal(kept.json.error.code, "health_failed");
   assert.equal(kept.json.live, "dpl_hotfix");
@@ -866,6 +1101,62 @@ test("E9: a result that cannot be audited is reported, with what is live", async
   assert.equal(res.json.ok, false);
   assert.equal(res.json.error.code, "audit_failed");
   assert.equal(res.json.live, "dpl_new");
+});
+
+test("E9: every reader of the audit log takes a deploy record", async () => {
+  const s = setup();
+  const paths = zksPaths(s.h.deps.home);
+  s.h.deps.openAudit = () => openAuditStore(paths.auditDb);
+  const fake = s.h.deps.exec;
+  s.h.deps.exec = async (command, args, options) => {
+    if (command !== "tar") return command === GIT || command === VERCEL ? fake(command, args, options) : { code: 1, stdout: Buffer.alloc(0), stderr: Buffer.alloc(0) };
+    const r = spawnSync("tar", args);
+    return { code: r.status ?? 1, stdout: r.stdout, stderr: r.stderr };
+  };
+  // `where` counts the files it reads; the deploy leaves this one behind.
+  write(join(s.h.dir, ".vercel", "project.json"), "{}");
+  await saveTrust({ keychain: s.h.deps.keychain, readTrust: s.h.deps.readTrust, writeTrust: s.h.deps.writeTrust }, []);
+  const read = async (...argv: string[]) => {
+    const out = await run(argv, s.h.deps);
+    return { exitCode: out.exitCode, json: parse(out.stdout) };
+  };
+  const before = { inventory: await read("inventory"), check: await read("rotate", "SENTRY_AUTH_TOKEN", "--check"), where: await read("where", "SENTRY_AUTH_TOKEN") };
+  assert.equal((await go(s.h)).exitCode, 0);
+  const verified = await read("audit", "verify");
+  assert.deepEqual([verified.exitCode, verified.json.ok, verified.json.count, verified.json.anchored], [0, true, 1, true]);
+  assert.deepEqual({ inventory: await read("inventory"), check: await read("rotate", "SENTRY_AUTH_TOKEN", "--check"), where: await read("where", "SENTRY_AUTH_TOKEN") }, before, "a deploy is not a write of a variable");
+
+  const exported = (await read("audit", "export")).json as unknown as Array<Record<string, unknown>>;
+  assert.equal(exported[0]!.action, "deploy");
+  const other = harness({});
+  other.files.set(join(other.dir, "in.json"), JSON.stringify(exported));
+  const imported = await go(other, ["audit", "import", "--input", "in.json"]);
+  assert.deepEqual([imported.exitCode, imported.json.imported], [0, 1], imported.stdout);
+  assert.equal((await go(other, ["audit", "verify"])).json.ok, true);
+
+  mkdirSync(dirname(paths.trustFile), { recursive: true });
+  writeFileSync(paths.trustFile, JSON.stringify(s.h.trust));
+  assert.equal((await read("audit", "backup", "--output", "b.tgz")).exitCode, 0);
+  const restored = await read("audit", "restore", "--input", "b.tgz");
+  assert.equal(restored.exitCode, 0, JSON.stringify(restored.json));
+  assert.deepEqual((await records(s.h)).map((r) => r.action), ["restore", "deploy"]);
+  assert.equal((await read("audit", "verify")).json.ok, true);
+
+  const pushed: Array<Record<string, unknown>> = [];
+  const mirror = createSheetsMirror({
+    fetch: (async (_url: string, init: RequestInit) => {
+      const sent = JSON.parse(JSON.parse(String(init.body)).payload).records as Array<Record<string, unknown>>;
+      pushed.push(...sent);
+      return Response.json({ ok: true, accepted: sent.map((r) => r.auditId) });
+    }) as typeof fetch,
+    keychain: fakeKeychain({ "zks/sheets-hmac": "k" }).keychain,
+    readConfig: async () => ({ sheets: { webhookUrl: "https://script.google.com/macros/s/abc/exec" } }),
+    now: () => new Date(),
+  });
+  const store = s.h.deps.openAudit();
+  assert.deepEqual(await mirror.sync(store), { configured: true, pushed: 2, pending: 0 });
+  store.close();
+  assert.equal(pushed[0]!.action, "deploy");
 });
 
 test("E9: deploy is in the help and the completions, and never in the MCP server", async () => {

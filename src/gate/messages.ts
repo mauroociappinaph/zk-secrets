@@ -54,6 +54,7 @@ export interface DeployDialogInput {
   /** First line of the commit message, already shortened and printable. */
   subject: string;
   branch: string;
+  domain: string;
   dir: string;
   variables: Array<{ name: string; secret: boolean; source: string }>;
   commitVariable?: string;
@@ -445,13 +446,13 @@ const EN: Messages = {
     return {
       title: "zks: approve publishing to production",
       lines: [
-        `zks wants to build project "${i.project}" and publish it in production on Vercel (project ${i.projectId}, team ${i.teamId}).`,
+        `zks wants to build project "${i.project}" and publish it at ${i.domain}, in production on Vercel (project ${i.projectId}, team ${i.teamId}).`,
         `Commit: ${i.commit} (branch ${i.branch}), "${i.subject}"`,
         `Folder: ${i.dir}`,
         i.variables.length > 0 || i.commitVariable ? "Values the build will receive:" : "The build receives no values from zks.",
         ...i.variables.map((v) => `- ${v.name} (${v.secret ? "secret" : "not secret"}); value: ${v.source}`),
         ...(i.commitVariable ? [`- ${i.commitVariable} (not secret); value: the commit above`] : []),
-        i.previous ? `Live now: ${i.previous}.` : "There is no previous version in production: if the new one fails, there is nothing to put back.",
+        i.previous ? `Live now at ${i.domain}: ${i.previous}.` : "There is no previous version in production: if the new one fails, there is nothing to put back.",
         i.healthUrl
           ? `Health check after publishing: ${i.healthUrl}. ${i.previous ? `If it fails, zks puts the previous version (${i.previous}) back.` : "If it fails, the new version stays live."}`
           : "No health check: zks does not verify the site after publishing, so it puts nothing back.",
@@ -648,13 +649,13 @@ const ES: Messages = {
     return {
       title: "zks: aprobar publicar en producción",
       lines: [
-        `zks quiere construir el proyecto "${i.project}" y publicarlo en producción en Vercel (proyecto ${i.projectId}, equipo ${i.teamId}).`,
+        `zks quiere construir el proyecto "${i.project}" y publicarlo en ${i.domain}, en producción en Vercel (proyecto ${i.projectId}, equipo ${i.teamId}).`,
         `Commit: ${i.commit} (rama ${i.branch}), "${i.subject}"`,
         `Carpeta: ${i.dir}`,
         i.variables.length > 0 || i.commitVariable ? "Valores que recibirá la construcción:" : "La construcción no recibe valores de zks.",
         ...i.variables.map((v) => `- ${v.name} (${v.secret ? "secreto" : "no secreto"}); valor: ${v.source}`),
         ...(i.commitVariable ? [`- ${i.commitVariable} (no secreto); valor: el commit de arriba`] : []),
-        i.previous ? `Publicada ahora: ${i.previous}.` : "En producción no hay versión anterior: si la nueva falla, no hay nada que volver a poner.",
+        i.previous ? `Publicada ahora en ${i.domain}: ${i.previous}.` : "En producción no hay versión anterior: si la nueva falla, no hay nada que volver a poner.",
         i.healthUrl
           ? `Comprobación después de publicar: ${i.healthUrl}. ${i.previous ? `Si falla, zks vuelve a poner la versión anterior (${i.previous}).` : "Si falla, la versión nueva sigue publicada."}`
           : "Sin comprobación: zks no verifica el sitio después de publicar, así que no vuelve a poner nada.",

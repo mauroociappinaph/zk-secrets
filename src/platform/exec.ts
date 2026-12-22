@@ -20,8 +20,9 @@ export interface ExecOptions {
   umask?: number;
   /**
    * Runs the command in its own process group. Aborting this signal, or running out of time, ends the whole
-   * group (SIGTERM, then SIGKILL after 5 s) and the result is a failure whatever the command answers. What the
-   * command leaves running when it ends is killed too.
+   * group (SIGTERM, then SIGKILL after 5 s) and the result is a failure whatever the command answers. What is
+   * left of the group when the command ends is killed too. A process that left the group (setsid) is not reached
+   * and keeps running.
    */
   stop?: AbortSignal;
 }

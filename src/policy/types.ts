@@ -173,6 +173,8 @@ export interface DeployConfig {
   projectId: string;
   /** The commit must be contained in origin/<branch>. */
   branch: string;
+  /** Production domain of the project; the deployment its Vercel alias points to is what is live. */
+  domain: string;
   /** Exact version of the Vercel CLI. */
   cli: string;
   /** Policy variables the build receives as environment variables. */

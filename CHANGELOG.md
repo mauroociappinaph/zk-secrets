@@ -8,10 +8,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ## [Unreleased]
 
 ### Added
-- **`zks deploy`: publish a commit in production on Vercel with one approval.** A `deploy` object in the policy names the team, project, branch, exact Vercel CLI version, the variables the build receives and an optional health address. zks builds, checks the output, uploads without publishing, promotes, confirms which version is live and restores the previous one when the health check fails.
+- **`zks deploy`: publish a commit in production on Vercel with one approval.** A `deploy` object in the policy names the team, project, branch, production domain, exact Vercel CLI version, the variables the build receives and an optional health address. zks builds, checks the output, uploads without publishing, promotes, confirms which version the domain serves and restores the previous one when the health check fails. It has only been run against a simulated Vercel: use it first on a throwaway project.
 
 ### Security
-- `zks deploy` always asks. The build never gets the Vercel token, and the upload never gets the variables. Source maps, or the value of a sensitive variable in the output, stop it before the upload. The token is in a private temporary file only while `vercel pull` and `vercel deploy` run.
+- `zks deploy` always asks. The build never gets the Vercel token, and the upload never gets the variables. Source maps, the value of a sensitive variable in the output, or a private production variable in the public files stop it before the upload. The token is in a private temporary file only while `vercel pull` and `vercel deploy` run. Limit: a process of the build that leaves its process group survives it and could read that file, or the Keychain, like any program of the same user.
+- Values are now also removed from every zks output when they are HTML-escaped or written with `\u00XX`.
 
 ## [3.5.0] - 2026-12-22
 

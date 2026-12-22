@@ -84,6 +84,8 @@ export interface Deps {
   findTool?: (name: "git" | "vercel") => string | null;
   /** `zks deploy`: milliseconds between two reads while it waits; tests lower it. */
   deployWaitMs?: number;
+  /** `zks deploy`: longest time of the check of the build output (default CHECK_MS); tests lower it. */
+  deployCheckMs?: number;
 }
 
 export interface RunOutput {
