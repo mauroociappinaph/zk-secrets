@@ -45,3 +45,4 @@ L3 (evidence): vercel 48.12.1 has no VERCEL_TOKEN support and reads the token fr
 L4 (user, verbatim): "El permiso --admin es para todas las versiones." Used only with green CI.
 L5 (user, verbatim): "ok hace hasta la 3.10.0 y ⭐ Chequeo de compatibilidad entre API y web antes de publicar." Scope and order: Queue in RELEASE_POLICY.md. 3.7.0 to 3.10.0 get their own feature document when they start.
 L6 (decision): the worker left standard input open as a documented risk of a remembered command; closed instead (D11).
+L7 (user, verbatim): "Hace hasta la la 3.6.0 una vez que est etodo en main e instalada en la mac no sigas con el resto". Stop after 3.6.0; 3.7.0 to 3.10.0 stay queued.
