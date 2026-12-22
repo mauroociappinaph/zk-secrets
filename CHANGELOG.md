@@ -10,6 +10,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ### Added
 - **Approve one exact `zks run` command for a limited time.** The `run` dialog (and `zks dev`, which uses it) now offers "Remember..." ("Recordar..."): 15 minutes (preselected) or 1 hour, never 8 hours or Always. While it lasts, the same command runs with no dialog and is audited `approval: "trusted"`.
 - `zks trust list` shows remembered commands (the executable, never the arguments) and `zks trust remove <key>` ends one.
+- **`zks deploy`: publish a commit in production on Vercel with one approval.** A `deploy` object in the policy names the team, project, branch, exact Vercel CLI version, the variables the build receives and an optional health address. zks builds, checks the output, uploads without publishing, promotes, confirms which version is live and restores the previous one when the health check fails.
 
 ### Changed
 - The `run` dialog has three buttons, "Deny", "Approve this time" and "Remember...", and says what "Remember..." covers. A command that reads the clipboard, or names a file zks cannot read, still has only "Deny" and "Approve" and asks every time.
@@ -22,6 +23,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - A remembered command asks again when anything it is made of changes: project, executable, arguments, folder, search path, variables, their sources, `package.json` of the folder, or the content of a file or tool given as an argument.
 - Every run checks this again after the dialog and right before the command starts. If something changed, nothing runs: `command_changed`, exit 1, audited `failed`.
 - A run without a dialog gets an empty standard input, so a remembered interpreter cannot be fed another program.
+- `zks deploy` always asks. The build never gets the Vercel token, and the upload never gets the variables. Source maps, or the value of a sensitive variable in the output, stop it before the upload. The token is in a private temporary file only while `vercel pull` and `vercel deploy` run.
 - Limits: files the command uses without naming them as arguments are not checked, and the command holds the values. The MCP server never runs a remembered command.
 
 ## [3.4.0] - 2026-12-22

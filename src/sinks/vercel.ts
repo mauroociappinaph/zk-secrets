@@ -14,7 +14,7 @@ function firstId(created: unknown): string | undefined {
  * 401/403 means the zks/vercel token cannot reach this project (wrong scope, other team, revoked):
  * `vercel_forbidden` names the project and scope so the agent can capture a token with that scope.
  */
-function failed(res: JsonResponse, target: VercelTarget): SinkError {
+export function vercelError(res: JsonResponse, target: Pick<VercelTarget, "projectId" | "teamId">): SinkError {
   const code = safeCode((res.body as { error?: { code?: unknown } } | null)?.error?.code) ?? `http_${res.status}`;
   if (res.status === 401 || res.status === 403) {
     const scope = target.teamId ? `team ${target.teamId}` : "the personal account";
@@ -52,7 +52,7 @@ export const vercelSink: Sink = {
     const res = await withToken(ctx.keychain, "vercel", (token) =>
       postJson(ctx.fetch, "vercel", url, { authorization: `Bearer ${token}` }, body),
     );
-    if (!res.ok) throw failed(res, target);
+    if (!res.ok) throw vercelError(res, target);
     const version = firstId((res.body as { created?: unknown } | null)?.created);
     return version ? { version } : {};
   },
@@ -69,7 +69,7 @@ export const vercelSink: Sink = {
     const res = await withToken(ctx.keychain, "vercel", (token) =>
       requestJson(ctx.fetch, "vercel", "GET", url, { authorization: `Bearer ${token}` }),
     );
-    if (!res.ok) throw failed(res, target);
+    if (!res.ok) throw vercelError(res, target);
     const envs = (res.body as { envs?: unknown } | null)?.envs;
     const entries = (Array.isArray(envs) ? (envs as VercelEnv[]) : []).filter(
       ({ key, gitBranch }) => key === op.name && (target.gitBranch ? gitBranch === target.gitBranch : !gitBranch),

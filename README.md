@@ -6,7 +6,7 @@
 
 **Guaranteed by design**
 
-- Secret values never appear in zks argv, environment, stdout, stderr, temp files or the audit log. Output is JSON metadata; any echoed secret is scrubbed. File destinations (`compose`, `dotenv`) are written through a mode-600 file in the destination directory that is renamed into place: that file is the destination, and it is removed if the write fails.
+- Secret values never appear in zks argv, environment, stdout, stderr, temp files or the audit log. Output is JSON metadata; any echoed secret is scrubbed. The one exception is `zks deploy`: the Vercel CLI only reads its token from a file, so the token is in a private temporary file while two of its commands run (see [Deploy](#deploy)). File destinations (`compose`, `dotenv`) are written through a mode-600 file in the destination directory that is renamed into place: that file is the destination, and it is removed if the write fails.
 - zks rejects secret values on the command line (`--value`, `--secret`, `--token`, `--password`) and in the policy (`value` is only allowed when `sensitive: false`). Any `source` requires `sensitive: true`, so a resolved value can never go out as a readable plain variable.
 - Nothing is written to a new destination until you click **Approve this time** or **Remember...** in a macOS dialog, written in plain words in the language of your Mac (see [What the approval dialogs say](#what-the-approval-dialogs-say)). The dialog lists every write with its real destination (Vercel project/team, AWS region/name/role/profile/encryption key, GitHub repo/environment, Railway ids, Supabase project, Netlify account/site/context, docker host and secret name, the absolute path of a Compose secret file, the absolute path of a dotenv file, the cPanel file path, server and account), marks writes to a place you have not trusted yet with `[NEW place]`, and is never truncated: at most 20 writes, 420 characters per line and 6000 in total per apply (`too_many_operations` / `dialog_too_long` otherwise). Denial, timeout or no GUI writes nothing and is audited as `denied`. See [Trusted destinations](#trusted-destinations).
 - zks ignores the caller's environment: the launcher runs node through `env -i` with only `HOME`, `USER`, `LOGNAME`, `LANG`, a fixed `PATH` and the agent label, and zks empties `process.env` again before loading anything else. Variables such as `AWS_ENDPOINT_URL`, `HTTPS_PROXY`, `NODE_EXTRA_CA_CERTS`, `GH_HOST` or `XDG_CONFIG_HOME` cannot redirect a write, and `endpoint_url` in `~/.aws/config` is ignored.
@@ -31,7 +31,7 @@
 - File destinations (`compose`, `dotenv`) are plaintext files the same-user agent can read once written. Prefer **Approve this time** over **Remember...** for them: a standing trust on a local `.env` would let a prompt-injected agent route any secret it can name into that file without a dialog and read it back.
 - `fill --from` decides "same origin, no dialog" from the local audit log, which a same-user process can rewrite (tamper-evident through `zks audit verify`, not tamper-proof).
 - `tools.json` pins each tool by path and sha256: after upgrading `gh`, `op`, `docker` or ego-browser, rerun `./install.sh`, or zks refuses the changed binary and reports the tool unavailable (`zks doctor`: `"changed"`). The hash is checked once per zks process before the first run of each tool; a binary swapped between that check and the run is not caught (same-user limit).
-- `zks run` hands the values to the command it starts: that process and everything it spawns can read, print or send them. See [Run](#run).
+- `zks run` hands the values to the command it starts: that process and everything it spawns can read, print or send them. See [Run](#run). `zks deploy` does the same with the build of your project. See [Deploy](#deploy).
 - The Google Sheets audit is a **mirror**. The source of truth is the local log (`zks audit verify`) and the providers' own audit logs.
 
 ## Quick start
@@ -112,6 +112,9 @@ zks run [--policy FILE] [--only A,B] [--agent LABEL] -- <command> [args...]
                                             asks (shows command, args, dir, names) unless you chose
                                             "Remember..." for this exact command (15 minutes or 1 hour);
                                             exits with the command's code and prints nothing of its own
+zks deploy [--policy FILE] [--agent LABEL]  Publish the current commit in production on Vercel ("deploy" in
+                                            the policy); always asks; builds without the token, checks the
+                                            output, uploads, promotes, checks and restores if it fails
 zks inventory [--project P] [--policy FILE] [--older-than <N>d]
                                             Which variable is in which destination and how old
                                             (audit log metadata, no network); --older-than keeps
@@ -303,7 +306,7 @@ Every dialog zks opens is written for someone who is not a developer. It says **
 | English | Español | What it does |
 | --- | --- | --- |
 | **Deny** | **Rechazar** | Nothing happens. This is also what a timeout (3 minutes), the Esc key or a closed dialog mean. |
-| **Approve** | **Aprobar** | Do exactly what the dialog lists, this one time (runs, config changes, captures, audit import/restore, token deletion). |
+| **Approve** | **Aprobar** | Do exactly what the dialog lists, this one time (runs, deploys, config changes, captures, audit import/restore, token deletion). |
 | **Approve this time** | **Aprobar solo esta vez** | Save the listed values now. The next write to the same place asks again. |
 | **Remember...** | **Recordar...** | Opens a list: **15 minutes** (preselected), **1 hour**, **8 hours** or **Always** (**15 minutos**, **1 hora**, **8 horas**, **Siempre**). Saves now, and stops asking for that time for the places marked `[NEW place]` / `[LUGAR NUEVO]`; closing the list, **Deny** or no answer in 3 minutes saves nothing. The dialog names what exactly is trusted, per kind of place: a Vercel team or personal account (all its projects), a GitHub owner (all its repositories), an AWS profile + role + region, a Railway or Supabase project, a Netlify account, a Docker Swarm host, the Compose folder, the `.env` file or the cPanel file. It applies in every project; rotations and clipboard reads still ask. Undo it with `zks trust list`, then `zks trust remove <key>`. In the `zks run` dialog it remembers that exact command instead, for 15 minutes or 1 hour only (see [Run](#run)). |
 
@@ -360,6 +363,7 @@ Other dialogs, in the same style (the text is the same in both languages, transl
 | Command | What the dialog says (English) |
 | --- | --- |
 | `zks rotate NAME` | `zks wants to rotate NAME in project "my-app": a NEW value replaces the current one in 3 places.` The old value is not cancelled at the services. Always asks. |
+| `zks deploy` | `zks wants to build project "my-app" and publish it in production on Vercel (project prj_..., team team_...).` with the commit, folder, values, the version that is live and what happens if the health check fails. Always asks. |
 | `zks db-credential sweep NAME --all` | `zks wants to delete every temporary database login it created for NAME (...), even the ones that have not expired.` Apps that still use one lose access right now. |
 | `zks capture clipboard`, `capture file` | `zks wants to save what is on the clipboard in the Keychain as SERVICE/ACCOUNT.` (or the file and its size). With an existing item: `zks wants to REPLACE the secret saved ...`. |
 | `zks capture read`/`fill` over an existing item | `zks wants to REPLACE the secret saved in the Keychain as SERVICE/ACCOUNT.` and where the new value comes from. |
@@ -460,6 +464,68 @@ zks run --only DATABASE_URL,STRIPE_SECRET_KEY -- pnpm test
 
 **Honest limit:** the child process holds the values. An agent that runs `zks run -- printenv` (or a script that prints or uploads its environment) sees them; that is why the dialog shows the full command. Remembering a command also accepts what zks does not check during that time: files the command uses without naming them as arguments (the scripts `package.json` calls, imported modules, `node_modules`, configuration files, the interpreter of a script, a file named inside a longer argument such as `sh -c "node x.js"`). The agent can change those and run it again with no dialog, so choose **Approve this time** for commands that run project code you do not trust the agent with. A run without a dialog gets an empty standard input, so a remembered `bash`, `node` or `psql` cannot be fed another program (a command that needs input must be approved each time). A change in the instant between the last check and the start is not seen either. Read the command before approving, prefer wrapping single commands (`pnpm test`, `pnpm prisma migrate deploy`), and never wrap a whole agent session or an interactive shell.
 
+## Deploy
+
+`zks deploy [--policy FILE] [--agent LABEL]` publishes the current commit in production on Vercel: it builds on your Mac, checks the result, uploads it, publishes it and puts the previous version back when the health check fails. The policy says what and where:
+
+```json
+"deploy": {
+  "provider": "vercel",
+  "teamId": "team_REPLACE_ME",
+  "projectId": "prj_REPLACE_ME",
+  "branch": "main",
+  "cli": "48.12.1",
+  "variables": ["SENTRY_AUTH_TOKEN", "NEXT_PUBLIC_SITE_URL"],
+  "commitVariable": "RELEASE_SHA",
+  "healthUrl": "https://app.example.com/api/health"
+}
+```
+
+| Field | Required | Meaning |
+|---|---|---|
+| `provider`, `teamId`, `projectId` | yes | `"vercel"` and the full ids (`team_...`, `prj_...`) |
+| `branch` | yes | the commit must be in `origin/<branch>` |
+| `cli` | yes | exact version of the Vercel CLI, for example `48.12.1` (the one zks was checked with), installed in the fixed system `PATH`: `npm install -g vercel@48.12.1` |
+| `variables` | yes | names of policy variables the build receives; may be `[]`. Clipboard and generated variables (and those built from one) are refused |
+| `commitVariable` | no | environment variable of the build that receives the commit SHA; not a variable of the policy |
+| `healthUrl` | no | `https://` address, without user or password, checked after publishing |
+
+Before the first one: run it in the root of the repository (where `vercel build` writes `.vercel/output`), with `.vercel` in `.gitignore`, the dependencies installed, workspace packages built, and a `zks/vercel` token for that team.
+
+What it does, in order. Every step has a time limit, and any failure, time-out or Ctrl-C before step 6 leaves production as it was:
+
+1. **Checks, before asking.** No file is changed or untracked, the commit is in `origin/<branch>`, the CLI is the exact version, and the project belongs to the team. No variable is read.
+2. **One dialog, every time.** **Deny** or **Approve**, never remembered: project and team, commit and its message, branch, folder, variables with their sources, the version that is live, the health address and what happens if it fails (or that there is no version to restore).
+3. **Build.** `vercel pull` and `vercel build --prod`. The build gets the listed variables and never the Vercel token.
+4. **Check of the output.** Refused when `.vercel/output/static` is missing, a file there is a source map or contains `sourceMappingURL=`, or any file of `.vercel/output` contains the value of a sensitive variable the build received (as is, or JSON-escaped, URL-encoded, base64, base64url or hex). The commit and the folder are checked again.
+5. **Upload without publishing.** `vercel deploy --prebuilt --prod --skip-domain`; Vercel must say it is READY, for production and of this project. If production changed since the dialog, zks stops (`production_changed`).
+6. **Publish and confirm.** zks promotes it and reads from Vercel which version is live.
+7. **Health check.** `healthUrl` must answer 2xx three times in a row within 20 tries (a redirect is a failure). If it does not, zks restores the previous version, confirms it and exits 1. From step 6 on, a signal does not stop zks until it knows what is live.
+
+- stdout is one JSON object: `commit`, `previous` (`null` when nothing was live), `deployment`, `url`, `promoted`, `live` (a deployment id, or `"unknown"`), `health` (`ok`, `failed` or `not_checked`) and `error`. Exit 0 only when the new version is confirmed live and healthy (or has no health check). What the CLI prints goes to stderr after each step, with the secrets removed.
+- **The token.** Only `vercel pull` and `vercel deploy` get it, in the CLI's own credentials file (mode 600) inside a private temporary folder that exists only while that command runs, never as an argument or environment variable. The build gets an empty CLI folder, so it does not use your own `vercel login` either.
+- **Cleanup.** `.vercel/output` and `.vercel/.env.production.local` (the production variables `vercel pull` writes) are removed on every way out. A file that cannot be removed is named in `notRemoved`.
+- **One at a time** per folder (`deploy_in_progress`).
+- Each approved, denied or failed deploy is one audit record: `action: "deploy"`, target the project, `providerVersion` `commit=<sha> deployment=<id> live=<id>`. A refusal before the dialog is not audited. The MCP server never deploys.
+
+| Error | What to do |
+|---|---|
+| `worktree_dirty`, `commit_changed`, `commit_not_on_branch` | commit or ignore the files it names; push or merge, `git fetch`, and deploy again. A build that rewrites tracked files (for example `next-env.d.ts`) must commit the result or stop writing it |
+| `cli_not_found`, `cli_version_mismatch`, `git_not_found`, `vercel_dir_invalid` | run the command, or make the change, in the message |
+| `value_too_short` | a sensitive variable under 8 characters is refused: so short a text appears in a bundle by chance, so a search for it proves nothing. Use a longer value, or a plain `value` if it is not secret |
+| `source_map_in_output`, `secret_in_output`, `output_missing`, `output_unreadable` | correct the build; the message names the file and the variable, never the value. A public variable must be a plain `value` with `"sensitive": false` |
+| `rolling_release_unsupported`, `production_unknown`, `production_changed` | look at the project in Vercel first |
+| `promote_failed`, `promote_unconfirmed`, `restore_failed` | the message and `live` say what visitors get; check production now |
+
+**Honest limits:**
+
+- **What zks does not do:** install dependencies, build workspace packages, deploy an API or a database, or check that they fit this version. Do that first, without secrets.
+- **The build code sees its variables**, and also everything `vercel pull` writes: the production variables of the project that Vercel lets the token read. That includes your dependencies, and the install command if the Vercel project runs one. Approve only code you trust. An agent of the same macOS user can also read those files while the build runs, and the token file while pull or upload run (it can read the Keychain too).
+- **The check of the output finds known forms only.** It does not find a value that is compressed, encrypted, split or encoded in another way, the variables Vercel itself returned, or project files a server function takes from outside `.vercel/output`.
+- **"Clean" is what git says.** Ignored files (`node_modules`, local `.env*` files) and files git was told not to watch take part in the build and are not checked. `origin/<branch>` is your local copy of it: zks does not contact the Git server.
+- The health check sees one address from your Mac. A restore changes the site only, not a database, and Vercel then stops publishing new pushes by itself until the next promotion.
+- If zks or the Mac is killed (`kill -9`, power loss), the cleanup does not run: the token file can stay in `/tmp/zks-deploy-*` until a restart, and production stays as it was at that moment. The next deploy of the folder removes the old `.vercel` files.
+
 ## Inventory
 
 `zks inventory [--project P] [--policy FILE] [--older-than <N>d]` reads only the local audit log (no network, no values) and the policy. For each variable × destination it prints `{variable, provider, target, environment, lastWrittenAt, ageDays, writes, status, renew}`: the latest applied `set` or `rotate` record, its age in whole days and how many applied writes there were. `status` is `written`, `never_written` (in the policy, never written: `lastWrittenAt` and `ageDays` are `null`, `writes` 0) or `not_in_policy` (written before, no longer in the policy). Denied and failed writes, captures and `zks run` records do not count.
@@ -518,7 +584,7 @@ Exit 0 on every completed scan: unmanaged entries are a finding, not an error. O
 
 ## Plan effects
 
-Every `plan` operation carries `effect`, and `effects` groups the operations by effect (`{effect, operations, targets}`). zks never redeploys anything.
+Every `plan` operation carries `effect`, and `effects` groups the operations by effect (`{effect, operations, targets}`). `apply` and `rotate` never redeploy anything; [`zks deploy`](#deploy) is a separate command.
 
 | Provider | `effect` |
 |---|---|
@@ -643,7 +709,7 @@ zks capture login --origin https://app.example.com --url https://app.example.com
 | Code | Meaning |
 |---|---|
 | 0 | ok |
-| 1 | a write or check failed |
+| 1 | a write, check or deploy failed (`zks deploy`: `live` says what visitors get) |
 | 2 | usage or policy error |
 | 3 | not approved (denied, timed out or no GUI) |
 
@@ -674,7 +740,7 @@ zks mcp          # reads NDJSON requests on stdin, writes NDJSON responses to st
 | `zks_rotate` | `zks rotate` | **no** — returns `not_approved` |
 | `zks_capture_login` / `zks_capture_read` / `zks_capture_fill` | `zks capture ...` | **no** — returns `not_approved` |
 
-The MCP server has no GUI: every operation that needs a macOS approval dialog (`apply`, `rotate`, `capture login/read/fill`) returns a structured `not_approved` result naming the command to run in the terminal instead. It has no `run` tool, and a remembered command does not run through it. Read-only tools and `init`/`doctor --fix` work normally. It uses the same keychain, audit store, tool pins and trust store as the CLI, so behaviour matches `zks` exactly.
+The MCP server has no GUI: every operation that needs a macOS approval dialog (`apply`, `rotate`, `capture login/read/fill`) returns a structured `not_approved` result naming the command to run in the terminal instead. It has no `run` or `deploy` tool, and a remembered command does not run through it. Read-only tools and `init`/`doctor --fix` work normally. It uses the same keychain, audit store, tool pins and trust store as the CLI, so behaviour matches `zks` exactly.
 
 ## Audit
 

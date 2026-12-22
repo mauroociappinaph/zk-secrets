@@ -1,6 +1,16 @@
 {
   "version": 1,
   "project": "acme-shop",
+  "deploy": {
+    "provider": "vercel",
+    "teamId": "team_REPLACE_ME",
+    "projectId": "prj_REPLACE_ME",
+    "branch": "main",
+    "cli": "48.12.1",
+    "variables": ["LOG_LEVEL"],
+    "commitVariable": "RELEASE_SHA",
+    "healthUrl": "https://shop.example.com/api/health"
+  },
   "targets": {
     "vercel-prod": { "provider": "vercel", "projectId": "prj_REPLACE_ME", "teamId": "team_REPLACE_ME", "environments": ["production", "preview"] },
     "ssm-prod": { "provider": "aws-ssm", "region": "us-east-1", "prefix": "/acme-shop/prod/", "roleArn": "arn:aws:iam::123456789012:role/zks-secret-writer" },

@@ -22,6 +22,7 @@ zks splits the work between an **untrusted planner** (the AI agent, which only e
  │                            public-key │ template (derived, one resolver per apply)    │
  │    ├─ secret/*             SecretBuffer (never rendered) + Redactor (scrub output)   │
  │    ├─ sinks/*              vercel │ aws-ssm │ aws-sm │ github │ railway │ supabase   │
+ │    ├─ services/deploy-service.ts  zks deploy (git, Vercel CLI, sinks/vercel-deploy.ts API)│
  │    ├─ audit/store.ts       SQLite append-only, SHA-256 hash chain                    │
  │    ├─ audit/mirror.ts      HMAC-signed push to Apps Script (optional)                │
  │    ├─ capture/script.ts    builds the ego-browser script, parses its one marker line │
@@ -46,6 +47,7 @@ Files on disk:
 | `~/.config/zks/config.json` | Sheets webhook URL; `capture.profileId` (ego-browser profile for `capture --isolated`) | `600` |
 | `~/.config/zks/trust.json` | trusted destination and remembered command keys with `addedAt`/`addedBy` and, for a timed trust, `expiresAt`, HMAC-SHA256 `mac` | `600` in `700` dir |
 | `~/.local/state/zks/audit.db` | audit log | owner only (umask `077`) |
+| `~/.local/state/zks/deploy-<hash>.lock` | empty file whose SQLite lock allows one `zks deploy` per folder; the system releases it when the process ends | owner only (umask `077`) |
 | Keychain service `zks` | `vercel`, `railway`, `supabase`, `sheets-hmac` tokens; one cPanel API token per cPanel account (`cpanel_<user>_<host>[_<port>]`) (stored by `zks capture` or `zks auth set`); `audit-head` anchor (`<count>:<hash>`); `trust-hmac` key that signs `trust.json` | Keychain ACL |
 | Other Keychain services | items `zks capture` stored (`<service>/<account>`), for policies' `keychain` sources or local tools | Keychain ACL |
 
@@ -57,6 +59,7 @@ Files on disk:
 | zks ↔ human | approval dialog text (name → real destination, secret/plain, source description with the absolute dotenv path, target key, `[NEW destination]`; printable ASCII only) and its answer (Deny / Approve this time / Remember... with its list of times); hidden prompt input | values echoed back on screen |
 | zks ↔ sources | `op read` stdout, `security` stdout, dotenv file bytes | argv carrying a value |
 | zks ↔ providers | HTTPS body with the value (GitHub secrets as a libsodium sealed box; cPanel: the whole updated `.env` file in a POST form body, after reading the whole file into memory); token in an HTTP header; `gh auth token` stdout (the GitHub token) | values in URLs, argv or env |
+| zks ↔ Vercel CLI (`zks deploy`) | `pull` and `deploy`: the token in the credentials file of a private `--global-config` folder, removed as soon as the command ends; `build`: the variables of `deploy.variables` in its environment and an empty folder | the token to `build` (it runs project code); the variables to `pull` or `deploy`; either in argv; the token in any environment |
 | zks ↔ audit | metadata only | values or hashes of values |
 | zks ↔ ego-browser | the capture script on stdin (space id, page label, selectors, origin, Keychain service/account, all JSON-encoded); one `ZKS_RESULT` line back with `ok`, `length` or an error code | values: the script moves them page → `security -i` (stdin, hex) or `security find-generic-password` stdout → one main-frame `page.evaluate` that sets a password input, inside the ego runtime |
 | zks ↔ isolated ego profile (`--isolated`) | the same script, plus `{profileId, url, name}`; zks creates the space `zks-capture-<hex>` in the configured non-default profile and finishes it with `keep: []`, except a `capture login` left pending (2FA/captcha), which keeps its page open and reports the space name so the human can finish there | the agent's session: the agent never drives that space |
@@ -87,6 +90,19 @@ The policy file is written by the agent and is **not trusted**: it is validated 
 2. The key `run:<sha256>:<executable>` in `trust.json`, signed and not expired, means no dialog and `approval: "trusted"`. Otherwise the dialog opens; "Remember..." stores that key with an `expiresAt` 15 minutes or 1 hour later. A selection that reads the clipboard, or a named file that cannot be read, is never remembered. The MCP server ignores remembered commands.
 3. The digest is computed again after the dialog, before any source is read, and once more right before the command starts. A difference is `command_changed`: nothing runs and every variable is audited `failed`.
 
+## Deploy data flow
+
+1. `zks deploy` finds `git` and `vercel` on `SAFE_PATH` and takes the lock of the folder.
+2. Before the dialog: `git status` is empty (untracked files included), `HEAD` is in `refs/remotes/origin/<branch>`, `.vercel` is a real folder or missing and is ignored, `vercel --version` equals `deploy.cli`. Then `GET /v9/projects/{id}?rollbackInfo=true` confirms project and team, no Rolling Releases, no promotion in progress, and gives the live deployment. Only the `zks/vercel` token is read.
+3. The dialog (Deny / Approve). A denial is audited and nothing else runs.
+4. The variables are resolved; a sensitive one under 8 characters is refused. Leftovers of an earlier deploy are removed and `vercel pull --yes --environment=production` runs with the token.
+5. `HEAD` and cleanliness are checked, then `vercel build --prod` runs without the token, with umask 022 (function files must be readable by another user). CLI commands run in their own process group: a signal or the time limit ends the whole group, and so does the end of the command, so nothing of the build is left when the token exists again.
+6. The output is searched in pieces that overlap, so a value cut in two by a read is found. `HEAD` and cleanliness are checked again.
+7. `vercel deploy --prebuilt --prod --skip-domain --yes` runs with the token and prints the address; `GET /v13/deployments/{host}` must confirm project, target and READY. The project is read again: another live version, or another promotion or rollback, is `production_changed`.
+8. `POST /v10/projects/{id}/promote/{deployment}`; the project is read until `targets.production` is the new id and `lastAliasRequest` did not fail. The answer to the POST alone is never taken as proof.
+9. The health check, without the token. On failure `POST /v1/projects/{id}/rollback/{previous}` (Vercel does not promote a deployment twice), confirmed the same way. If someone else published meanwhile, nothing is restored.
+10. `.vercel/output` and the pulled variables are removed, then one audit record and one JSON result.
+
 ## Capture data flow
 
 1. The agent opens the provider or site page in one ego-browser TaskSpace and does every non-secret step (log in with the user's session, fill the token name and expiry). It stops before the click that reveals a value.
@@ -110,7 +126,9 @@ The policy file is written by the agent and is **not trusted**: it is validated 
 | stdout / stderr | JSON metadata only; every output passes `Redactor.scrub` (raw, JSON-escaped, URL-encoded, base64, base64url, hex forms); child stderr is never forwarded | Values shorter than 4 characters are not scrubbed (they are not secrets worth the name) |
 | Provider error echo | Errors are reduced to status codes and short identifiers (`safeCode`); messages are scrubbed and truncated to 300 chars | A provider could encode a value in an unknown form; still scrubbed for the known forms |
 | cPanel `.env` destination | Only an existing `.env*` file at an absolute path (no `.`/`..` segment) of an `https://` origin is written; the value travels only in the POST form body, never in a URL (no GET fallback); both requests refuse redirects, so the token and the file never follow one; a failed or unexpected read writes nothing and zks never creates the file; errors carry the HTTP status only; response buffers are zeroed; the approval dialog shows file, origin and account | The file is plain text on a shared hosting disk with whatever mode cPanel gives it; the whole remote file passes through zks memory as JavaScript strings that cannot be zeroed; anyone holding the cPanel token can read the file; the POST form body for `save_file_content` is not in the cPanel documentation and was not run against a live server |
-| Temp files | zks writes no temp files; values stay in memory | — |
+| Temp files | zks writes no value to a temp file. `zks deploy` writes the Vercel token to one (600 in a 700 folder) because its CLI reads it only from there, an argument or the environment; it exists only while `vercel pull` or `vercel deploy` run and is removed on every way out, signals included | After `kill -9` or a power loss it stays in `/tmp` until a restart. A same-user process can read it meanwhile, as it can read the Keychain |
+| `zks deploy` build | It runs project code, so it never gets the token, or the user's own CLI login; it gets only `deploy.variables`; the commit is approved, pushed and checked again before the build and before the upload; the output is refused with a source map or the value of a sensitive variable | The build can read, print or send its variables and those `vercel pull` wrote; ignored files (`node_modules`) are not checked; a compressed, encrypted or split value is not found |
+| `zks deploy` publication | Always a dialog; the upload is not public until it is confirmed; `production_changed`; the live version is read back; restore on a failed health check | Between the last read and the promotion someone else can publish. Vercel's API is the only witness of what is live |
 | Core dumps | Launcher runs `ulimit -c 0` | A privileged debugger can still attach |
 | Swap / memory | Buffers are zeroed after use; values live for one apply | OS paging and immutable JavaScript strings during the HTTPS request cannot be zeroed |
 | Prompt injection (policy text, repo files, provider output) | The agent never receives values to leak; the approval dialog shows exactly what will be written: every write, its real destination ids, secret/plain and source, never truncated (max 20 writes), printable ASCII only; skill and `~/AGENTS.md` rule forbid reading secrets | A tricked agent can still propose a bad policy; the human must read the dialog |
@@ -219,6 +237,7 @@ Policy
   version: 1
   project: string               ^[A-Za-z0-9._-]{1,64}$
   targets: { <key>: Target }    key ^[a-z0-9][a-z0-9-]{0,62}$
+  deploy?: Deploy               at most one
   variables: { <NAME>: Variable }  NAME ^[A-Za-z_][A-Za-z0-9_]{0,127}$, not __proto__/constructor/prototype (any case)
 
 Target (by provider)
@@ -232,6 +251,11 @@ Target (by provider)
   supabase  projectRef [a-z0-9]{20}
   cpanel    origin https://<lower-case host>[:port] (at most 96 characters), user ^[a-z][a-z0-9]{0,31}$,
             path absolute .env* file, printable ASCII, at most 200 characters, no "." or ".." segment
+
+Deploy                          unknown fields are refused
+  provider "vercel", teamId ^team_..., projectId ^prj_..., branch (as gitBranch), cli exact x.y.z,
+  variables: [<NAME>, ...]      own names, not repeated; no clipboard or generated value, direct or derived
+  commitVariable? NAME that is not a variable; healthUrl? https:// without user or password, at most 198 characters
 
 Variable
   sensitive: boolean            must be true when a source other than public-key is used
@@ -263,7 +287,7 @@ Variable
 | `project` | policy project; for a capture the Keychain service |
 | `provider`, `target`, `environment` | where the write went; for a capture `keychain`, `<service>/<account>` and the page origin (`""` without `--origin`) |
 | `variableName` | name only; for a capture the Keychain account |
-| `action` | `set` (apply), `rotate` (rotate) or `capture` |
+| `action` | `set` (apply), `rotate` (rotate), `capture` or `deploy` (`providerVersion` is `commit=<sha> deployment=<id> live=<id or unknown>`) |
 | `sensitive` | boolean |
 | `sourceKind` | `op`, `keychain`, `prompt`, `generate`, `dotenv`, `public-key`, `template` or `literal`; for a capture `capture-read`, `capture-generate` or `capture-from` |
 | `result` | `applied`, `denied` or `failed` |

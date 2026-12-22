@@ -1,4 +1,4 @@
-import { spawn } from "node:child_process";
+import { spawn, type ChildProcessWithoutNullStreams } from "node:child_process";
 import { accessSync, constants, statSync } from "node:fs";
 import { join, resolve as resolvePath } from "node:path";
 
@@ -14,6 +14,16 @@ export interface ExecOptions {
   /** Extra environment variables merged over childEnv (internal callers only). */
   env?: Record<string, string>;
   timeoutMs?: number;
+  /** Folder the command runs in; zks's own by default. */
+  cwd?: string;
+  /** File mode mask of the command; zks's own (077) by default. */
+  umask?: number;
+  /**
+   * Runs the command in its own process group. Aborting this signal, or running out of time, ends the whole
+   * group (SIGTERM, then SIGKILL after 5 s) and the result is a failure whatever the command answers. What the
+   * command leaves running when it ends is killed too.
+   */
+  stop?: AbortSignal;
 }
 
 export type Exec = (command: string, args: string[], options?: ExecOptions) => Promise<ExecResult>;
@@ -110,24 +120,73 @@ export function createSpawnInherited(base: ExecBase): SpawnInherited {
   };
 }
 
+const KILL_GRACE_MS = 5_000;
+
+/** Ends the process group led by child when stop aborts, the time runs out or child ends (see ExecOptions.stop). */
+function superviseGroup(child: ChildProcessWithoutNullStreams, stop: AbortSignal, timeoutMs: number) {
+  const timers: NodeJS.Timeout[] = [];
+  let stopped = false;
+  const kill = (signal: NodeJS.Signals) => {
+    try {
+      if (child.pid !== undefined) process.kill(-child.pid, signal);
+    } catch {
+      // The group is already gone.
+    }
+  };
+  const end = () => {
+    if (stopped) return;
+    stopped = true;
+    kill("SIGTERM");
+    timers.push(setTimeout(() => kill("SIGKILL"), KILL_GRACE_MS));
+  };
+  timers.push(setTimeout(end, timeoutMs));
+  stop.addEventListener("abort", end, { once: true });
+  if (stop.aborted) end();
+  child.once("exit", () => {
+    kill("SIGKILL");
+    // A process that left the group may still hold the output open: do not wait for it.
+    timers.push(setTimeout(() => (child.stdout.destroy(), child.stderr.destroy()), KILL_GRACE_MS));
+  });
+  return {
+    stopped: () => stopped,
+    release: () => {
+      for (const timer of timers) clearTimeout(timer);
+      stop.removeEventListener("abort", end);
+    },
+  };
+}
+
 /** Runs a binary without a shell, with a fixed environment and captured output. */
 export function createExec(base: ExecBase): Exec {
   return (command, args, options = {}) =>
     new Promise((resolve, reject) => {
-      const child = spawn(command, args, {
-        shell: false,
-        stdio: ["pipe", "pipe", "pipe"],
-        env: { ...childEnv(base), ...options.env },
-        timeout: options.timeoutMs ?? 120_000,
-      });
+      const timeout = options.timeoutMs ?? 120_000;
+      const ownMask = options.umask === undefined ? undefined : process.umask(options.umask);
+      let child: ChildProcessWithoutNullStreams;
+      try {
+        child = spawn(command, args, {
+          shell: false,
+          stdio: ["pipe", "pipe", "pipe"],
+          cwd: options.cwd,
+          env: { ...childEnv(base), ...options.env },
+          ...(options.stop ? { detached: true } : { timeout }),
+        });
+      } finally {
+        if (ownMask !== undefined) process.umask(ownMask);
+      }
+      const group = options.stop ? superviseGroup(child, options.stop, timeout) : null;
       const stdout: Buffer[] = [];
       const stderr: Buffer[] = [];
       child.stdout.on("data", (chunk: Buffer) => stdout.push(chunk));
       child.stderr.on("data", (chunk: Buffer) => stderr.push(chunk));
-      child.on("error", reject);
-      child.on("close", (code) =>
-        resolve({ code: code ?? 1, stdout: Buffer.concat(stdout), stderr: Buffer.concat(stderr) }),
-      );
+      child.on("error", (error) => {
+        group?.release();
+        reject(error);
+      });
+      child.on("close", (code) => {
+        group?.release();
+        resolve({ code: group?.stopped() ? 1 : (code ?? 1), stdout: Buffer.concat(stdout), stderr: Buffer.concat(stderr) });
+      });
       child.stdin.on("error", () => undefined);
       child.stdin.end(options.input ?? "");
     });
