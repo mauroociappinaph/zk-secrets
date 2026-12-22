@@ -9,6 +9,8 @@ export interface StampLimits {
 
 /** Above either limit a folder has no stamp: it is never checked in part. */
 export const STAMP_LIMITS: StampLimits = { entries: 300_000, ms: 10_000 };
+/** For the walk that compares: a folder that was stamped once should not fail because the Mac is busier now. */
+export const secondLimits = ({ entries, ms }: StampLimits = STAMP_LIMITS): StampLimits => ({ entries, ms: ms * 3 });
 
 /**
  * Metadata of one path that changes whenever a program writes, replaces or relinks it: type, size, inode,

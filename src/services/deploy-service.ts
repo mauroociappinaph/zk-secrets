@@ -2,7 +2,7 @@ import { createHash } from "node:crypto";
 import { createReadStream, lstatSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from "node:fs";
 import { readFile, readdir, realpath, stat } from "node:fs/promises";
 import { tmpdir } from "node:os";
-import { dirname, join, relative } from "node:path";
+import { basename, dirname, join, relative } from "node:path";
 import { DatabaseSync } from "node:sqlite";
 import type { AuditResult, AuditStore } from "../audit/types.ts";
 import { json, saveAnchor } from "../core/output.ts";
@@ -21,7 +21,7 @@ import { resolveMessages } from "../gate/messages.ts";
 import { SAFE_PATH, resolveExecutable } from "../platform/exec.ts";
 import { SYSTEM_LIBEXEC, zksPaths } from "../platform/paths.ts";
 import { SANDBOX_EXEC, sandboxProfile } from "../platform/sandbox.ts";
-import { stampEntry, stampTree } from "../platform/stamp.ts";
+import { secondLimits, stampEntry, stampTree } from "../platform/stamp.ts";
 import { PolicyError } from "../policy/validate.ts";
 import type { DeployConfig, Policy, VariableSpec } from "../policy/types.ts";
 import { Redactor, secretForms } from "../secret/redactor.ts";
@@ -59,6 +59,18 @@ const PULLED_VARIABLES = ".env.production.local";
 /** Temporary folders that hold the token; the build cannot reach one, so its own folder has another name. */
 const CREDENTIALS_FOLDER = "zks-deploy-";
 const BUILD_FOLDER = "zks-build-";
+/** Hidden from the build, under the home folder: the Keychain, the logins zks uses and those that open the same accounts. */
+const CREDENTIALS = [
+  "Library/Keychains",
+  "Library/Application Support/com.vercel.cli",
+  "Library/Group Containers/2BUA8C4S2C.com.1password",
+  ".config/op",
+  ".config/gh",
+  ".aws",
+  ".ssh",
+  ".netrc",
+  ".git-credentials",
+];
 /** Where Homebrew and npm -g put git, node and the Vercel CLI. */
 const TOOL_FOLDERS = ["/opt/homebrew", "/usr/local"];
 const SIGNALS = ["SIGINT", "SIGTERM", "SIGHUP"] as const;
@@ -95,8 +107,11 @@ interface Context {
   git: string;
   vercel: string;
   facts: Facts;
+  /** The sandbox profile of the build, from the moment it is known to work. Git runs in it too. */
+  profile?: string;
 }
 
+const shellQuote = (text: string) => `'${text.replaceAll("'", `'\\''`)}'`;
 const sleep = (ms: number) => new Promise<void>((resolve) => setTimeout(resolve, ms));
 const pause = (deps: Deps, ms: number) => sleep(deps.deployWaitMs ?? ms);
 
@@ -129,13 +144,12 @@ export async function deploy(deps: Deps, policy: Policy, agent: string, redactor
     const ctx: Context = { deps, policy, config, git: findTool(deps, config, "git"), vercel: findTool(deps, config, "vercel"), facts };
     lock = lockFolder(deps);
     const before = await checkBeforeAsking(ctx);
-    const profile = await buildProfile(ctx);
     const dialog = await deployDialog(ctx);
     // Opened first: a deploy that could not be audited never starts.
     store = deps.openAudit();
     asked = true;
     if (!(await deps.human.approve(dialog.title, dialog.lines))) throw new DeployError("not_approved", "denied or no answer in the approval dialog", EXIT_DENIED);
-    await publish(ctx, before, profile, redactor, notRemoved);
+    await publish(ctx, before, redactor, notRemoved);
   } catch (error) {
     const known = error instanceof DeployError || error instanceof SinkError || error instanceof SourceError;
     const exitCode = error instanceof DeployError ? error.exitCode : EXIT_FAILED;
@@ -215,10 +229,15 @@ function lockFolder(deps: Deps): DatabaseSync {
   return lock;
 }
 
-/** Runs git on the folder: no index refresh and no file-watcher program named by the repository. */
+/**
+ * Runs git on the folder: no index refresh and no file-watcher program named by the repository. It runs in the
+ * sandbox of the build: a status starts the filters the Git settings name, and a build may have changed those programs.
+ */
 async function git(ctx: Context, ...args: string[]): Promise<{ code: number; stdout: string }> {
+  const line = [ctx.git, "--no-optional-locks", "-c", "core.fsmonitor=false", ...args];
+  const [program, ...rest] = (ctx.profile === undefined ? line : [SANDBOX_EXEC, "-p", ctx.profile, ...line]) as [string, ...string[]];
   const res = await ctx.deps
-    .exec(ctx.git, ["--no-optional-locks", "-c", "core.fsmonitor=false", ...args], { cwd: ctx.deps.cwd, timeoutMs: LIMITS.git })
+    .exec(program, rest, { cwd: ctx.deps.cwd, timeoutMs: LIMITS.git })
     .catch(() => null);
   if (res === null) throw new DeployError("git_failed", "git could not run in this folder");
   return { code: res.code, stdout: res.stdout.toString("utf8") };
@@ -247,6 +266,7 @@ async function checkCommit(ctx: Context): Promise<void> {
 /** Everything that can refuse a deploy without asking and without reading a secret of the project. */
 async function checkBeforeAsking(ctx: Context): Promise<AliasJob | null> {
   const { deps, config, facts } = ctx;
+  ctx.profile = await buildProfile(ctx);
   facts.commit = await cleanCommit(ctx);
   const contained = await git(ctx, "merge-base", "--is-ancestor", facts.commit, `refs/remotes/origin/${config.branch}`);
   if (contained.code !== 0) {
@@ -281,35 +301,68 @@ async function checkBeforeAsking(ctx: Context): Promise<AliasJob | null> {
 }
 
 /**
+ * What later git commands read to find and use a repository: its data folders, and the .git entry of cwd, of every
+ * folder up to the top level (git takes the nearest one) and of every submodule, downloaded or not. Each is
+ * protected also where it does not exist, so that nobody can create one.
+ */
+async function gitPlaces(ctx: Context, folder = ctx.deps.cwd): Promise<string[]> {
+  const found = await git(ctx, "-C", folder, "rev-parse", "--path-format=absolute", "--show-toplevel", "--git-dir", "--git-common-dir");
+  if (found.code !== 0) throw new DeployError("git_failed", "git finds no repository here; run zks deploy in the folder of the repository");
+  const lines = found.stdout.trimEnd().split("\n");
+  // An older git repeats the option it does not know and answers with relative paths.
+  if (lines.length !== 3 || !lines.every((line) => line.startsWith("/"))) {
+    throw new DeployError("git_failed", "git does not say where the repository keeps its data; zks deploy needs git 2.31 or newer");
+  }
+  const [top, ...data] = lines as [string, string, string];
+  const places = [...data, join(top, ".git")];
+  for (let dir = realpathSync(folder); dir !== top && dir !== dirname(dir); dir = dirname(dir)) places.push(join(dir, ".git"));
+  const files = await git(ctx, "-C", top, "ls-files", "--stage", "-z");
+  if (files.code !== 0) throw new DeployError("git_failed", "git could not list the files of the repository");
+  for (const [, path] of files.stdout.matchAll(/(?:^|\0)160000 [^\t]*\t([^\0]+)/g)) {
+    const submodule = join(top, path!);
+    places.push(join(submodule, ".git"));
+    if (lstatSync(join(submodule, ".git"), { throwIfNoEntry: false })) places.push(...(await gitPlaces(ctx, submodule)));
+  }
+  return places;
+}
+
+/**
  * The sandbox profile of the build, tried once: without it nothing is built. It hides what belongs to zks, the
- * Keychain files and the token folders, and makes read-only what would run later outside the sandbox: LaunchAgents,
- * and what the git and vercel commands that follow the build load (their programs, the Git settings, Node's own folders).
+ * Keychain files, the token folders and the user's other credentials, and makes read-only what would run later
+ * outside the sandbox: LaunchAgents, what git reads, what the vercel command that follows the build loads, and the
+ * Node that runs zks.
  */
 async function buildProfile(ctx: Context): Promise<string> {
   const { home, exec, cwd } = ctx.deps;
   const { configDir, stateDir, installDir, launcher } = zksPaths(home);
-  const dirs = await git(ctx, "rev-parse", "--path-format=absolute", "--git-dir", "--git-common-dir");
-  const gitDirs = dirs.stdout.split("\n").filter((dir) => dir.startsWith("/"));
-  if (dirs.code !== 0 || gitDirs.length === 0) throw new DeployError("git_failed", "git does not say where the repository keeps its data; it must be version 2.31 or newer");
-  const programs = await Promise.all([ctx.git, ctx.vercel, resolveExecutable("node", "/", SAFE_PATH)].map((path) => realpath(path ?? "").catch(() => null)));
+  const git = await gitPlaces(ctx);
+  const [cli, ...programs] = await Promise.all([ctx.vercel, ctx.git, resolveExecutable("node", "/", SAFE_PATH), process.execPath].map((path) => realpath(path ?? "").catch(() => null)));
   const profile = sandboxProfile({
-    hidden: [configDir, stateDir, installDir, launcher, SYSTEM_LIBEXEC, join(home, "Library", "Keychains")],
+    hidden: [configDir, stateDir, installDir, launcher, SYSTEM_LIBEXEC, ...CREDENTIALS.map((path) => join(home, path))],
     hiddenPrefix: join(tmpdir(), CREDENTIALS_FOLDER),
     readOnly: [
       join(home, "Library", "LaunchAgents"),
-      ...gitDirs,
+      ...git,
       join(home, ".gitconfig"),
       join(home, ".config", "git"),
       join(home, ".node_modules"),
       join(home, ".node_libraries"),
       ...TOOL_FOLDERS,
-      // A package is loaded with the ones next to it.
-      ...programs.filter((path) => path !== null).map((path) => path.replace(/(\/node_modules)\/.*$/, "$1")),
+      ...(cli ? [cli, ...moduleFolders(cli)] : []),
+      // A program may load libraries from the lib folder next to its own.
+      ...programs.flatMap((path) => (path ? [dirname(path), join(dirname(dirname(path)), "lib")] : [])),
     ],
   });
   const tried = await exec(SANDBOX_EXEC, ["-p", profile, "/usr/bin/true"], { cwd, timeoutMs: LIMITS.version }).catch(() => null);
   if (tried?.code !== 0) throw new DeployError("sandbox_unavailable", `macOS could not start the sandbox the build must run in (${SANDBOX_EXEC}); run zks deploy outside any other sandbox`);
   return profile;
+}
+
+/** Every node_modules folder where Node looks for a package that file asks for. */
+function moduleFolders(file: string): string[] {
+  const folders: string[] = [];
+  for (let dir = dirname(file); dir !== dirname(dir); dir = dirname(dir)) folders.push(basename(dir) === "node_modules" ? dir : join(dir, "node_modules"));
+  return folders;
 }
 
 /** Vercel gives up a promotion or rollback after STALE_JOB_MS, although it may name it for longer. */
@@ -353,7 +406,7 @@ async function deployDialog(ctx: Context) {
 }
 
 /** After the approval: build, check, upload, promote, verify. Everything it writes is removed on every way out. */
-async function publish(ctx: Context, before: AliasJob | null, profile: string, redactor: Redactor, notRemoved: string[]): Promise<void> {
+async function publish(ctx: Context, before: AliasJob | null, redactor: Redactor, notRemoved: string[]): Promise<void> {
   const { deps, policy, config, facts } = ctx;
   const vercelDir = join(deps.cwd, ".vercel");
   const output = join(vercelDir, "output");
@@ -399,7 +452,7 @@ async function publish(ctx: Context, before: AliasJob | null, profile: string, r
   const cli = async (command: "pull" | "build" | "deploy", args: string[], extra: Record<string, string>, token: string | null, umask?: number): Promise<string> => {
     const folder = mkdtempSync(join(tmpdir(), command === "build" ? BUILD_FOLDER : CREDENTIALS_FOLDER));
     const line = [ctx.vercel, command, ...args, "--global-config", folder];
-    const [program, ...rest] = (command === "build" ? [SANDBOX_EXEC, "-p", profile, ...line] : line) as [string, ...string[]];
+    const [program, ...rest] = (command === "build" ? [SANDBOX_EXEC, "-p", ctx.profile, ...line] : line) as [string, ...string[]];
     let res;
     try {
       if (token !== null) writeFileSync(join(folder, CLI_CREDENTIALS), JSON.stringify({ token }), { flag: "wx", mode: 0o600 });
@@ -430,9 +483,19 @@ async function publish(ctx: Context, before: AliasJob | null, profile: string, r
     return res.stdout.toString("utf8");
   };
   const withCredentials = (command: "pull" | "deploy", args: string[]): Promise<string> =>
-    withToken(deps.keychain, "vercel", (token) => {
+    withToken(deps.keychain, "vercel", async (token) => {
       log.register(SecretBuffer.fromString(token));
-      return cli(command, args, { VERCEL_ORG_ID: config.teamId, VERCEL_PROJECT_ID: config.projectId }, token);
+      // The CLI asks git about the commit: it finds this one first, which starts the real git in the sandbox of the
+      // build, where the token cannot be read. The folder has the name of those that hold the token, so the build
+      // cannot reach it.
+      const folder = mkdtempSync(join(tmpdir(), CREDENTIALS_FOLDER));
+      try {
+        writeFileSync(join(folder, "profile"), ctx.profile!, { mode: 0o600 });
+        writeFileSync(join(folder, "git"), `#!/bin/sh\nexec ${[SANDBOX_EXEC, "-f", join(folder, "profile"), ctx.git].map(shellQuote).join(" ")} "$@"\n`, { mode: 0o700 });
+        return await cli(command, args, { VERCEL_ORG_ID: config.teamId, VERCEL_PROJECT_ID: config.projectId, PATH: `${folder}:${SAFE_PATH}` }, token);
+      } finally {
+        rmSync(folder, { recursive: true, force: true });
+      }
     });
 
   try {
@@ -457,7 +520,9 @@ async function publish(ctx: Context, before: AliasJob | null, profile: string, r
     await checkCommit(ctx);
     interrupted();
     const printed = await step("uploading", () => withCredentials("deploy", ["--prebuilt", "--prod", "--skip-domain", "--yes"]));
-    if (!isAsChecked()) throw new DeployError("output_changed", "the build output changed after zks checked it, so what was uploaded is not what was checked; it was not published; find what writes to .vercel/output after the build");
+    const same = isAsChecked();
+    if (same === null) throw new DeployError("output_unchecked", "the build output could not be checked again after the upload (too slow, too large or not readable), so zks does not know whether it is what was checked; it was not published; deploy again");
+    if (!same) throw new DeployError("output_changed", "the build output changed after zks checked it, so what was uploaded is not what was checked; it was not published; find what writes to .vercel/output after the build");
     const uploaded = await step("waiting until Vercel has the new version ready", () => waitReady(ctx, printed, interrupted));
 
     const { job } = await readProject(deps, config);
@@ -522,17 +587,22 @@ function isPrivatePulled(name: string, value: string): boolean {
  * Refuses an output that publishes the sources or holds a secret. Errors name the file and variable, never the
  * value. Everything in static is public; the rest (functions, configuration) stays on the server. The CLI also
  * uploads .vercel/routes.json and every file of the project a function names in filePathMap: those are checked too.
- * The result says whether all of it is still as it was checked.
+ * The result says whether all of it is still as it was checked; null when that cannot be known.
  */
-async function checkOutput(ctx: Context, output: string, secrets: Map<string, string>, pulled: Map<string, string[]>, interrupted: () => void): Promise<() => boolean> {
+async function checkOutput(ctx: Context, output: string, secrets: Map<string, string>, pulled: Map<string, string[]>, interrupted: () => void): Promise<() => boolean | null> {
+  for (const folder of [dirname(output), output]) {
+    // The stamp does not follow a link, so what is behind one would change unseen.
+    if (lstatSync(folder, { throwIfNoEntry: false })?.isSymbolicLink()) {
+      throw new DeployError("output_unreadable", `${relative(ctx.deps.cwd, folder)} is a link; the build must write its output in a real folder`);
+    }
+  }
   const staticDir = join(output, "static");
   if (!lstatSync(staticDir, { throwIfNoEntry: false })?.isDirectory()) {
     throw new DeployError("output_missing", "the build left no .vercel/output/static folder; run zks deploy where vercel build writes it (the root of the repository)");
   }
-  const stampOutput = () => stampTree(output, ctx.deps.stampLimits);
   const stampFile = (path: string) => (lstatSync(path, { throwIfNoEntry: false }) ? stampEntry(path) : null);
   // Taken before the search, so that a change during it shows too.
-  const stamp = stampOutput();
+  const stamp = stampTree(output, ctx.deps.stampLimits);
   if (stamp === null) throw new DeployError("output_unreadable", "the build output has too many files, or some zks cannot read; make it smaller");
   const others = new Map<string, string | null>();
   const deadline = Date.now() + (ctx.deps.deployCheckMs ?? CHECK_MS);
@@ -605,7 +675,10 @@ async function checkOutput(ctx: Context, output: string, secrets: Map<string, st
   };
   await walk(output, false);
   await checkOther(join(ctx.deps.cwd, ".vercel", "routes.json"));
-  return () => stampOutput() === stamp && [...others].every(([path, was]) => stampFile(path) === was);
+  return () => {
+    const now = stampTree(output, secondLimits(ctx.deps.stampLimits));
+    return now === null ? null : now === stamp && [...others].every(([path, was]) => stampFile(path) === was);
+  };
 }
 
 interface Needle {

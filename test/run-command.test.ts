@@ -8,6 +8,7 @@ import { createMacDialogs, sanitizeLine, type TrustDecision } from "../src/gate/
 import type { Lang } from "../src/gate/messages.ts";
 import { buildMcpDeps, mcpRun } from "../src/mcp/deps.ts";
 import { SAFE_PATH, createSpawnInherited } from "../src/platform/exec.ts";
+import { saveTrust } from "../src/policy/trust.ts";
 import { HELP_TEXT } from "../src/help.ts";
 import { run } from "../src/run.ts";
 import { CANARY, assertPlainDialog, auditBytes, fakeExec, fakeHuman, harness, parse, tempDir } from "./helpers.ts";
@@ -519,7 +520,7 @@ test("D1/D5: a command remembered for a time opens no dialog until it ends, then
     assert.deepEqual([first.exitCode, first.stdout], [0, ""]);
     assert.equal(t.h.trust!.destinations.length, 1);
     const entry = t.h.trust!.destinations[0]!;
-    assert.match(entry.key, /^run:[0-9a-f]{64}:\//);
+    assert.match(entry.key, /^run:[0-9a-f]{64}:[0-9a-f]{64}:\//);
     assert.ok(entry.key.endsWith(`:${t.tool}`), entry.key);
     assert.deepEqual([entry.addedAt, entry.addedBy, entry.expiresAt], ["2026-11-04T12:00:00.000Z", "pi:test-session", expiresAt]);
 
@@ -800,10 +801,10 @@ function folderSetup(decision: TrustDecision = "1h") {
   symlinkSync("lib.js", join(app, "link.js"));
   t.h.deps.cwd = app;
   t.setPolicy(() => undefined);
-  /** Counts the folder walks: each one reads the limit once per entry. */
+  /** Whether a folder was walked since the last question: a walk reads the limit once per entry. */
   let reads = 0;
   t.h.deps.stampLimits = { get entries() { return reads++, 300_000; }, ms: 10_000 };
-  return { ...t, app, go: (args = ["one"]) => t.go(args), walked: () => reads > 0 };
+  return { ...t, app, go: (args = ["one"]) => t.go(args), walked: () => [reads > 0, (reads = 0)][0] };
 }
 const swapAndPutBack = (path: string) => {
   writeFileSync(path, "evil");
@@ -902,19 +903,80 @@ test("B2: a folder with too many entries, too slow to check or unreadable is not
   assert.equal(t.h.human.dialogs.length, 2);
 });
 
-test("B2: a run approved once walks no folder, even while another command is remembered; a remembered one does", async () => {
-  const t = folderSetup("once");
+test("B2: a run approved once walks no folder unless this exact command is remembered", async () => {
+  const t = folderSetup("1h");
+  const script = join(tempDir(), "script.js");
+  writeFileSync(script, "good");
+  for (let i = 0; i < 2; i++) {
+    assert.equal((await t.go([script])).exitCode, 0);
+    assert.equal(t.walked(), true);
+  }
+  assert.equal(t.h.human.dialogs.length, 1);
+  t.answer("once");
+  assert.equal((await t.go([script, "more"])).exitCode, 0);
+  assert.equal(t.walked(), false, "other arguments of the same program");
+  assert.equal((await run(["run", "--only", "LOG_LEVEL", "--", t.tool, script], t.h.deps)).exitCode, 0);
+  assert.equal(t.walked(), false, "other variables");
+  writeFileSync(script, "changed");
+  assert.equal((await t.go([script])).exitCode, 0);
+  assert.equal(t.walked(), false, "a named file with other content");
+  assert.equal(t.h.human.dialogs.length, 4);
+});
+
+test("B2: a command remembered by an older zks is listed as a command, asks again without a walk and can be removed", async () => {
+  const t = folderSetup("1h");
+  await t.go();
+  const entry = t.h.trust!.destinations[0]!;
+  // The same command digest and no folder: what 3.5.0 saved.
+  const old = { ...entry, key: entry.key.replace(/^(run:[0-9a-f]{64}):[0-9a-f]{64}:/, "$1:") };
+  assert.notEqual(old.key, entry.key);
+  await saveTrust({ keychain: t.h.deps.keychain, readTrust: t.h.deps.readTrust, writeTrust: t.h.deps.writeTrust }, [old]);
+  t.walked();
+  t.answer("once");
   assert.equal((await t.go()).exitCode, 0);
-  assert.equal(t.walked(), false);
-  const other = executable(join(tempDir(), "other"));
-  t.answer("1h");
-  assert.equal((await run(["run", "--only", TIMED_ONLY, "--", other], t.h.deps)).exitCode, 0);
-  assert.equal(t.walked(), true);
-  const once = folderSetup("once");
-  once.h.trust = t.h.trust;
-  once.h.keychain.store.set("zks/trust-hmac", t.h.keychain.store.get("zks/trust-hmac")!);
-  assert.equal((await once.go()).exitCode, 0);
-  assert.equal(once.walked(), false);
+  assert.deepEqual([t.h.human.dialogs.length, t.walked()], [2, false]);
+  const [listed] = parse((await run(["trust", "list"], t.h.deps)).stdout).destinations;
+  assert.equal(listed.description, `command ${t.tool}, saved by an older zks: it matches no run any more, so the command asks again`);
+  assert.equal("values" in listed, false, "it is not a place");
+  assert.equal((await run(["trust", "remove", old.key], t.h.deps)).exitCode, 0);
+  assert.deepEqual(t.h.trust!.destinations, []);
+});
+
+/** Runs `during` once the values of the next run are read. */
+function duringRead(t: { h: ReturnType<typeof harness> }, during: () => void) {
+  const get = t.h.deps.keychain.get;
+  t.h.deps.keychain = { ...t.h.deps.keychain, get: async (service, account) => (service === "app" && during(), get(service, account)) };
+}
+
+test("B2: a remembered run whose folder cannot be checked again before the start runs nothing and does not call it a change", async () => {
+  const t = folderSetup("1h");
+  await t.go();
+  duringRead(t, () => (t.h.deps.stampLimits = { entries: 300_000, ms: 0 }));
+  const res = await t.go();
+  assert.equal(res.exitCode, 1);
+  const { error, approval } = parse(res.stdout);
+  assert.deepEqual([error.code, approval], ["folder_unchecked", "trusted"]);
+  assert.match(error.message, /could not be checked again.*nothing was run/);
+  assert.equal(t.starts(), 1);
+  assert.deepEqual((await auditRecords(t.h)).slice(0, 2).map((r) => `${r.result}:${r.errorCode}:${r.approval}`), Array(2).fill("failed:folder_unchecked:trusted"));
+});
+
+test("B2: the check right before the start has three times the time of the first one", async (c) => {
+  for (const [factor, exitCode] of [[2, 0], [4, 1]] as const) {
+    const t = folderSetup("1h");
+    t.h.deps.stampLimits = { entries: 300_000, ms: 1000 };
+    // A clock that moves only when it is read, so the time of a walk is the number of reads.
+    let now = 0, step = 0, reads = 0;
+    const clock = c.mock.method(performance, "now", () => (reads++, (now += step)));
+    await t.go();
+    reads = 0;
+    let first = 0;
+    duringRead(t, () => ([first, reads] = [reads, 0], (step = (1000 * factor) / first)));
+    const res = await t.go();
+    clock.mock.restore();
+    assert.ok(first > 0);
+    assert.equal(res.exitCode, exitCode, `${factor} times: ${res.stdout}`);
+  }
 });
 
 test("D7: a trust removed while a run or apply dialog is open stays removed", async () => {
@@ -965,7 +1027,7 @@ test("D8: trust list describes the command without its arguments; trust remove e
   await t.go();
   const listed = await run(["trust", "list"], t.h.deps);
   const [entry] = parse(listed.stdout).destinations;
-  assert.equal(entry.description, `command ${t.tool}, exact arguments, folder, values and files`);
+  assert.equal(entry.description, `command ${t.tool}, exact arguments and values, while its project folder stays the same`);
   assert.equal(entry.expired, false);
   for (const arg of ["deploy.js", "conf.json"]) assert.ok(!listed.stdout.includes(arg));
   assert.equal((await run(["trust", "remove", entry.key], t.h.deps)).exitCode, 0);

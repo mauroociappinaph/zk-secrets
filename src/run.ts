@@ -16,7 +16,7 @@ import { SAFE_PATH, resolveExecutable, type SpawnedChild } from "./platform/exec
 import { zksPaths } from "./platform/paths.ts";
 import { ZKS_KEYCHAIN_SERVICE } from "./platform/keychain.ts";
 import type { PermissionFix } from "./platform/permissions.ts";
-import { stampTree, workTreeRoot, type StampLimits } from "./platform/stamp.ts";
+import { secondLimits, stampTree, workTreeRoot, type StampLimits } from "./platform/stamp.ts";
 import { pinCommandFiles } from "./platform/tools.ts";
 import { describeDestination, describeEffect, summarizeEffects } from "./policy/describe.ts";
 import {
@@ -778,23 +778,20 @@ function describeArguments(args: string[]): string {
 }
 
 /**
- * Digest of everything a `zks run` command is made of: any change to it is another command. With `folder` it
- * also covers every entry of its Git work tree (.git excluded), or of its folder without Git, and the stamps of
- * the files it names: that is what a remembered command is. `readable` is false when a file it names, or that
- * folder, cannot be checked whole, so a change there would go unseen.
+ * Digest of everything a `zks run` command is made of: any change to it is another command. `readable` is
+ * false when a file it names cannot be read, so a change to that file would go unseen. `stamps` are the ones of
+ * the files it names: only a remembered command covers them, with its folder.
  */
 async function commandDigest(
   policy: Policy,
   names: string[],
   command: { executable: string; args: string[]; cwd: string; searchPath: string },
-  folder: { limits?: StampLimits } | null,
-): Promise<{ digest: string; readable: boolean }> {
+): Promise<{ digest: string; readable: boolean; stamps: string[] }> {
   const pins = await pinCommandFiles(command.executable, command.args, command.cwd, command.searchPath);
-  const files = folder ? pins : pins.map(([path, real, sha256]) => [path, real, sha256]);
-  const tree = folder && stampTree(workTreeRoot(command.cwd), folder.limits, ".git");
+  const files = pins.map(([path, real, sha256]) => [path, real, sha256]);
   const variables = valueSpecs(policy, names);
-  const digest = createHash("sha256").update(canonicalJson({ ...command, project: policy.project, injected: names, variables, files, ...(folder ? { tree } : {}) })).digest("hex");
-  return { digest, readable: pins.every(([, , sha256]) => sha256 !== null) && (folder === null || tree !== null) };
+  const digest = createHash("sha256").update(canonicalJson({ ...command, project: policy.project, injected: names, variables, files })).digest("hex");
+  return { digest, readable: pins.every(([, , sha256]) => sha256 !== null), stamps: pins.map(([, , , stamp]) => stamp) };
 }
 
 /**
@@ -850,23 +847,27 @@ async function runCommand(
     });
   }
 
-  const digestNow = (folder: { limits?: StampLimits } | null) => commandDigest(policy, names, { executable, args, cwd: deps.cwd, searchPath }, folder);
-  const { digest, readable } = await digestNow(null);
+  const commandNow = () => commandDigest(policy, names, { executable, args, cwd: deps.cwd, searchPath });
+  const { digest, readable, stamps } = await commandNow();
   const rememberable = readable && !names.some((n) => usesClipboard(policy, n));
-  /** The key that remembers this command with its folder as it is now; null when the folder cannot be checked whole. */
-  const keyNow = async (): Promise<string | null> => {
-    const covered = await digestNow({ limits: deps.stampLimits });
-    return covered.readable ? commandTrustKey(covered.digest, executable) : null;
+  /**
+   * The key that remembers this command with its folder as it is now: every entry of its Git work tree (.git
+   * excluded), or of its folder without Git, and the stamps of the files it names. null when the folder cannot
+   * be checked whole.
+   */
+  const keyNow = (fileStamps: string[], limits?: StampLimits): string | null => {
+    const tree = stampTree(workTreeRoot(deps.cwd), limits, ".git");
+    return tree === null ? null : commandTrustKey(digest, createHash("sha256").update(canonicalJson({ tree, stamps: fileStamps })).digest("hex"), executable);
   };
   // A trust.json that cannot be read or verified remembers nothing: the dialog opens.
-  const remembered =
+  const active =
     rememberable && !deps.human.unattended
-      ? (await loadTrust(trustIo(deps)).catch(() => ({ destinations: [] }))).destinations.filter(
-          (d) => commandOfTrustKey(d.key) === executable && isTrustActive(d, deps.now().getTime()),
-        )
+      ? (await loadTrust(trustIo(deps)).catch(() => ({ destinations: [] }))).destinations.filter((d) => isTrustActive(d, deps.now().getTime()))
       : [];
-  // The folder is walked only when this executable is remembered.
-  const trustKey = remembered.length > 0 ? await keyNow() : null;
+  // The folder is walked only when this command is remembered with some state of it: the same key but for the folder.
+  const folderAt = `run:${digest}:`.length;
+  const remembered = active.filter((d) => d.key === commandTrustKey(digest, d.key.slice(folderAt, folderAt + digest.length), executable));
+  const trustKey = remembered.length > 0 ? keyNow(stamps, deps.stampLimits) : null;
   const trusted = trustKey !== null && remembered.some((d) => d.key === trustKey);
   const approval: ApprovalMode = trusted ? "trusted" : "dialog";
 
@@ -926,9 +927,15 @@ async function runCommand(
     };
 
     const changed = async (): Promise<RunOutput | null> => {
-      if (trusted ? (await keyNow()) === trustKey : (await digestNow(null)).digest === digest) return null;
-      for (const name of names) record(name, "failed", "command_changed");
-      return finish(EXIT_FAILED, { code: "command_changed", message: "the command, a file it names or, for a remembered command, its folder changed after it was approved; nothing was run" });
+      const now = await commandNow();
+      const key = trusted && now.digest === digest ? keyNow(now.stamps, secondLimits(deps.stampLimits)) : trustKey;
+      if (now.digest === digest && key === trustKey) return null;
+      const error =
+        key === null && trusted
+          ? { code: "folder_unchecked", message: "the folder of this remembered command could not be checked again before the start (too slow, too large or not readable); nothing was run; try again, or approve it when zks asks" }
+          : { code: "command_changed", message: "the command, a file it names or, for a remembered command, its folder changed after it was approved; nothing was run" };
+      for (const name of names) record(name, "failed", error.code);
+      return finish(EXIT_FAILED, error);
     };
 
     // Approve before resolving: a denied run never reads a secret.
@@ -943,7 +950,7 @@ async function runCommand(
         for (const name of names) record(name, "denied", "not_approved");
         return await finish(EXIT_DENIED, { code: "not_approved", message: "denied or no answer in the approval dialog" });
       }
-      const newKey = time === undefined ? null : await keyNow();
+      const newKey = time === undefined ? null : keyNow((await commandNow()).stamps, deps.stampLimits);
       // Checked here too, so a command changed while the dialog was open reads no secret and is not remembered.
       const refused = await changed();
       if (refused !== null) return refused;
