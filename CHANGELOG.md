@@ -7,6 +7,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [3.6.0] - 2026-12-22
+
 ### Added
 - **`zks deploy`: publish a commit in production on Vercel with one approval.** A `deploy` object in the policy names the team, project, branch, production domain, exact Vercel CLI version, the variables the build receives and an optional health address. zks builds, checks the output, uploads without publishing, promotes, confirms which version the domain serves and restores the previous one when the health check fails. It has only been run against a simulated Vercel: use it first on a throwaway project.
 
