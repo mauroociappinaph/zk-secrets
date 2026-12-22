@@ -3,7 +3,7 @@ export const HELP_TEXT = `zks - zero-knowledge secrets and env vars for Vercel, 
 Secret values never pass through argv, stdout, logs or the agent. zks reads them from a
 source (1Password, Keychain, hidden dialog, clipboard, generator or dotenv file) and writes them straight
 to the provider after you approve a native dialog (Deny / Approve this time / Remember...;
-in Spanish on a Mac set to Spanish); writes to a place you chose "Remember..." for (15 minutes, 1 hour, 8 hours or always) and an
+in Spanish on a Mac set to Spanish); the exact values you chose "Remember..." for at a place (15 minutes, 1 hour, 8 hours or always) and an
 exact \`zks run\` command you chose it for (15 minutes or 1 hour) skip the dialog. Output is JSON with metadata only.
 
 Usage:
@@ -127,8 +127,10 @@ Usage:
                                               (revoke, asks first). Prints user names only; audited
                                               (action revoke, user=<name> per record, no passwords). The
                                               housekeeping sweep inside apply is not audited
-  zks trust list                              Show trusted destinations and remembered commands (no dialog there)
-  zks trust remove <key>                      Stop trusting a destination or command (no dialog needed)
+  zks trust list                              Show trusted destinations, the values each one covers (another
+                                              value, or another source for the same name, asks again), and
+                                              remembered commands
+  zks trust remove <key>                      Stop trusting a destination (every value) or command (no dialog needed)
   zks config show
   zks config set sheets-webhook <url>         Apps Script /exec URL for the audit mirror
   zks config unset sheets-webhook

@@ -612,7 +612,8 @@ test("restore: a failure inside the replace transaction changes nothing and leav
   assert.equal(out.exitCode, 1);
   assert.match(out.body.error.message, /disk full/);
   assert.deepEqual(snapshot(h), before);
-  assert.deepEqual(readdirSync(dirname(paths.auditDb)).sort(), filesBefore);
+  // The empty lock file of trust.json stays, as every change of it leaves it.
+  assert.deepEqual(readdirSync(dirname(paths.auditDb)).sort(), [...filesBefore, "trust.lock"].sort());
   const db = new DatabaseSync(paths.auditDb);
   assert.throws(() => db.exec("DELETE FROM audit"), /append-only/);
   db.close();

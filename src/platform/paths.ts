@@ -5,6 +5,8 @@ export interface ZksPaths {
   configFile: string;
   integrityFile: string;
   trustFile: string;
+  /** Held while trust.json is read, changed and written (see policy/trust-file.ts); it stores nothing. */
+  trustLock: string;
   stateDir: string;
   auditDb: string;
   /** Where install.sh puts a user install, and the command that starts it. */
@@ -21,6 +23,7 @@ export function zksPaths(home: string): ZksPaths {
     configFile: join(configDir, "config.json"),
     integrityFile: join(configDir, "integrity.json"),
     trustFile: join(configDir, "trust.json"),
+    trustLock: join(stateDir, "trust.lock"),
     stateDir,
     auditDb: join(stateDir, "audit.db"),
     installDir: join(home, ".local", "libexec", "zks"),

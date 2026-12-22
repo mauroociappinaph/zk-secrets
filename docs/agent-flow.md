@@ -42,8 +42,8 @@ Human                    Agent                         zks                      
   │  auditId              │                             │                              │
   │◀──────────────────────│                             │                              │
 
-═══ = human-only channel the agent cannot read or drive. When every destination of the apply is
-already trusted ("Remember..." earlier, and its time has not run out), there is no dialog and the result says `"approval": "trusted"`.
+═══ = human-only channel the agent cannot read or drive. When every write of the apply is
+already covered ("Remember..." earlier for the same value at the same place, and its time has not run out), there is no dialog and the result says `"approval": "trusted"`.
 ```
 
 Branches:
@@ -52,7 +52,7 @@ Branches:
 - **Exit 3** (not approved): nothing was written. The agent asks the human whether to retry; it never retries on its own.
 - **Exit 1 with `missing_token`**: the agent creates the token on the provider site in ego-browser and runs `zks capture read --store zks/<provider> --origin <pinned origin>` (see [Capture sequence](#capture-sequence)), then repeats the apply. It never asks the human for the token.
 - **Exit 1 with `vercel_forbidden`** (Vercel answered 401/403): the `zks/vercel` token cannot access the project, usually because its scope is another team or the personal account. The agent captures a new token scoped to the team the message names, the same way as `missing_token`; replacing the existing token opens an approval dialog the human answers. Then it repeats the apply.
-- **Exit 2 with `dialog_too_long`**: a line over 300 characters or a dialog over 6000; narrow with `--only` / `--target`.
+- **Exit 2 with `dialog_too_long`**: a line over 420 characters or a dialog over 6000; narrow with `--only` / `--target`.
 - **AWS credentials expired**: the agent runs `aws sso login`; the human only completes a sign-in or 2FA step if the browser asks. **GitHub `missing_token`**: the agent runs `gh auth login --web` and finishes it in ego-browser; zks reads that session's token with `gh auth token` and calls `api.github.com` itself.
 - **`trust: "invalid"`** in the output: `~/.config/zks/trust.json` was altered or unsigned, so nothing is trusted and every write asks again. Tell the human.
 - **A secret pasted into chat**: the agent does not use it and recommends rotating it.
@@ -127,4 +127,4 @@ Branches: `loggedIn: true` → continue. `pending: "2fa" | "captcha"` (exit 0) �
 
 Every row with a `source` needs `"sensitive": true`; zks rejects a source on a non-sensitive variable. Only a literal `value` can be `sensitive: false`.
 
-The approval dialog and `zks plan` show each write's real destination (`destination`), for example `github acme/shop env production secret` or `aws-ssm us-east-1 /acme-shop/prod/NAME role arn:…`. `zks config set|unset sheets-webhook` also opens an approval dialog. The apply dialog marks writes to destinations that are not trusted yet with `[NEW place]` and offers **Deny**, **Approve this time** and **Remember...**; `zks trust list` shows what is trusted, remembered commands included, and `zks trust remove <key>` drops one.
+The approval dialog and `zks plan` show each write's real destination (`destination`), for example `github acme/shop env production secret` or `aws-ssm us-east-1 /acme-shop/prod/NAME role arn:…`. `zks config set|unset sheets-webhook` also opens an approval dialog. The apply dialog marks what is not covered yet with `[NEW place]`, or `[NEW value for this place]` when the destination is trusted but this value is not, and offers **Deny**, **Approve this time** and **Remember...**; `zks trust list` shows what is trusted, remembered commands included, and `zks trust remove <key>` drops one.

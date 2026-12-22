@@ -33,7 +33,8 @@ export interface WriteLine {
   secret: boolean;
   destination: string;
   source: string;
-  isNew: boolean;
+  /** What no remembered approval covers: the place itself, or this value at a remembered place; null when covered. */
+  isNew: "place" | "value" | null;
 }
 
 export interface RunDialogInput {
@@ -106,7 +107,7 @@ export type ConfigChange =
 
 export interface Messages {
   buttons: Buttons;
-  /** The list "Remember..." opens: for how long the new places, or the command, stop asking. */
+  /** The list "Remember..." opens: for how long the new values, or the command, stop asking. */
   remember: { prompts: Record<RememberKind, string>; choices: Record<TrustDuration | "always", string> };
   /** Words for a place or a source inside a line. */
   andMore(n: number): string;
@@ -118,7 +119,7 @@ export interface Messages {
     writes: WriteLine[];
     rotate?: { name: string; rebuilt: string[] };
     clipboard: string[];
-    /** One write per distinct place that is not trusted yet; the "Remember..." note names what each would trust. */
+    /** One write per distinct place of a write marked NEW; the "Remember..." note names each place. */
     newPlaces: Operation[];
   }): Dialog;
   run(input: RunDialogInput): Dialog;
@@ -278,7 +279,7 @@ function destinationText(lang: Lang, op: Operation): string {
   }
 }
 
-/** What "Remember..." trusts for the place of `op` (the same scope as its trust key, see policy/trust.ts). */
+/** The place where "Remember..." trusts the approved values of `op` (the same scope as its trust key, see policy/trust.ts). */
 function scopeText(lang: Lang, op: Operation): string {
   const en = lang === "en";
   const target = op.target;
@@ -346,22 +347,22 @@ function kindText(lang: Lang, op: Operation): string {
   }
 }
 
-/** The line under the writes that explains "Remember..."; one line, within the limit. */
-function alwaysNote(lang: Lang, buttons: Buttons, places: Operation[]): string {
+/** The two lines under the writes that explain "Remember...": the places it covers, and what still asks. */
+function alwaysNote(lang: Lang, buttons: Buttons, places: Operation[]): [covers: string, asks: string] {
   const en = lang === "en";
   const head = en
-    ? `"${buttons.remember}" saves now and stops asking, for a time you choose, in every project: `
-    : `"${buttons.remember}" guarda y deja de preguntar, por un tiempo a elegir, en todos los proyectos: `;
+    ? `"${buttons.remember}" saves now and stops asking, for a time you choose, in every project, for the values marked NEW, at: `
+    : `"${buttons.remember}" guarda y deja de preguntar, por un tiempo, en todo proyecto, por los valores marcados NUEVO, en: `;
   const tail = en
-    ? ". Rotations and clipboard reads still ask. Undo: zks trust list, then zks trust remove <key>."
-    : ". Las rotaciones y las lecturas del portapapeles siguen preguntando. Deshacer: zks trust list y luego zks trust remove <clave>.";
+    ? "Another value, or another source for the same name, asks again. Rotations and clipboard reads still ask. Undo: zks trust list, then zks trust remove <key>."
+    : "Otro valor, u otra fuente del mismo nombre, vuelve a preguntar. Las rotaciones y las lecturas del portapapeles siguen preguntando. Deshacer: zks trust list y zks trust remove <clave>.";
   const scopes = [...new Set(places.map((op) => scopeText(lang, op)))].join("; ");
-  // Too many places to name each one: say which kind of thing is trusted as a whole for the ones marked NEW.
+  // Too many places to name each one: say which kind of place each line marked NEW has.
   const kinds = [...new Set(places.map((op) => kindText(lang, op)))].join(", ");
-  const generic = en ? `each place marked NEW as a whole (${kinds})` : `cada lugar marcado como NUEVO, completo (${kinds})`;
-  const bare = en ? "each place marked NEW as a whole" : "cada lugar marcado como NUEVO, completo";
-  const room = DIALOG_LINE_LIMIT - 20 - head.length - tail.length;
-  return head + [scopes, generic, bare].find((text) => text.length <= room)! + tail;
+  const generic = en ? `the whole place of each of those lines (${kinds})` : `el lugar completo de cada una de esas líneas (${kinds})`;
+  const bare = en ? "the whole place of each of those lines" : "el lugar completo de cada una de esas líneas";
+  const room = DIALOG_LINE_LIMIT - head.length - 1;
+  return [`${head}${[scopes, generic, bare].find((text) => text.length <= room)!}.`, tail];
 }
 
 /** The lines of an apply or rotate dialog: header, one line per write, a blank line and the notes. */
@@ -390,16 +391,17 @@ function writesLines(lang: Lang, buttons: Buttons, input: Parameters<Messages["w
     ];
   }
   const lines = [...header];
+  const marks = en ? { place: " [NEW place]", value: " [NEW value for this place]" } : { place: " [LUGAR NUEVO]", value: " [VALOR NUEVO para este lugar]" };
   for (const w of writes) {
     lines.push(
       en
-        ? `- ${w.name} (${w.secret ? "secret" : "not secret"}) -> ${w.destination}; value: ${w.source}${w.isNew ? " [NEW place]" : ""}`
-        : `- ${w.name} (${w.secret ? "secreto" : "no secreto"}) -> ${w.destination}; valor: ${w.source}${w.isNew ? " [LUGAR NUEVO]" : ""}`,
+        ? `- ${w.name} (${w.secret ? "secret" : "not secret"}) -> ${w.destination}; value: ${w.source}${w.isNew ? marks[w.isNew] : ""}`
+        : `- ${w.name} (${w.secret ? "secreto" : "no secreto"}) -> ${w.destination}; valor: ${w.source}${w.isNew ? marks[w.isNew] : ""}`,
     );
   }
   const footer: string[] = [];
   if (clipboard.length > 0) footer.push(en ? `This reads the clipboard: ${clipboard.join(", ")}.` : `Esto lee el portapapeles: ${clipboard.join(", ")}.`);
-  if (newPlaces.length > 0) footer.push(alwaysNote(lang, buttons, newPlaces));
+  if (newPlaces.length > 0) footer.push(...alwaysNote(lang, buttons, newPlaces));
   return footer.length > 0 ? [...lines, "", ...footer] : lines;
 }
 
@@ -414,7 +416,7 @@ const EN: Messages = {
   },
   remember: {
     prompts: {
-      places: "Stop asking for the places marked NEW for how long? Rotations and clipboard reads still ask.",
+      places: "Stop asking for the values marked NEW, at those places, for how long? Another value, a rotation or a clipboard read still asks.",
       command: "Stop asking for this exact command for how long? If its arguments, its values or any file of its project folder change, it asks again, also when the command itself changes one.",
     },
     choices: { "15m": "15 minutes", "1h": "1 hour", "8h": "8 hours", always: "Always" },
@@ -617,7 +619,7 @@ const ES: Messages = {
   },
   remember: {
     prompts: {
-      places: "¿Durante cuánto tiempo dejar de preguntar por los lugares marcados como NUEVO? Las rotaciones y las lecturas del portapapeles siguen preguntando.",
+      places: "¿Durante cuánto tiempo dejar de preguntar por los valores marcados NUEVO, en esos lugares? Otro valor, una rotación o una lectura del portapapeles vuelve a preguntar.",
       command: "¿Durante cuánto tiempo dejar de preguntar por este comando exacto? Si cambian sus argumentos, sus valores o cualquier archivo de la carpeta del proyecto, vuelve a preguntar, también cuando lo cambia el propio comando.",
     },
     choices: { "15m": "15 minutos", "1h": "1 hora", "8h": "8 horas", always: "Siempre" },

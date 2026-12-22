@@ -22,6 +22,7 @@ import { describeDestination, describeEffect, summarizeEffects } from "./policy/
 import {
   commandOfTrustKey,
   commandTrustKey,
+  coversNothing,
   describeTrustKey,
   isTrustActive,
   loadTrust,
@@ -29,9 +30,13 @@ import {
   saveTrust,
   TRUST_DURATIONS_MS,
   trustKeyOf,
+  updateTrust,
+  valueDigest,
   type TrustDuration,
+  type TrustedDestination,
+  type TrustedValue,
   type TrustFile,
-  type TrustIo,
+  type TrustStore,
 } from "./policy/trust.ts";
 import {
   PROJECT_NAME,
@@ -44,6 +49,7 @@ import {
   planOperations,
   sourceKindOf,
   validatePolicy,
+  valueSpecs,
   VARIABLE_NAME,
 } from "./policy/validate.ts";
 import { WHERE_MAX_FILES, isDotenvTemplate, scanProject, type Reference } from "./where/scan.ts";
@@ -365,12 +371,13 @@ function describeOperation(op: Operation, cwd: string): Record<string, unknown> 
   };
 }
 
-/** Every write in full, in plain words; writes to a place that is not trusted yet are marked NEW. */
+/** Every write in full, in plain words; the ones no remembered approval covers are marked NEW. */
 async function approvalDialog(
   deps: Deps,
   policy: Policy,
   ops: Operation[],
-  newKeys: Set<string>,
+  newOps: Operation[],
+  knownPlaces: Set<string>,
   clipboard: string[],
   rotate?: { name: string; rebuilt: string[] },
 ): Promise<Dialog> {
@@ -382,29 +389,38 @@ async function approvalDialog(
       secret: op.variable.sensitive,
       destination: m.destination(op),
       source: m.source(op.variable.source, deps.cwd),
-      isNew: newKeys.has(trustKeyOf(op)),
+      isNew: !newOps.includes(op) ? null : knownPlaces.has(trustKeyOf(op)) ? "value" : "place",
     })),
     rotate,
     clipboard,
-    // One operation per new place: the note under the writes says what "Remember..." trusts for each.
-    newPlaces: [...new Map(ops.filter((op) => newKeys.has(trustKeyOf(op))).map((op) => [trustKeyOf(op), op])).values()],
+    // One operation per place: the note under the writes names each place "Remember..." covers.
+    newPlaces: [...new Map(newOps.map((op) => [trustKeyOf(op), op])).values()],
   });
 }
 
-function trustIo(deps: Deps): TrustIo {
-  return { keychain: deps.keychain, readTrust: deps.readTrust, writeTrust: deps.writeTrust, randomBytes: deps.randomBytes };
+function trustIo(deps: Deps): TrustStore {
+  return { keychain: deps.keychain, readTrust: deps.readTrust, writeTrust: deps.writeTrust, lockTrust: deps.lockTrust, randomBytes: deps.randomBytes };
 }
 
 /**
- * Trusts keys from now on and returns when that ends (undefined: never). trust.json is read again here, so
- * what `zks trust remove` dropped while the dialog was open stays dropped; ended entries are dropped too.
+ * Trusts from now on a command, or the values approved at each place, and returns when that ends (undefined: never).
+ * trust.json is read again here, so what `zks trust remove` dropped while the dialog was open stays dropped. Ended
+ * entries are dropped too, and so is what this approval replaces: a command, a place saved before 3.6.1, and an
+ * older value of the same name at the same place.
  */
-async function rememberTrust(deps: Deps, keys: string[], time: TrustDuration | "always", agent: string): Promise<string | undefined> {
+async function rememberTrust(deps: Deps, approved: Array<{ key: string; values?: TrustedValue[] }>, time: TrustDuration | "always", agent: string): Promise<string | undefined> {
   const now = deps.now();
   const until = time === "always" ? {} : { expiresAt: new Date(now.getTime() + TRUST_DURATIONS_MS[time]).toISOString() };
-  const { destinations } = await loadTrust(trustIo(deps));
-  const kept = destinations.filter((d) => isTrustActive(d, now.getTime()) && !keys.includes(d.key));
-  await saveTrust(trustIo(deps), [...kept, ...keys.map((key) => ({ key, addedAt: now.toISOString(), addedBy: agent, ...until }))]);
+  const keep = (d: TrustedDestination): TrustedDestination[] => {
+    const replaced = approved.find((a) => a.key === d.key);
+    if (!isTrustActive(d, now.getTime()) || (replaced && d.values === undefined)) return [];
+    const values = d.values?.filter((v) => !replaced?.values?.some((r) => r.name === v.name));
+    return values === undefined ? [d] : values.length === 0 ? [] : [{ ...d, values }];
+  };
+  await updateTrust(trustIo(deps), (destinations) => [
+    ...destinations.flatMap(keep),
+    ...approved.map((a) => ({ ...a, addedAt: now.toISOString(), addedBy: agent, ...until })),
+  ]);
   return until.expiresAt;
 }
 
@@ -776,13 +792,7 @@ async function commandDigest(
   const pins = await pinCommandFiles(command.executable, command.args, command.cwd, command.searchPath);
   const files = folder ? pins : pins.map(([path, real, sha256]) => [path, real, sha256]);
   const tree = folder && stampTree(workTreeRoot(command.cwd), folder.limits, ".git");
-  // The injected variables and every variable their values are derived from.
-  const used = new Set(names);
-  for (const name of used) for (const dep of dependenciesOf(policy.variables[name]?.source)) used.add(dep);
-  const variables = [...used].map((name) => {
-    const { sensitive, source, value } = policy.variables[name] as Policy["variables"][string];
-    return [name, sensitive, source ?? null, value ?? null];
-  });
+  const variables = valueSpecs(policy, names);
   const digest = createHash("sha256").update(canonicalJson({ ...command, project: policy.project, injected: names, variables, files, ...(folder ? { tree } : {}) })).digest("hex");
   return { digest, readable: pins.every(([, , sha256]) => sha256 !== null) && (folder === null || tree !== null) };
 }
@@ -940,7 +950,7 @@ async function runCommand(
       if (time !== undefined) {
         let trustError = newKey === null ? "the command was not remembered: its folder is too large, too slow or not readable to check; this run was still approved" : "";
         if (newKey !== null) {
-          await rememberTrust(deps, [newKey], time, agent).catch(() => (trustError = "could not remember the command; this run was still approved"));
+          await rememberTrust(deps, [{ key: newKey }], time, agent).catch(() => (trustError = "could not remember the command; this run was still approved"));
         }
         // The child owns stdout, so this goes to stderr as one JSON line.
         if (trustError) process.stderr.write(`zks: ${JSON.stringify({ trustError })}\n`);
@@ -1527,7 +1537,7 @@ function appendOperation(
 interface WriteOptions {
   agent: string;
   action: "set" | "rotate";
-  /** Show the dialog even when every destination is trusted. */
+  /** Show the dialog even when every write is covered by a remembered approval. */
   alwaysAsk: boolean;
   /** Set for `zks rotate`: the dialog says a NEW value replaces the current one and names the values rebuilt from it. */
   rotate?: { name: string; rebuilt: string[] };
@@ -1556,15 +1566,18 @@ async function writeOperations(
   const trustState = await loadTrust(trustIo(deps));
   // A timed trust that ran out counts as not trusted: its place is NEW again.
   const nowMs = deps.now().getTime();
-  const trustedKeys = new Set(trustState.destinations.filter((d) => isTrustActive(d, nowMs)).map((d) => d.key));
-  const newKeys = [...new Set(ops.map(trustKeyOf))].filter((key) => !trustedKeys.has(key));
+  const active = trustState.destinations.filter((d) => isTrustActive(d, nowMs));
+  const digests = new Map(ops.map((op) => [op.name, valueDigest(policy, op.name, deps.cwd)]));
+  // Covered: an active entry has the place of the write and the digest of its exact value.
+  const newOps = ops.filter((op) => !active.some((d) => d.key === trustKeyOf(op) && d.values?.some((v) => v.digest === digests.get(op.name))));
+  const newKeys = [...new Set(newOps.map(trustKeyOf))];
   // A value read from the clipboard (directly or through a template/public key) always asks:
   // trust never lets clipboard content reach a destination without the human seeing it.
   const clipboardNames = [...new Set(ops.map((op) => op.name))].filter((name) => usesClipboard(policy, name));
-  // Every destination already trusted: no dialog (unless the command always asks or the clipboard is read).
+  // Every write already covered: no dialog (unless the command always asks or the clipboard is read).
   // Otherwise the human sees every write. No dialog also means no language lookup.
   const approval: ApprovalMode = newKeys.length === 0 && !opts.alwaysAsk && clipboardNames.length === 0 ? "trusted" : "dialog";
-  const dialog = approval === "trusted" ? null : await approvalDialog(deps, policy, ops, new Set(newKeys), clipboardNames, opts.rotate);
+  const dialog = approval === "trusted" ? null : await approvalDialog(deps, policy, ops, newOps, new Set(active.map((d) => d.key)), clipboardNames, opts.rotate);
   if (dialog) {
     const lines = dialog.lines;
     if (lines.length > MAX_LINES || lines.some((line) => line.length > MAX_DIALOG_LINE) || lines.join("\n").length > MAX_DIALOG_TEXT) {
@@ -1585,7 +1598,7 @@ async function writeOperations(
     const record = (op: Operation, result: OperationResult["result"], extra: { version?: string; errorCode?: string }) =>
       appendOperation(deps, store, ctx, op, result, extra, approval);
 
-    // With no new place there is nothing to remember: only Deny / Approve.
+    // With nothing new there is nothing to remember: only Deny / Approve.
     const decision =
       dialog === null
         ? "once"
@@ -1607,7 +1620,11 @@ async function writeOperations(
     let trustChange: { trusted?: string[]; trustedUntil?: string; trustError?: string } = {};
     if (decision !== "once") {
       try {
-        const trustedUntil = await rememberTrust(deps, newKeys, decision, agent);
+        const approved = newKeys.map((key) => {
+          const names = new Set(newOps.filter((op) => trustKeyOf(op) === key).map((op) => op.name));
+          return { key, values: [...names].map((name) => ({ name, digest: digests.get(name)! })) };
+        });
+        const trustedUntil = await rememberTrust(deps, approved, decision, agent);
         trustChange = { trusted: newKeys, ...(trustedUntil ? { trustedUntil } : {}) };
       } catch {
         trustChange = { trustError: "could not save the trusted destinations; this apply was still approved" };
@@ -2195,7 +2212,8 @@ async function audit(deps: Deps, sub: string | undefined, flags: Map<string, str
             compareFailed = true;
           }
           // A timed trust that already ran out grants nothing, so it is not announced.
-          const places = trustState.destinations.filter((d) => isTrustActive(d, deps.now().getTime()));
+          // A place may have several entries, one per approval: it is named once.
+          const places = [...new Set(trustState.destinations.filter((d) => isTrustActive(d, deps.now().getTime())).map((d) => d.key))];
           const restoreMessages = (await resolveMessages(deps.lang));
           const dialog = restoreMessages.restoreAudit({
             divergenceAt,
@@ -2204,16 +2222,16 @@ async function audit(deps: Deps, sub: string | undefined, flags: Map<string, str
             backupRecords: backupHead.count,
             currentRecords: current.count,
             // A command key starts with a 64-character digest that would hide its executable.
-            places: places.slice(0, 15).map((d) => shownText(commandOfTrustKey(d.key) ?? d.key, 80)),
+            places: places.slice(0, 15).map((key) => shownText(commandOfTrustKey(key) ?? key, 80)),
             morePlaces: Math.max(0, places.length - 15),
             placesCount: places.length,
           });
+          const previousTrust = await deps.readTrust();
           if (!(await deps.human.approve(dialog.title, dialog.lines))) {
             return json(EXIT_DENIED, { ok: false, error: { code: "not_approved", message: "restore not approved" } });
           }
 
           const previousAnchor = await readAuditAnchor(deps.keychain);
-          const previousTrust = await deps.readTrust();
           // No file is swapped: the rows are replaced inside one write transaction on the live database, so
           // another zks process with audit.db open keeps writing to the same database and waits for the lock.
           // The Keychain anchor and trust.json are written while that transaction is still open and COMMIT
@@ -2224,6 +2242,8 @@ async function audit(deps: Deps, sub: string | undefined, flags: Map<string, str
           let anchorVerified = false;
           let anchorTouched = false;
           let trustTouched = false;
+          // Held from the check below until trust.json is written or put back.
+          const releaseTrust = deps.lockTrust();
           try {
             await store.replaceChain(verified, {
               expectedHead: anchor,
@@ -2234,6 +2254,10 @@ async function audit(deps: Deps, sub: string | undefined, flags: Map<string, str
                 // The lock is held: what is replaced must be exactly what the human saw in the dialog.
                 if (previousHead.count !== current.count || previousHead.hash !== current.hash) {
                   throw new UsageError("restore: the audit log changed after you approved; nothing was changed, run restore again");
+                }
+                // The same for the remembered places: a `zks trust remove` made meanwhile is not undone.
+                if (JSON.stringify(await deps.readTrust()) !== JSON.stringify(previousTrust)) {
+                  throw new UsageError("restore: the remembered places changed after you approved; nothing was changed, run restore again");
                 }
                 // The flags are set before each write: a write that persisted and then threw is still rolled back.
                 // trust.json goes last: it cannot be removed through deps, so nothing may fail after it is written.
@@ -2275,6 +2299,8 @@ async function audit(deps: Deps, sub: string | undefined, flags: Map<string, str
             if (notRolledBack.length > 0) throw new Error(`${message}; could not be rolled back: ${notRolledBack.join(", ")}`, { cause: error });
             if (!anchorTouched && /locked|busy/i.test(message)) throw new UsageError("restore: the local audit log is busy; nothing was changed, try again");
             throw error;
+          } finally {
+            releaseTrust();
           }
           // The restore is committed. The full check runs here, outside the lock: the inserts above were not re-hashed.
           const committed = store.verify(anchor);
@@ -2322,18 +2348,21 @@ async function trust(deps: Deps, sub: string | undefined, key: string | undefine
         valid: state.valid,
         destinations: state.destinations.map((d) => ({
           ...d,
+          // The names only; a command has none (its digest covers its values).
+          ...(commandOfTrustKey(d.key) === null ? { values: d.values?.map((v) => v.name) ?? [] } : {}),
           ...(d.expiresAt === undefined ? {} : { expired: !isTrustActive(d, deps.now().getTime()) }),
-          description: describeTrustKey(d.key),
+          description: describeTrustKey(d.key) + (coversNothing(d) ? "; saved by an older zks, it covers no value: every write there asks again" : ""),
         })),
       });
     }
     case "remove": {
       // Reducing trust is always safe, so it needs no dialog. The key is only echoed once it is known.
       if (key === undefined) throw new UsageError("usage: zks trust remove <key>");
-      const state = await loadTrust(io);
-      const kept = state.destinations.filter((d) => d.key !== key);
-      if (kept.length === state.destinations.length) throw new UsageError("not a trusted destination; see `zks trust list`");
-      await saveTrust(io, kept);
+      await updateTrust(io, (destinations) => {
+        const kept = destinations.filter((d) => d.key !== key);
+        if (kept.length === destinations.length) throw new UsageError("not a trusted destination; see `zks trust list`");
+        return kept;
+      });
       return json(EXIT_OK, { ok: true, removed: key });
     }
     default:

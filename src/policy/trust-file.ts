@@ -1,0 +1,46 @@
+import { mkdirSync } from "node:fs";
+import { mkdir, readFile } from "node:fs/promises";
+import { DatabaseSync } from "node:sqlite";
+import type { ZksPaths } from "../platform/paths.ts";
+import { writeFileAtomic } from "../sinks/files.ts";
+import type { TrustFile, TrustStore } from "./trust.ts";
+
+/** ~/.config/zks/trust.json on disk, as main.ts and mcp/deps.ts use it. */
+export function createTrustFile(paths: ZksPaths): Pick<TrustStore, "readTrust" | "writeTrust" | "lockTrust"> {
+  return {
+    async readTrust() {
+      let text: string;
+      try {
+        text = await readFile(paths.trustFile, "utf8");
+      } catch (error) {
+        if ((error as NodeJS.ErrnoException).code === "ENOENT") return null;
+        throw error;
+      }
+      try {
+        return JSON.parse(text) as TrustFile;
+      } catch {
+        // Unparsable: an unsigned empty file, which loadTrust reports as invalid.
+        return { version: 1, destinations: [], mac: "" };
+      }
+    },
+    async writeTrust(file) {
+      await mkdir(paths.configDir, { recursive: true, mode: 0o700 });
+      await writeFileAtomic(paths.trustFile, Buffer.from(`${JSON.stringify(file, null, 2)}\n`));
+    },
+    lockTrust: () => lockTrustFile(paths),
+  };
+}
+
+/** An exclusive SQLite lock, waited for at most 5 s; the system drops it when the process ends, however it ends. */
+export function lockTrustFile(paths: ZksPaths): () => void {
+  mkdirSync(paths.stateDir, { recursive: true, mode: 0o700 });
+  const lock = new DatabaseSync(paths.trustLock);
+  try {
+    lock.exec("PRAGMA busy_timeout=5000; BEGIN EXCLUSIVE");
+  } catch (error) {
+    lock.close();
+    if (!/locked|busy/i.test(String(error))) throw new Error(`cannot lock trust.json with ${paths.trustLock}; nothing was changed`, { cause: error });
+    throw new Error("another zks process is changing trust.json; nothing was changed, try again");
+  }
+  return () => lock.close();
+}
