@@ -172,15 +172,21 @@ Run: the child gets HOME, USER, LOGNAME, LANG, PATH=<cwd>/node_modules/.bin:<fix
   usage error (its value exists only at its destinations). Arguments over 300 characters: arguments_too_long.
   On success zks exits with the command's own code: a denial is the not_approved JSON on stdout (exit 3).
   Remember...: 15 minutes or 1 hour for one exact command. It asks again when the project, executable, arguments,
-  folder, variables, their sources, package.json of the folder, or a file or tool given as an argument (and its
-  "#!" interpreter) change. A run without a dialog has an empty input.
-  Other files the command uses are not checked. A command that reads the clipboard or names a folder,
-  a pipe or a file zks cannot read always asks. A change after the approval and before the start is command_changed (exit 1).
+  folder, variables, their sources, a file or tool given as an argument (and its "#!" interpreter), or any file of
+  the project folder (the Git work tree, node_modules included, .git excluded) change, also when the command
+  itself changes it. A folder over 300,000 entries or 10 seconds is not remembered. A run without a dialog has an
+  empty input. Files the command uses from other folders are not checked. A command that reads the clipboard or names a folder,
+  a pipe or a file zks cannot read always asks. A change after the approval and before the start is command_changed (exit 1);
+  the folder of a remembered command that cannot be checked again in time is folder_unchecked (exit 1).
   The command holds the values: \`zks run -- printenv\` shows them, so wrap single commands, never an agent session.
-Deploy (deploy in the policy): {provider: "vercel", teamId, projectId, branch, domain: production host name, cli: exact version,
+Deploy (deploy in the policy): {provider: "vercel", teamId, projectId, branch, domain: production host name, cli: "48.12.1",
   variables: [names], commitVariable?, healthUrl?}. Live means the version the Vercel alias of domain points to.
   Run it at the root of the repository, with dependencies installed and .vercel in .gitignore. Clipboard and
   generated variables are refused, and so is a secret under 8 characters (value_too_short).
+  The build runs in a macOS sandbox: it cannot reach the Keychain, the zks folders, the token or your
+  logins (Vercel CLI, AWS, gh, SSH, netrc, 1Password), start other apps, or write .git, LaunchAgents, /opt/homebrew
+  or /usr/local (sandbox_unavailable: it could not start, nothing is built). ~/.npmrc stays readable.
+  output_changed / output_unchecked: the output changed, or could not be read again, after its check; not published.
 Capture: zks/<vercel|railway|supabase|netlify|sheets-hmac> only from their own site (--origin https://vercel.com,
 https://railway.com, https://supabase.com, https://app.netlify.com, https://script.google.com);
 zks/cpanel_<user>_<host>[_<port>] only with --origin https://<host>[:<port>]; never from the clipboard

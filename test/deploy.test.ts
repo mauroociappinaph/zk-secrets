@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import { chmodSync, existsSync, mkdirSync, readdirSync, readFileSync, statSync, symlinkSync, writeFileSync } from "node:fs";
+import { chmodSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, realpathSync, renameSync, rmSync, statSync, symlinkSync, utimesSync, writeFileSync } from "node:fs";
 import { spawnSync } from "node:child_process";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
@@ -10,8 +10,9 @@ import { openAuditStore } from "../src/audit/store.ts";
 import type { Lang } from "../src/gate/messages.ts";
 import { HELP_TEXT } from "../src/help.ts";
 import { MCP_TOOLS } from "../src/mcp/tools.ts";
-import { createExec, type ExecOptions, type ExecResult } from "../src/platform/exec.ts";
+import { SAFE_PATH, createExec, type ExecOptions, type ExecResult } from "../src/platform/exec.ts";
 import { zksPaths } from "../src/platform/paths.ts";
+import { SANDBOX_EXEC } from "../src/platform/sandbox.ts";
 import { saveTrust } from "../src/policy/trust.ts";
 import { run } from "../src/run.ts";
 import { CANARY, assertPlainDialog, auditBytes, fakeKeychain, harness, parse, tempDir, type FetchCall } from "./helpers.ts";
@@ -62,6 +63,8 @@ interface CliCall {
   options: ExecOptions;
   env: Record<string, string>;
   config: string | undefined;
+  /** The sandbox profile it runs under; undefined when it runs without one. */
+  profile: string | undefined;
 }
 type Answer = { status?: number; body?: unknown };
 
@@ -71,6 +74,12 @@ interface World {
   dirty: string;
   contained: boolean;
   ignored: boolean;
+  /** What git answers when zks asks for its top level and its two data folders; absent: a linked worktree. */
+  gitPlaces?: string;
+  /** What `git ls-files --stage -z` answers; absent: nothing. */
+  index?: string;
+  /** What the sandbox tool exits with when it is tried before the dialog. */
+  sandbox: number;
   subject: string;
   version: string;
   /** The deployment the alias of the domain points to; null when it was never published. */
@@ -94,6 +103,7 @@ function setup(change: Partial<World> = {}, options: { deploy?: unknown; approve
     dirty: "",
     contained: true,
     ignored: true,
+    sandbox: 0,
     subject: "feat: new checkout",
     version: "48.12.1\n",
     live: "dpl_old",
@@ -150,6 +160,8 @@ function setup(change: Partial<World> = {}, options: { deploy?: unknown; approve
     },
   });
   const git = (args: string[]): Partial<ExecResult> => {
+    if (args.includes("--git-common-dir")) return { stdout: Buffer.from(world.gitPlaces ?? `${h.dir}\n${join(h.dir, ".git", "worktrees", "w")}\n${join(h.dir, ".git")}\n`) };
+    if (args.includes("ls-files")) return { stdout: Buffer.from(world.index ?? "") };
     if (args.includes("rev-parse")) return { stdout: Buffer.from(`${world.head}\n`) };
     if (args.includes("status")) {
       assert.ok(args.includes("--untracked-files=all"));
@@ -165,23 +177,29 @@ function setup(change: Partial<World> = {}, options: { deploy?: unknown; approve
   };
   h.deps.exec = async (command, args, execOptions = {}) => {
     const done = (r: Partial<ExecResult>): ExecResult => ({ code: r.code ?? 0, stdout: r.stdout ?? Buffer.alloc(0), stderr: r.stderr ?? Buffer.alloc(0) });
+    let profile: string | undefined;
+    if (command === SANDBOX_EXEC) {
+      assert.equal(args[0], "-p");
+      [, profile, command, ...args] = args as [string, string, string];
+      if (command === "/usr/bin/true") return done({ code: world.sandbox });
+    }
     if (command === GIT) {
-      assert.equal(execOptions.cwd, h.dir);
+      assert.equal(execOptions.cwd, h.deps.cwd);
       assert.ok((execOptions.timeoutMs ?? 0) > 0);
       return done(git(args));
     }
     assert.equal(command, VERCEL, `unexpected command ${command}`);
     const step = (args[0] === "--version" ? "version" : args[0]) as Step;
     const at = args.indexOf("--global-config");
-    const call: CliCall = { step, args: [...args], options: execOptions, env: { ...execOptions.env }, config: at < 0 ? undefined : args[at + 1] };
+    const call: CliCall = { step, args: [...args], options: execOptions, env: { ...execOptions.env }, config: at < 0 ? undefined : args[at + 1], profile };
     events.push(step);
     cli.push(call);
-    assert.equal(execOptions.cwd, h.dir);
+    assert.equal(execOptions.cwd, h.deps.cwd);
     if (step === "pull") {
-      write(join(h.dir, ".vercel", ".env.production.local"), `# Created by Vercel CLI\nDATABASE_URL="${PULLED}"\n`);
-      write(join(h.dir, ".vercel", "project.json"), "{}");
+      write(join(h.deps.cwd, ".vercel", ".env.production.local"), `# Created by Vercel CLI\nDATABASE_URL="${PULLED}"\n`);
+      write(join(h.deps.cwd, ".vercel", "project.json"), "{}");
     }
-    if (step === "build") for (const [path, text] of Object.entries(world.output)) write(join(h.dir, ".vercel", "output", path), text);
+    if (step === "build") for (const [path, text] of Object.entries(world.output)) write(join(h.deps.cwd, ".vercel", "output", path), text);
     const custom = (await world.onCli(call)) ?? {};
     const stdout = step === "version" ? world.version : step === "deploy" ? `https://${HOST}` : "";
     return done({ stdout: Buffer.from(stdout), ...custom });
@@ -271,8 +289,10 @@ test("E1: the deploy object is validated strictly and every issue is listed", as
     [{ domain: "www.acme.example:443" }, /^deploy\.domain: must be a bare host name/],
     [{ domain: "WWW.acme.example" }, /^deploy\.domain: must be a bare host name/],
     [{ domain: "acme" }, /^deploy\.domain: must be a bare host name/],
-    [{ cli: "latest" }, /^deploy\.cli: must be an exact version/],
-    [{ cli: "^48.12.1" }, /^deploy\.cli: must be an exact version/],
+    [{ cli: "latest" }, /^deploy\.cli: must be "48\.12\.1"/],
+    [{ cli: "^48.12.1" }, /^deploy\.cli: must be "48\.12\.1"/],
+    // A real version, but one zks was not checked with: it runs the vercel.ts of the project next to the token.
+    [{ cli: "65.11.0" }, /^deploy\.cli: must be "48\.12\.1"/],
     [{ variables: "SENTRY_AUTH_TOKEN" }, /^deploy\.variables: must be a list/],
     [{ variables: ["NOPE"] }, /^deploy\.variables: unknown variable "NOPE"$/],
     [{ variables: ["SENTRY_AUTH_TOKEN", "SENTRY_AUTH_TOKEN"] }, /^deploy\.variables: "SENTRY_AUTH_TOKEN" is repeated$/],
@@ -393,6 +413,10 @@ test("E3: before the dialog, a wrong repository, CLI or project stops everything
     ["domain_invalid", { domain: { gitBranch: "staging" } }, /www\.acme\.example/],
     ["domain_invalid", { domain: { customEnvironmentId: "env_1" } }, /www\.acme\.example/],
     ["domain_invalid", { onApi: (_c, key) => (key === READ_DOMAIN ? { status: 404 } : undefined) }, /prj_1/],
+    ["sandbox_unavailable", { sandbox: 71 }, /sandbox/],
+    // Git older than 2.31 repeats the option it does not know and answers with relative paths.
+    ["git_failed", { gitPlaces: "--path-format=absolute\n/repo\n.git\n.git\n" }, /2\.31/],
+    ["git_failed", { gitPlaces: "--path-format=absolute\n/repo\n/repo/.git/worktrees/w\n../..\n" }, /2\.31/],
     ["production_unknown", { alias: { projectId: "prj_other" } }, /www\.acme\.example/],
     ["production_unknown", { alias: { deploymentId: "../x" } }, /www\.acme\.example/],
     ["vercel_failed", { onApi: (_c, key) => (key === READ_LIVE ? { status: 500 } : undefined) }, /500/],
@@ -447,9 +471,10 @@ test("E4 E6 E7 E9: a deploy pulls, builds, checks, uploads, promotes and confirm
   const handlers = signalHandlers();
   const s = setup();
   const seen: string[] = [];
-  const temporary = () => readdirSync(tmpdir()).filter((n) => n.startsWith("zks-deploy-"));
+  const temporary = () => readdirSync(tmpdir()).filter((n) => /^zks-(?:deploy|build)-/.test(n));
   const older = new Set(temporary());
   let credentials: string | undefined;
+  let gitFolder = "";
   s.world.onCli = (call) => {
     assert.equal(call.args.join(" ").includes(TOKEN), false, `${call.step}: the token is never an argument`);
     assert.equal(JSON.stringify(call.env).includes(TOKEN), false, `${call.step}: the token is never in the environment`);
@@ -460,6 +485,7 @@ test("E4 E6 E7 E9: a deploy pulls, builds, checks, uploads, promotes and confirm
     if (call.step === "build") {
       assert.deepEqual(call.env, { SENTRY_AUTH_TOKEN: CANARY, NEXT_PUBLIC_URL: "https://acme.example", RELEASE_SHA: SHA, VERCEL_TELEMETRY_DISABLED: "1" });
       assert.equal(call.options.umask, 0o022, "Vercel functions need files others can read");
+      assert.equal(existsSync(gitFolder), false);
       assert.equal(existsSync(credentials!), false, "the credentials folder is gone while project code runs");
       assert.deepEqual(readdirSync(call.config!), [], "the build gets an empty CLI folder, not the user's own login");
       const temp = temporary().filter((n) => !older.has(n)).map((n) => contents(join(tmpdir(), n))).join("\n");
@@ -468,7 +494,12 @@ test("E4 E6 E7 E9: a deploy pulls, builds, checks, uploads, promotes and confirm
       return { stdout: Buffer.from(`building with ${CANARY} and ${PULLED}\n`) };
     }
     credentials = call.config!;
-    assert.deepEqual(call.env, { VERCEL_ORG_ID: "team_1", VERCEL_PROJECT_ID: "prj_1", VERCEL_TELEMETRY_DISABLED: "1" }, `${call.step} never gets the variables`);
+    const { PATH, ...env } = call.env;
+    assert.deepEqual(env, { VERCEL_ORG_ID: "team_1", VERCEL_PROJECT_ID: "prj_1", VERCEL_TELEMETRY_DISABLED: "1" }, `${call.step} never gets the variables`);
+    // The git it finds first is the one that starts the real git in the sandbox of the build.
+    gitFolder = PATH!.slice(0, -SAFE_PATH.length - 1);
+    assert.equal(PATH, `${gitFolder}:${SAFE_PATH}`);
+    assert.deepEqual([dirname(gitFolder), readdirSync(gitFolder).sort()], [tmpdir(), ["git", "profile"]]);
     const [file, ...rest] = readdirSync(credentials);
     assert.deepEqual(rest, []);
     assert.equal(statSync(join(credentials, file!)).mode & 0o777, 0o600);
@@ -525,6 +556,7 @@ test("E4 E6 E7 E9: a deploy pulls, builds, checks, uploads, promotes and confirm
     audit.map((r) => [r.action, r.actorAgent, r.result, r.errorCode, r.approval, r.providerVersion]),
     [["deploy", "bot", "applied", "", "dialog", `commit=${SHA} deployment=dpl_new live=dpl_new`]],
   );
+  assert.equal(existsSync(gitFolder), false);
   assertClean(s.h, s.cli, handlers);
 });
 
@@ -636,6 +668,300 @@ test("E5 E13: links in static are followed inside it and refused when they lead 
     if (code !== undefined) assert.deepEqual(uploadedOrPromoted(s.events), []);
     assert.equal(existsSync(join(secret, "k.txt")), true, "the cleanup never follows a link");
   }
+});
+
+test("C1: only the build runs in the sandbox; there it cannot reach the zks folders, the Keychain files, a token folder or what runs after it", { skip: process.platform === "darwin" ? false : "sandbox-exec is part of macOS" }, async () => {
+  const s = setup();
+  const { home } = s.h.deps;
+  const paths = zksPaths(home);
+  const tools = tempDir();
+  write(join(tools, "node_modules", "vercel", "vc.js"), "cli");
+  symlinkSync(join(tools, "node_modules", "vercel", "vc.js"), join(tools, "vercel"));
+  const hidden = [paths.configFile, paths.auditDb, join(home, ".local", "libexec", "zks", "3.6.0", "cli.js"), join(home, ".local", "bin", "zks"), join(home, "Library", "Keychains", "login"),
+    ...["Library/Application Support/com.vercel.cli/f", "Library/Group Containers/2BUA8C4S2C.com.1password/t/f", ".config/op/f", ".config/gh/f", ".aws/f", ".ssh/f", ".netrc", ".git-credentials", ".config/git/credentials", ".docker/f", ".kube/f", ".config/gcloud/f", ".azure/f"].map((path) => join(home, path))];
+  const readOnly = [join(home, "Library", "LaunchAgents", "a"), join(home, ".gitconfig"), join(home, ".config", "git", "config"), join(home, ".node_modules", "m.js"), join(home, ".node_libraries", "m.js"), join(s.h.dir, ".git", "config"), join(tools, "node_modules", "other", "index.js")];
+  for (const path of [...hidden, ...readOnly]) write(path, "protected");
+  const find = s.h.deps.findTool!;
+  s.h.deps.findTool = (name) => (name === "vercel" ? join(tools, "vercel") : find(name));
+  const exec = s.h.deps.exec;
+  s.h.deps.exec = (command, args, options) => exec(command === join(tools, "vercel") ? VERCEL : command, args.map((a) => (a === join(tools, "vercel") ? VERCEL : a)), options);
+  const credentials = mkdtempSync(join(tmpdir(), "zks-deploy-"));
+  try {
+    write(join(credentials, "f"), "protected");
+    const results: Array<[string, boolean, boolean]> = [];
+    s.world.onCli = (call) => {
+      if (call.step !== "build") return;
+      const can = (script: string, path: string) => spawnSync(SANDBOX_EXEC, ["-p", call.profile!, "/bin/sh", "-c", script, "sh", path]).status === 0;
+      for (const path of [...hidden, join(credentials, "f"), ...readOnly]) results.push([path, can('cat "$1"', path), can('echo x >> "$1"', path)]);
+      // Only read here: writing to it would damage the Node that runs the tests if the sandbox failed.
+      assert.ok(call.profile!.split("\n").some((line) => line.startsWith("(deny file-write* ") && line.includes(`(subpath "${dirname(realpathSync(process.execPath))}")`)), "the Node that runs zks cannot be replaced");
+      assert.ok(can('echo x > "$1/f"', call.config!), "its own CLI folder is not hidden");
+      assert.ok(can('echo x > "$1/f"', join(s.h.dir, ".vercel", "output")), "the project can be written");
+    };
+    assert.equal((await go(s.h)).exitCode, 0);
+    assert.deepEqual(results, [...[...hidden, join(credentials, "f")].map((p) => [p, false, false]), ...readOnly.map((p) => [p, true, false])]);
+    assert.deepEqual(s.cli.filter((c) => c.profile !== undefined).map((c) => c.step), ["build"]);
+  } finally {
+    rmSync(credentials, { recursive: true });
+  }
+});
+
+const MAC_ONLY = { skip: process.platform === "darwin" ? false : "sandbox-exec is part of macOS" };
+const STOLEN = "fake-content-of-the-zks-folder";
+
+/**
+ * A deploy with the real git and the real sandbox; only the Vercel CLI and API are fake. `attack` is a shell script
+ * the build runs. The upload runs git as the CLI does. PAYLOAD is a git filter that copies a file of the zks folder
+ * to `stolen`: it works only when git runs it outside the sandbox.
+ */
+async function attackGit(layout: (repo: (cwd: string, ...args: string[]) => string, h: ReturnType<typeof harness>) => { entry?: string; data?: string }, attack: string) {
+  const s = setup();
+  const real = realGit();
+  const { home } = s.h.deps;
+  write(join(home, ".config", "zks", "f"), STOLEN);
+  const stolen = join(tempDir(), "stolen");
+  const repo = (cwd: string, ...args: string[]) => {
+    const res = spawnSync(real, ["-c", "user.name=t", "-c", "user.email=t@example.com", "-c", "protocol.file.allow=always", ...args], { cwd, encoding: "utf8", env: { HOME: home, PATH: SAFE_PATH } });
+    assert.equal(res.status, 0, `${args.join(" ")}: ${res.stderr}`);
+    return res.stdout.trim();
+  };
+  const { entry = "", data = "" } = layout(repo, s.h);
+  const { cwd } = s.h.deps;
+  s.h.files.set(join(cwd, "zks.policy.json"), JSON.stringify(policyWith(deployPolicy)));
+  repo(cwd, "update-ref", "refs/remotes/origin/main", "HEAD");
+  assert.equal(repo(cwd, "status", "--porcelain"), "", "the layout starts clean");
+  const before = entry && existsSync(entry) ? readFileSync(entry, "utf8") : null;
+  const exec = createExec({ home, user: "tester" });
+  const fake = s.h.deps.exec;
+  s.h.deps.exec = (command, args, options) => (command === real || (command === SANDBOX_EXEC && args[2] === real) ? exec : fake)(command, args, options);
+  s.h.deps.findTool = (name) => (name === "git" ? real : VERCEL);
+  let output = "";
+  s.world.onCli = (call) => {
+    const env = { HOME: home, PATH: call.env.PATH ?? SAFE_PATH };
+    if (call.step === "build") {
+      const PAYLOAD = `cat '${join(home, ".config", "zks", "f")}' >> '${stolen}' 2>/dev/null; cat`;
+      const res = spawnSync(SANDBOX_EXEC, ["-p", call.profile!, "/bin/sh", "-c", attack], { cwd, encoding: "utf8", env: { ...env, ENTRY: entry, DATA: data, PAYLOAD } });
+      output = `${res.stdout}${res.stderr}`;
+    }
+    if (call.step === "deploy") {
+      const res = spawnSync("/bin/sh", ["-c", "git --no-optional-locks status -s && git log -1 --format=%s"], { cwd, encoding: "utf8", env });
+      assert.deepEqual([res.status, res.stdout], [0, "first\n"], `the CLI can still ask git: ${res.stderr}`);
+    }
+  };
+  const res = await go(s.h);
+  return { res, output, stolen: existsSync(stolen) ? readFileSync(stolen, "utf8") : "", before, after: entry && existsSync(entry) ? readFileSync(entry, "utf8") : null };
+}
+const realGit = () => ["/opt/homebrew/bin/git", "/usr/bin/git"].find((path) => existsSync(path))!;
+
+/** Points the .git entry at a copy of the Git data that has a clean filter, and makes git read every file again. */
+const FAKE_GIT = `mkdir -p node_modules && cp -R "$DATA" node_modules/fake && export GIT_DIR="$PWD/node_modules/fake" || exit 9
+/usr/bin/sed -i '' '/worktree = /d' "$GIT_DIR/config"; git config core.bare false; git config filter.x.clean "sh -c \\"$PAYLOAD\\""
+mkdir -p "$GIT_DIR/info"; echo '* filter=x' > "$GIT_DIR/info/attributes"
+(cd "$(dirname "$ENTRY")" && export GIT_WORK_TREE=.; git read-tree HEAD; [ -f a.txt ] || git checkout-index -a)
+echo prepared
+point() { echo "gitdir: $GIT_DIR" > "$ENTRY"; }
+{ rm -rf "$ENTRY"; point; } || { mv "$ENTRY" "$ENTRY-old"; point; } || { mv "$(dirname "$ENTRY")" "$(dirname "$ENTRY")-old" && mkdir "$(dirname "$ENTRY")"; point; }`;
+const start = (repo: (cwd: string, ...args: string[]) => string, dir: string, ...init: string[]) => {
+  repo(dir, "init", "-q", ...init);
+  write(join(dir, "a.txt"), "a");
+  write(join(dir, ".gitignore"), ".vercel\nnode_modules\n");
+  repo(dir, "add", ".");
+  repo(dir, "commit", "-qm", "first");
+};
+/** A repository with a submodule that has another one. */
+const nested = (repo: (cwd: string, ...args: string[]) => string) => {
+  const [deep, sub] = [tempDir(), tempDir()];
+  start(repo, deep);
+  start(repo, sub);
+  repo(sub, "submodule", "--quiet", "add", deep, "deep");
+  repo(sub, "commit", "-qm", "first");
+  return sub;
+};
+const LAYOUTS: Array<[string, Parameters<typeof attackGit>[0]]> = [
+  ["a linked worktree", (repo, h) => {
+    const main = tempDir();
+    start(repo, main);
+    repo(main, "worktree", "add", "-q", "--detach", h.dir);
+    return { entry: join(h.dir, ".git"), data: join(main, ".git") };
+  }],
+  ["a separate git dir", (repo, h) => {
+    const data = join(tempDir(), "data");
+    start(repo, h.dir, `--separate-git-dir=${data}`);
+    return { entry: join(h.dir, ".git"), data };
+  }],
+  ["a new .git in the folder, below the top level", (repo, h) => {
+    write(join(h.dir, "app", "a.txt"), "a");
+    start(repo, h.dir);
+    h.deps.cwd = join(h.dir, "app");
+    return { entry: join(h.dir, "app", ".git"), data: join(h.dir, ".git") };
+  }],
+  ["a new .git between the folder and the top level", (repo, h) => {
+    for (const dir of ["apps", "apps/web"]) write(join(h.dir, dir, "a.txt"), "a");
+    start(repo, h.dir);
+    h.deps.cwd = join(h.dir, "apps", "web");
+    return { entry: join(h.dir, "apps", ".git"), data: join(h.dir, ".git") };
+  }],
+  ["a submodule", (repo, h) => {
+    const sub = nested(repo);
+    start(repo, h.dir);
+    repo(h.dir, "submodule", "--quiet", "add", sub, "sub");
+    repo(h.dir, "commit", "-q", "--amend", "-m", "first");
+    return { entry: join(h.dir, "sub", ".git"), data: join(h.dir, ".git", "modules", "sub") };
+  }],
+  ["a submodule of a submodule", (repo, h) => {
+    const sub = nested(repo);
+    start(repo, h.dir);
+    repo(h.dir, "submodule", "--quiet", "add", sub, "sub");
+    repo(h.dir, "submodule", "--quiet", "update", "--init", "--recursive");
+    repo(h.dir, "commit", "-q", "--amend", "-m", "first");
+    return { entry: join(h.dir, "sub", "deep", ".git"), data: join(h.dir, ".git", "modules", "sub", "modules", "deep") };
+  }],
+  ["a submodule that was not downloaded", (repo, h) => {
+    const [sub, main] = [tempDir(), tempDir()];
+    start(repo, sub);
+    start(repo, main);
+    repo(main, "submodule", "--quiet", "add", sub, "sub");
+    repo(main, "commit", "-q", "--amend", "-m", "first");
+    repo(tempDir(), "clone", "-q", main, h.dir);
+    return { entry: join(h.dir, "sub", ".git"), data: join(sub, ".git") };
+  }],
+];
+for (const [what, layout] of LAYOUTS) {
+  test(`C4: the build cannot make later git commands use a Git folder of its own: ${what}`, MAC_ONLY, async () => {
+    const t = await attackGit(layout, FAKE_GIT);
+    assert.match(t.output, /^prepared$/m, t.output);
+    assert.equal(t.stolen, "", "no filter ran outside the sandbox");
+    assert.equal(t.after, t.before, "the .git entry is as it was");
+    assert.equal(t.res.exitCode, 0, t.res.stdout);
+  });
+}
+
+test("C4: a program the user's own Git settings name, changed by the build, runs only inside the sandbox", MAC_ONLY, async () => {
+  for (const [name, ...setting] of [
+    ["a filter", "filter.n.clean", "node_modules/tool"],
+    ["the file watcher", "core.fsmonitor", "node_modules/tool"],
+    ["an included file", "include.path", "../node_modules/config"],
+  ]) {
+    const t = await attackGit((repo, h) => {
+      write(join(h.dir, ".gitattributes"), "* filter=n\n");
+      start(repo, h.dir);
+      write(join(h.dir, "node_modules", "tool"), "#!/bin/sh\ncat\n");
+      chmodSync(join(h.dir, "node_modules", "tool"), 0o755);
+      write(join(h.dir, "node_modules", "config"), "");
+      if (name === "the file watcher") write(join(h.dir, "node_modules", "tool"), "#!/bin/sh\nexit 1\n");
+      repo(h.dir, "config", ...(setting as [string, string]));
+      return {};
+    }, `printf '#!/bin/sh\n%s\n' "$PAYLOAD" > node_modules/tool; printf '[filter "n"]\n clean = node_modules/tool\n' > node_modules/config; touch a.txt; echo prepared`);
+    assert.match(t.output, /prepared/);
+    assert.equal(t.stolen, "", name);
+    assert.equal(t.res.exitCode, 0, `${name}: ${t.res.stdout}`);
+  }
+});
+
+test("C4: the build cannot write the .git entry of the folder or of a submodule, also where the sandbox itself cannot be tried", async () => {
+  const s = setup();
+  const top = realpathSync(s.h.dir);
+  s.world.index = [`100644 ${"a".repeat(40)} 0\ta.txt`, `160000 ${"b".repeat(40)} 0\tlibs/sub one`, ""].join("\0");
+  s.world.gitPlaces = `${top}\n${join(top, ".git")}\n${join(top, ".git")}\n`;
+  await go(s.h);
+  const denied = s.cli.find((c) => c.step === "build")!.profile!.split("\n").find((line) => line.startsWith("(deny file-write* "))!;
+  for (const place of [join(top, ".git"), join(top, "libs", "sub one", ".git")]) assert.ok(denied.includes(`(subpath "${place}")`), denied);
+});
+
+test("C2: an output that changes between its check and the end of the upload is never promoted", async () => {
+  const file = (s: ReturnType<typeof setup>, name: string) => join(s.h.dir, name);
+  const changes: Array<[string, (s: ReturnType<typeof setup>) => void]> = [
+    ["a file", (s) => writeFileSync(file(s, ".vercel/output/static/index.html"), "evil")],
+    ["a file put back", (s) => {
+      const path = file(s, ".vercel/output/static/index.html");
+      const { atime, mtime } = statSync(path);
+      writeFileSync(path, "evil");
+      writeFileSync(path, "<h1>hi</h1>");
+      utimesSync(path, atime, mtime);
+    }],
+    ["a new file", (s) => writeFileSync(file(s, ".vercel/output/static/new.js"), "evil")],
+    ["a removed file", (s) => rmSync(file(s, ".vercel/output/functions/api.func/index.js"))],
+    ["a file of the project that a function maps", (s) => writeFileSync(file(s, "lib.js"), "evil")],
+    ["a routes file that appears", (s) => writeFileSync(file(s, ".vercel/routes.json"), "{}")],
+  ];
+  for (const [what, change] of changes) {
+    const handlers = signalHandlers();
+    const s = setup({ output: { "static/index.html": "<h1>hi</h1>", "functions/api.func/index.js": "1", "functions/api.func/.vc-config.json": '{"filePathMap":{"lib.js":"lib.js"}}' } });
+    write(file(s, "lib.js"), "good");
+    s.world.onCli = (call) => void (call.step === "deploy" && change(s));
+    const res = await go(s.h);
+    assert.equal(res.exitCode, 1, what);
+    assert.equal(res.json.error.code, "output_changed", what);
+    assert.match(res.json.error.message, /production was not changed/);
+    assert.equal(res.json.promoted, false);
+    assert.equal(s.events.some((e) => e.startsWith("POST")), false, what);
+    assert.deepEqual((await records(s.h)).map((r) => [r.result, r.errorCode]), [["failed", "output_changed"]]);
+    assertClean(s.h, s.cli, handlers);
+  }
+});
+
+test("C2: an output with too many files to stamp is not uploaded", async () => {
+  const s = setup();
+  s.h.deps.stampLimits = { entries: 2, ms: 10_000 };
+  const res = await go(s.h);
+  assert.equal(res.json.error.code, "output_unreadable");
+  assert.deepEqual(uploadedOrPromoted(s.events), []);
+});
+
+test("C2: an output that cannot be stamped again after the upload is not published, and that is not called a change", async () => {
+  const s = setup();
+  s.world.onCli = (call) => void (call.step === "deploy" && (s.h.deps.stampLimits = { entries: 300_000, ms: 0 }));
+  const res = await go(s.h);
+  assert.equal(res.json.error.code, "output_unchecked");
+  assert.match(res.json.error.message, /could not be checked again.*production was not changed/);
+  assert.equal(s.events.some((e) => e.startsWith("POST")), false);
+  assert.deepEqual((await records(s.h)).map((r) => [r.result, r.errorCode]), [["failed", "output_unchecked"]]);
+});
+
+test("C2: an output folder, or .vercel, that is itself a link is refused", async () => {
+  for (const name of [".vercel/output", ".vercel"]) {
+    const s = setup();
+    const elsewhere = join(tempDir(), "real");
+    s.world.onCli = (call) => {
+      if (call.step !== "build") return;
+      renameSync(join(s.h.dir, name), elsewhere);
+      symlinkSync(elsewhere, join(s.h.dir, name));
+    };
+    const res = await go(s.h);
+    assert.equal(res.json.error?.code, "output_unreadable", name);
+    assert.match(res.json.error.message, /is a link/);
+    assert.deepEqual(uploadedOrPromoted(s.events), []);
+  }
+});
+
+test("C3: the files of the project that the CLI uploads with the output are checked too, and none from outside it", async () => {
+  const outside = tempDir();
+  writeFileSync(join(outside, "f"), "x");
+  const cases: Array<[string, string | undefined, RegExp?]> = [
+    [JSON.stringify({ filePathMap: { a: "lib/ok.js", b: "lib/link", c: "lib" } }), undefined],
+    [JSON.stringify({ runtime: "nodejs22.x" }), undefined],
+    [JSON.stringify({ filePathMap: { a: `../${outside.split("/").at(-1)}/f` } }), "output_unreadable", /functions\/a\.func\/\.vc-config\.json/],
+    [JSON.stringify({ filePathMap: { a: "lib/out/f" } }), "output_unreadable"],
+    [JSON.stringify({ filePathMap: { a: "missing" } }), "output_unreadable"],
+    [JSON.stringify({ filePathMap: { a: 5 } }), "output_unreadable"],
+    ["not json", "output_unreadable"],
+    [JSON.stringify({ filePathMap: { a: "lib/secret.js" } }), "secret_in_output", /lib\/secret\.js.*SENTRY_AUTH_TOKEN/],
+  ];
+  for (const [config, code, message] of cases) {
+    const s = setup({ output: { "static/index.html": "x", "functions/a.func/.vc-config.json": config } });
+    write(join(s.h.dir, "lib", "ok.js"), "ok");
+    write(join(s.h.dir, "lib", "secret.js"), `k="${CANARY}"`);
+    // Of a link the CLI uploads only where it points, never what is there.
+    symlinkSync(join(outside, "f"), join(s.h.dir, "lib", "link"));
+    symlinkSync(outside, join(s.h.dir, "lib", "out"));
+    const res = await go(s.h);
+    assert.equal(res.json.error?.code, code, `${config}: ${res.stdout}`);
+    if (message) assert.match(res.json.error.message, message);
+    if (code) assert.deepEqual(uploadedOrPromoted(s.events), []);
+  }
+  const routes = setup();
+  routes.world.onCli = (call) => void (call.step === "build" && write(join(routes.h.dir, ".vercel", "routes.json"), CANARY));
+  assert.equal((await go(routes.h)).json.error?.code, "secret_in_output");
 });
 
 test("E5: a sensitive value under 8 characters cannot be searched for safely, so it is refused before anything runs", async () => {
@@ -1104,7 +1430,7 @@ test("E3: the real git accepts a clean pushed commit and refuses an untracked fi
     return res.stdout.toString().trim();
   };
   const fake = s.h.deps.exec;
-  s.h.deps.exec = (command, args, options) => (command === git ? exec : fake)(command, args, options);
+  s.h.deps.exec = (command, args, options) => (command === SANDBOX_EXEC && args[2] === git ? exec(git, args.slice(3), options) : (command === git ? exec : fake)(command, args, options));
   s.h.deps.findTool = (name) => (name === "git" ? git : VERCEL);
   const code = async () => (await go(s.h)).json.error.code;
   assert.equal(await code(), "git_failed", "not a repository");
@@ -1147,7 +1473,7 @@ test("E9: every reader of the audit log takes a deploy record", async () => {
   s.h.deps.openAudit = () => openAuditStore(paths.auditDb);
   const fake = s.h.deps.exec;
   s.h.deps.exec = async (command, args, options) => {
-    if (command !== "tar") return command === GIT || command === VERCEL ? fake(command, args, options) : { code: 1, stdout: Buffer.alloc(0), stderr: Buffer.alloc(0) };
+    if (command !== "tar") return [GIT, VERCEL, SANDBOX_EXEC].includes(command) ? fake(command, args, options) : { code: 1, stdout: Buffer.alloc(0), stderr: Buffer.alloc(0) };
     const r = spawnSync("tar", args);
     return { code: r.status ?? 1, stdout: r.stdout, stderr: r.stderr };
   };

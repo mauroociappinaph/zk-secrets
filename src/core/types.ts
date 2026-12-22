@@ -6,6 +6,7 @@ import type { Exec, SpawnInherited } from "../platform/exec.ts";
 import type { FileIo } from "../platform/files.ts";
 import type { Keychain } from "../platform/keychain.ts";
 import type { PermissionFix } from "../platform/permissions.ts";
+import type { StampLimits } from "../platform/stamp.ts";
 import type { ToolPaths } from "../platform/tools.ts";
 import type { TrustStore } from "../policy/trust.ts";
 import type { Provider } from "../policy/types.ts";
@@ -82,6 +83,8 @@ export interface Deps {
   mcpStdio?: (identity: { home: string; user: string; agentId: string }) => Promise<number>;
   /** `zks where`: most files read (default WHERE_MAX_FILES); tests lower it. */
   whereMaxFiles?: number;
+  /** Longest walk of a folder that is stamped (default STAMP_LIMITS); tests lower it. */
+  stampLimits?: StampLimits;
   /** `zks deploy`: absolute path of git or vercel; default a lookup on the fixed system PATH. */
   findTool?: (name: "git" | "vercel") => string | null;
   /** `zks deploy`: milliseconds between two reads while it waits; tests lower it. */

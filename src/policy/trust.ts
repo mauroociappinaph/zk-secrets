@@ -118,15 +118,20 @@ export function trustKeyOf(op: Operation): string {
   }
 }
 
-/** The key of one exact `zks run` command: the digest of everything it is made of, and its executable. */
-export const commandTrustKey = (digest: string, executable: string): string => `run:${digest}:${executable}`;
-const COMMAND_KEY = /^run:[0-9a-f]{64}:(\/.*)$/s;
+/** The key of one exact `zks run` command: the digest of the command, the digest of its folder, and its executable. */
+export const commandTrustKey = (command: string, folder: string, executable: string): string => `run:${command}:${folder}:${executable}`;
+/** Before 3.6.2 a key had one digest: it is still a command, and matches no run. */
+const COMMAND_KEY = /^run:[0-9a-f]{64}:([0-9a-f]{64}:)?(\/.*)$/s;
 /** The executable of a command key; null for any other key. */
-export const commandOfTrustKey = (key: string): string | null => COMMAND_KEY.exec(key)?.[1] ?? null;
+export const commandOfTrustKey = (key: string): string | null => COMMAND_KEY.exec(key)?.[2] ?? null;
 
 export function describeTrustKey(key: string): string {
   const command = commandOfTrustKey(key);
-  if (command !== null) return `command ${command}, exact arguments, folder, values and files`;
+  if (command !== null) {
+    return COMMAND_KEY.exec(key)?.[1] === undefined
+      ? `command ${command}, saved by an older zks: it matches no run any more, so the command asks again`
+      : `command ${command}, exact arguments and values, while its project folder stays the same`;
+  }
   const parts = key.split(":");
   const [provider, first] = parts;
   if (first === undefined || first === "") return "unknown destination";

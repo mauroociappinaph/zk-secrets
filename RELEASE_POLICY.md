@@ -100,11 +100,15 @@ Approve one exact `zks run` command for 15 minutes or 1 hour; any change to it, 
 ### 3.6.1 — released 2026-12-22
 Security: a remembered place covers only the values approved there; places remembered before ask once more (odd/tasks/zks-3.6.x-hardening.md T1).
 
+### 3.6.2 — released 2026-12-22
+Security: the build of `zks deploy` runs in a macOS sandbox, only what was checked is published, and a remembered command covers its project folder (odd/tasks/zks-3.6.x-hardening.md T2, T3).
+
 ### Queue (approved by the owner on 2026-12-22, in this order, each one its own cut)
-- **3.7.0** TOTP: `zks totp NAME` and filling the code into the pinned page without showing it. Replaces a script in `/tmp`.
-- **3.8.0** `zks deploy status`, `zks deploy rollback`, and the API/web compatibility check before a deploy: the live API must be the commit being deployed, or an ancestor with no change in the declared API paths.
-- **3.9.0** Compare the variables that should exist with the ones each destination has (names and dates, never values), and check that a provider credential works before using it.
-- **3.10.0** Named commands in the policy (`zks run <name>`). A name never widens an approval: the 3.5.0 fingerprint rules apply.
+- **3.7.0** (paused by the owner) `zks capture login` for Atlassian: logins in two steps and a recipe. Built and tested on the branch `feat/login-two-steps`; missing: one login with a real account, the review and the release.
+- **3.8.0** TOTP: `zks totp NAME` and filling the code into the pinned page without showing it. Replaces a script in `/tmp`.
+- **3.9.0** `zks deploy status`, `zks deploy rollback`, and the API/web compatibility check before a deploy: the live API must be the commit being deployed, or an ancestor with no change in the declared API paths.
+- **3.10.0** Compare the variables that should exist with the ones each destination has (names and dates, never values), and check that a provider credential works before using it.
+- **3.11.0** Named commands in the policy (`zks run <name>`). A name never widens an approval: the 3.5.0 fingerprint rules apply.
 
 ### Next
 Nothing else is queued. New findings go here with their version, why they were deferred, and their cost while open.

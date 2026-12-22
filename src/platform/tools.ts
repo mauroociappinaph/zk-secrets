@@ -3,6 +3,7 @@ import { createReadStream } from "node:fs";
 import { open, realpath, stat } from "node:fs/promises";
 import { join, resolve as resolvePath } from "node:path";
 import { SAFE_PATH, resolveExecutable, type Exec } from "./exec.ts";
+import { stampEntry } from "./stamp.ts";
 
 /** Absolute paths of the external tools zks runs; null when the tool is not available. */
 export interface ToolPaths {
@@ -85,8 +86,11 @@ export function sha256File(path: string): Promise<string> {
   });
 }
 
-/** One file a command names: its path, real path and sha256; sha256 is null when zks cannot pin its content (unreadable, a folder, a pipe, a device). */
-export type FilePin = [path: string, realPath: string | null, sha256: string | null];
+/**
+ * One file a command names: its path, real path, sha256 and the stamps of the path and of the real file.
+ * sha256 is null when zks cannot pin its content (unreadable, a folder, a pipe, a device).
+ */
+export type FilePin = [path: string, realPath: string | null, sha256: string | null, stamp: string];
 
 /** The programs the "#!" line of a script starts: "#!/usr/bin/env -S node --x" is env and the node of searchPath. */
 async function interpretersOf(path: string, cwd: string, searchPath: string): Promise<string[]> {
@@ -126,9 +130,11 @@ export async function pinCommandFiles(executable: string, args: string[], cwd: s
   for (const path of paths) {
     let real: string | null = null;
     let sha256: string | null = null;
+    let stamp = "";
     try {
       const isFile = (await stat(path)).isFile();
       real = await realpath(path);
+      stamp = stampEntry(path) + stampEntry(real);
       // /dev/stdin and /dev/fd/N share their position with the command: reading them here would eat its input.
       // A pipe or a folder can hand the command something else each time, so its content is never pinned.
       if (isFile && !real.startsWith("/dev/")) {
@@ -138,7 +144,7 @@ export async function pinCommandFiles(executable: string, args: string[], cwd: s
     } catch (error) {
       if (["ENOENT", "ENOTDIR", "ENAMETOOLONG"].includes((error as NodeJS.ErrnoException).code ?? "")) continue;
     }
-    pins.push([path, real, sha256]);
+    pins.push([path, real, sha256, stamp]);
   }
   return pins.sort(([a], [b]) => (a < b ? -1 : 1));
 }

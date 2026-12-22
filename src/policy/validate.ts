@@ -21,7 +21,11 @@ const VERCEL_ID = /^[A-Za-z0-9_.-]{1,100}$/;
 /** The ids `zks deploy` needs in full: the Vercel CLI takes a team id without "team_" for a user. */
 const VERCEL_TEAM_ID = /^team_[A-Za-z0-9_]{1,95}$/;
 const VERCEL_PROJECT_ID = /^prj_[A-Za-z0-9_]{1,95}$/;
-const EXACT_VERSION = /^\d{1,5}\.\d{1,5}\.\d{1,5}$/;
+/**
+ * The version of the Vercel CLI whose code was read and that ran with the sandbox of the build. Another one may run
+ * code of the project outside it, next to the token (65.11.0 does, with vercel.ts), so it needs the same check first.
+ */
+const CHECKED_CLI = "48.12.1";
 const HTTPS_URL = /^https:\/\/[\x21-\x7E]{1,190}$/;
 /** Lower case, at least two labels, no scheme, port, path or trailing dot. */
 const DOMAIN_NAME = /^(?=.{4,253}$)[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?(?:\.[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?)+$/;
@@ -184,7 +188,7 @@ function validateDeploy(deploy: unknown, policy: Policy, variables: Json, issues
   if (typeof deploy.domain !== "string" || !DOMAIN_NAME.test(deploy.domain)) {
     issues.push('deploy.domain: must be a bare host name in lower case, the production domain of the project, for example "www.example.com"');
   }
-  if (typeof deploy.cli !== "string" || !EXACT_VERSION.test(deploy.cli)) issues.push('deploy.cli: must be an exact version of the Vercel CLI, for example "48.12.1"');
+  if (deploy.cli !== CHECKED_CLI) issues.push(`deploy.cli: must be "${CHECKED_CLI}", the version of the Vercel CLI zks deploy was checked with`);
   if (!Array.isArray(deploy.variables)) {
     issues.push("deploy.variables: must be a list of variable names of this policy (it may be empty)");
   } else {

@@ -25,9 +25,13 @@ Not in scope, told to the owner: any program of the same user can read Keychain 
 
 ## Tasks
 - [x] T1 A1-A5. Risk: items 2, 3. Commit:
-- [ ] T2 B1-B3. Risk: item 2. Commit:
-- [ ] T3 C1-C3. Risk: items 2, 5. Commit:
+- [x] T2 B1-B3. Risk: item 2. Commit:
+- [x] T3 C1-C3. Risk: items 2, 5. Commit:
 
 ## Log
 L1 (user, verbatim): "Mitiga los riesgos que me pasaste y cualquiera que encuentres"; then "ok" to the plan (confined build, one attempt, real CLI against a local fake).
 L2 (evidence): sandbox-exec denied the private folder, exec of /usr/bin/security, and a detached descendant; node and network kept working; a nested sandbox-exec fails, so it is used for the build only.
+L3 (evidence): vercel@48.12.1 ran the whole `zks deploy` flow against a local fake API with the build confined. It also uploads `.vercel/routes.json` and any `filePathMap` path, even outside the project: now checked, and refused outside. Open: whether real Vercel sets `aliasAssigned` with `--skip-domain`; if not, the upload times out after 30 minutes and nothing is published.
+L4 (evidence): the verifier escaped the build sandbox by rewriting the `.git` file of a linked worktree. Fixed for worktrees, separate git folders, folders below the top level and submodules; git after the build runs confined too. The final profile ran the real CLI 48.12.1 with a static project and a real Next.js 15.5 build against a fake API.
+L5 (user, verbatim): "Actualiza el readme eso si"; "Agregale lalicencia tambien"; "dejalo como pendiente esto" (the Atlassian login).
+L6 (evidence): the second verification found that newer Vercel CLIs (65.11.0) run the project's `vercel.ts` unconfined during `deploy`. Decision: accept only 48.12.1, the version checked, until another one passes the same check. More logins hidden from the build.
