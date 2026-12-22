@@ -7,6 +7,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [3.5.0] - 2026-12-22
+
 ### Added
 - **Approve one exact `zks run` command for a limited time.** The `run` dialog (and `zks dev`, which uses it) now offers "Remember..." ("Recordar..."): 15 minutes (preselected) or 1 hour, never 8 hours or Always. While it lasts, the same command runs with no dialog and is audited `approval: "trusted"`.
 - `zks trust list` shows remembered commands (the executable, never the arguments) and `zks trust remove <key>` ends one.
