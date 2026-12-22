@@ -417,7 +417,7 @@ const EN: Messages = {
   remember: {
     prompts: {
       places: "Stop asking for the values marked NEW, at those places, for how long? Another value, a rotation or a clipboard read still asks.",
-      command: "Stop asking for this exact command for how long? If its arguments, folder, values or files given as arguments change, it asks again.",
+      command: "Stop asking for this exact command for how long? If its arguments, its values or any file of its project folder change, it asks again, also when the command itself changes one.",
     },
     choices: { "15m": "15 minutes", "1h": "1 hour", "8h": "8 hours", always: "Always" },
   },
@@ -440,7 +440,7 @@ const EN: Messages = {
         "Values it will receive:",
         ...variables.map((v) => `- ${v.name} (${v.secret ? "secret" : "not secret"}); value: ${v.source}`),
         "",
-        `Risk: the command, and every program it starts, can read these values. ${rememberable ? `"${EN.buttons.remember}" stops asking, for the time you choose, only for this exact command: same program, arguments, folder, values and files given as arguments. Other files it uses can change without asking.` : "zks asks every time."} Approve only if you recognize the command; otherwise choose "${EN.buttons.deny}".`,
+        `Risk: the command, and every program it starts, can read these values. ${rememberable ? `"${EN.buttons.remember}" stops asking, for the time you choose, only while the command, its values and every file of its project folder stay the same. Files it uses from other folders can change without asking.` : "zks asks every time."} Approve only if you recognize the command; otherwise choose "${EN.buttons.deny}".`,
       ],
     };
   },
@@ -620,7 +620,7 @@ const ES: Messages = {
   remember: {
     prompts: {
       places: "¿Durante cuánto tiempo dejar de preguntar por los valores marcados NUEVO, en esos lugares? Otro valor, una rotación o una lectura del portapapeles vuelve a preguntar.",
-      command: "¿Durante cuánto tiempo dejar de preguntar por este comando exacto? Si cambian sus argumentos, carpeta, valores o archivos dados como argumentos, vuelve a preguntar.",
+      command: "¿Durante cuánto tiempo dejar de preguntar por este comando exacto? Si cambian sus argumentos, sus valores o cualquier archivo de la carpeta del proyecto, vuelve a preguntar, también cuando lo cambia el propio comando.",
     },
     choices: { "15m": "15 minutos", "1h": "1 hora", "8h": "8 horas", always: "Siempre" },
   },
@@ -643,7 +643,7 @@ const ES: Messages = {
         "Valores que recibirá:",
         ...variables.map((v) => `- ${v.name} (${v.secret ? "secreto" : "no secreto"}); valor: ${v.source}`),
         "",
-        `Riesgo: el comando, y todo programa que inicie, puede leer estos valores. ${rememberable ? `"${ES.buttons.remember}" deja de preguntar, por el tiempo elegido, solo por este comando exacto: mismo programa, argumentos, carpeta, valores y archivos dados como argumentos. Otros archivos que use pueden cambiar sin preguntar.` : "zks pregunta cada vez."} Aprobar solo si se reconoce el comando; si no, elegir "${ES.buttons.deny}".`,
+        `Riesgo: el comando, y todo programa que inicie, puede leer estos valores. ${rememberable ? `"${ES.buttons.remember}" deja de preguntar, por el tiempo elegido, solo mientras el comando, sus valores y todos los archivos de la carpeta del proyecto sigan iguales. Los archivos que use de otras carpetas pueden cambiar sin preguntar.` : "zks pregunta cada vez."} Aprobar solo si se reconoce el comando; si no, elegir "${ES.buttons.deny}".`,
       ],
     };
   },
