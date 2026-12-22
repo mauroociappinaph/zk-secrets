@@ -15,7 +15,7 @@ import { ZKS_KEYCHAIN_SERVICE, createKeychain } from "./platform/keychain.ts";
 import { SYSTEM_LIBEXEC, installLayout, zksPaths } from "./platform/paths.ts";
 import { fixPermissions } from "./platform/permissions.ts";
 import { NO_PINS, TOOLS_FILE, TOOL_NAMES, parseToolPins, pinnedExec, resolveTools, sha256File, type ToolPaths, type ToolPins } from "./platform/tools.ts";
-import { loadTrust, type TrustFile } from "./policy/trust.ts";
+import { isTrustActive, loadTrust, type TrustFile } from "./policy/trust.ts";
 import { TOKEN_ACCOUNTS, run, type Deps, type ZksConfig } from "./run.ts";
 import { createAwsClientFactory } from "./sinks/aws-clients.ts";
 import { createSinks } from "./sinks/index.ts";
@@ -171,7 +171,7 @@ export async function main(identity: Identity): Promise<number> {
         audit: { path: paths.auditDb, ...audit },
         mirror: { sheetsWebhook: Boolean((await readConfig()).sheets?.webhookUrl) },
         trust: trust.valid ? "ok" : "invalid",
-        trustedDestinations: trust.destinations.length,
+        trustedDestinations: trust.destinations.filter((d) => isTrustActive(d, Date.now())).length,
       };
     },
     fixPermissions: () => fixPermissions(paths),

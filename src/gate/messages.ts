@@ -1,6 +1,7 @@
 import { join, resolve as resolvePath } from "node:path";
 import { DIALOG_LINE_LIMIT } from "../core/limits.ts";
 import type { Exec } from "../platform/exec.ts";
+import type { TrustDuration } from "../policy/trust.ts";
 import type { GenerateSource, Operation, SourceSpec } from "../policy/types.ts";
 import { PASSWORD_DEFAULT_LENGTH, RSA_DEFAULT_BITS, dependenciesOf } from "../policy/validate.ts";
 
@@ -21,7 +22,7 @@ export interface Buttons {
   deny: string;
   approve: string;
   approveOnce: string;
-  approveAlways: string;
+  remember: string;
   cancel: string;
   save: string;
 }
@@ -86,6 +87,8 @@ export type ConfigChange =
 
 export interface Messages {
   buttons: Buttons;
+  /** The list "Remember..." opens: for how long the new places stop asking. */
+  remember: { prompt: string; choices: Record<TrustDuration | "always", string> };
   /** Words for a place or a source inside a line. */
   andMore(n: number): string;
   destination(op: Operation): string;
@@ -96,7 +99,7 @@ export interface Messages {
     writes: WriteLine[];
     rotate?: { name: string; rebuilt: string[] };
     clipboard: string[];
-    /** One write per distinct place that is not trusted yet; the "Always approve here" note names what each would trust. */
+    /** One write per distinct place that is not trusted yet; the "Remember..." note names what each would trust. */
     newPlaces: Operation[];
   }): Dialog;
   run(input: RunDialogInput): Dialog;
@@ -255,7 +258,7 @@ function destinationText(lang: Lang, op: Operation): string {
   }
 }
 
-/** What "Always approve here" trusts for the place of `op` (the same scope as its trust key, see policy/trust.ts). */
+/** What "Remember..." trusts for the place of `op` (the same scope as its trust key, see policy/trust.ts). */
 function scopeText(lang: Lang, op: Operation): string {
   const en = lang === "en";
   const target = op.target;
@@ -294,7 +297,7 @@ function scopeText(lang: Lang, op: Operation): string {
   }
 }
 
-/** The kind of thing "Always approve here" trusts for the place of `op`, without its name. */
+/** The kind of thing "Remember..." trusts for the place of `op`, without its name. */
 function kindText(lang: Lang, op: Operation): string {
   const en = lang === "en";
   const target = op.target;
@@ -323,12 +326,12 @@ function kindText(lang: Lang, op: Operation): string {
   }
 }
 
-/** The line under the writes that explains "Always approve here"; one line, within the limit. */
+/** The line under the writes that explains "Remember..."; one line, within the limit. */
 function alwaysNote(lang: Lang, buttons: Buttons, places: Operation[]): string {
   const en = lang === "en";
   const head = en
-    ? `"${buttons.approveAlways}" saves now and stops asking, in every project, for: `
-    : `"${buttons.approveAlways}" guarda ahora y deja de preguntar, en todos los proyectos, por: `;
+    ? `"${buttons.remember}" saves now and stops asking, for a time you choose, in every project: `
+    : `"${buttons.remember}" guarda y deja de preguntar, por un tiempo a elegir, en todos los proyectos: `;
   const tail = en
     ? ". Rotations and clipboard reads still ask. Undo: zks trust list, then zks trust remove <key>."
     : ". Las rotaciones y las lecturas del portapapeles siguen preguntando. Deshacer: zks trust list y luego zks trust remove <clave>.";
@@ -385,9 +388,13 @@ const EN: Messages = {
     deny: "Deny",
     approve: "Approve",
     approveOnce: "Approve this time",
-    approveAlways: "Always approve here",
+    remember: "Remember...",
     cancel: "Cancel",
     save: "Save",
+  },
+  remember: {
+    prompt: "Stop asking for the places marked NEW for how long? Rotations and clipboard reads still ask.",
+    choices: { "15m": "15 minutes", "1h": "1 hour", "8h": "8 hours", always: "Always" },
   },
   andMore: (n) => `and ${n} more`,
   destination: (op) => destinationText("en", op),
@@ -449,7 +456,7 @@ const EN: Messages = {
     return {
       title: "zks: approve restoring a backup",
       lines: [
-        "zks wants to REPLACE its audit log, its list of always-approved places and its tamper check with the ones in a backup.",
+        "zks wants to REPLACE its audit log, its list of remembered places and its tamper check with the ones in a backup.",
         // Warnings come first: the dialog cap must never be what drops them.
         ...(i.divergenceAt
           ? [
@@ -458,7 +465,7 @@ const EN: Messages = {
           : []),
         ...(i.compareFailed ? ["WARNING: the local log could not be compared with the backup. Approving may discard local records."] : []),
         ...(i.backupOlder ? ["WARNING: the backup is OLDER than the local log. Some records will be lost."] : []),
-        `Backup: ${one(i.backupRecords, "audit record", "audit records")} and ${one(i.placesCount, "always-approved place", "always-approved places")}:`,
+        `Backup: ${one(i.backupRecords, "audit record", "audit records")} and ${one(i.placesCount, "remembered place", "remembered places")}:`,
         ...i.places.map((p) => `  ${p}`),
         ...(i.morePlaces > 0 ? [`  and ${i.morePlaces} more`] : []),
         `Now: ${one(i.currentRecords, "audit record", "audit records")}.`,
@@ -562,9 +569,13 @@ const ES: Messages = {
     deny: "Rechazar",
     approve: "Aprobar",
     approveOnce: "Aprobar solo esta vez",
-    approveAlways: "Aprobar siempre aquí",
+    remember: "Recordar...",
     cancel: "Cancelar",
     save: "Guardar",
+  },
+  remember: {
+    prompt: "¿Durante cuánto tiempo dejar de preguntar por los lugares marcados como NUEVO? Las rotaciones y las lecturas del portapapeles siguen preguntando.",
+    choices: { "15m": "15 minutos", "1h": "1 hora", "8h": "8 horas", always: "Siempre" },
   },
   andMore: (n) => `y ${n} más`,
   destination: (op) => destinationText("es", op),
@@ -626,7 +637,7 @@ const ES: Messages = {
     return {
       title: "zks: aprobar restaurar una copia de seguridad",
       lines: [
-        "zks quiere REEMPLAZAR su historial de auditoría, su lista de lugares siempre aprobados y su control contra alteraciones por los de una copia de seguridad.",
+        "zks quiere REEMPLAZAR su historial de auditoría, su lista de lugares recordados y su control contra alteraciones por los de una copia de seguridad.",
         ...(i.divergenceAt
           ? [
               `ADVERTENCIA: el historial de la copia difiere del actual desde la entrada ${i.divergenceAt.record}. Al aprobar se descartan las entradas locales desde ese punto (${i.divergenceAt.lost} de ${i.divergenceAt.total}).`,
@@ -634,7 +645,7 @@ const ES: Messages = {
           : []),
         ...(i.compareFailed ? ["ADVERTENCIA: no se pudo comparar el historial local con la copia. Al aprobar podrían descartarse entradas locales."] : []),
         ...(i.backupOlder ? ["ADVERTENCIA: la copia es MÁS ANTIGUA que el historial local. Se perderán algunas entradas."] : []),
-        `Copia: ${one(i.backupRecords, "entrada de auditoría", "entradas de auditoría")} y ${one(i.placesCount, "lugar siempre aprobado", "lugares siempre aprobados")}:`,
+        `Copia: ${one(i.backupRecords, "entrada de auditoría", "entradas de auditoría")} y ${one(i.placesCount, "lugar recordado", "lugares recordados")}:`,
         ...i.places.map((p) => `  ${p}`),
         ...(i.morePlaces > 0 ? [`  y ${i.morePlaces} más`] : []),
         `Ahora: ${one(i.currentRecords, "entrada de auditoría", "entradas de auditoría")}.`,

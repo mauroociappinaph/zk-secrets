@@ -28,7 +28,7 @@ Human                    Agent                         zks                      
   │                       │    you to approve"          │                              │
   │                       │    zks apply --only --target│                              │
   │                       │────────────────────────────▶│                              │
-  │◀════════ native dialog: NAME -> destination … [Deny/Once/Always] ═══│               │
+  │◀════════ native dialog: NAME -> destination … [Deny/Once/Remember] ═│               │
   │═════════ Approve once ═════════════════════════════▶│                              │
   │                       │                             │ resolve value (op/keychain/  │
   │                       │                             │ prompt/generate/dotenv)      │
@@ -43,7 +43,7 @@ Human                    Agent                         zks                      
   │◀──────────────────────│                             │                              │
 
 ═══ = human-only channel the agent cannot read or drive. When every destination of the apply is
-already trusted ("Always allow" earlier), there is no dialog and the result says `"approval": "trusted"`.
+already trusted ("Remember..." earlier, and its time has not run out), there is no dialog and the result says `"approval": "trusted"`.
 ```
 
 Branches:
@@ -126,4 +126,4 @@ Branches: `loggedIn: true` → continue. `pending: "2fa" | "captcha"` (exit 0) �
 
 Every row with a `source` needs `"sensitive": true`; zks rejects a source on a non-sensitive variable. Only a literal `value` can be `sensitive: false`.
 
-The approval dialog and `zks plan` show each write's real destination (`destination`), for example `github acme/shop env production secret` or `aws-ssm us-east-1 /acme-shop/prod/NAME role arn:…`. `zks config set|unset sheets-webhook` also opens an approval dialog. The apply dialog marks writes to destinations that are not trusted yet with `[NEW destination]` and offers **Deny**, **Approve once** and **Always allow**; `zks trust list` shows what is trusted and `zks trust remove <key>` drops a destination.
+The approval dialog and `zks plan` show each write's real destination (`destination`), for example `github acme/shop env production secret` or `aws-ssm us-east-1 /acme-shop/prod/NAME role arn:…`. `zks config set|unset sheets-webhook` also opens an approval dialog. The apply dialog marks writes to destinations that are not trusted yet with `[NEW place]` and offers **Deny**, **Approve this time** and **Remember...**; `zks trust list` shows what is trusted and `zks trust remove <key>` drops a destination.

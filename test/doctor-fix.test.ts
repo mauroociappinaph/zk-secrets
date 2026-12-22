@@ -44,7 +44,7 @@ test("S10: doctor --fix repairs permissions first, then reports what it cannot f
       { check: "permissions /h/.config/zks/trust.json", status: "symlink", command: "ls -l /h/.config/zks/trust.json" },
       { check: "install", status: "modified", command: "./install.sh" },
       { check: "tools.pins.gh", status: "changed", command: "./install.sh" },
-      { check: "trust", status: "invalid", command: "zks trust list, then choose \"Always approve here\" in the next apply to sign trust.json again" },
+      { check: "trust", status: "invalid", command: "zks trust list, then choose \"Remember...\" in the next apply to sign trust.json again" },
       { check: "audit", status: "broken", command: "zks audit verify" },
       { check: "tokens.railway", status: "missing", command: "zks auth set railway" },
     ],

@@ -69,7 +69,7 @@ test("S10: describeTrustKey explains the scope of each key", () => {
   assert.equal(describeTrustKey("nope"), "unknown destination");
 });
 
-test("S10: Always approve here persists the new destinations and the next apply opens no dialog", async () => {
+test("S10: Remember... > Always persists the new destinations and the next apply opens no dialog", async () => {
   const h = harness({ policy, keychain, decision: "always" });
 
   const first = await run(["apply", "--agent", "codex:1"], h.deps);
@@ -119,7 +119,7 @@ test("S10: a mixed apply shows every write and marks only the new destinations",
     "- STRIPE (secret) -> GitHub ACME/api, as secret; value: from the Keychain app/stripe",
     "- STRIPE (secret) -> AWS SSM /app/STRIPE (sa-east-1, role w@123456789012, profile prod); value: from the Keychain app/stripe [NEW place]",
     "",
-    '"Always approve here" saves now and stops asking, in every project, for: AWS profile prod, role w@123456789012, region sa-east-1 (any name). Rotations and clipboard reads still ask. Undo: zks trust list, then zks trust remove <key>.',
+    '"Remember..." saves now and stops asking, for a time you choose, in every project: AWS profile prod, role w@123456789012, region sa-east-1 (any name). Rotations and clipboard reads still ask. Undo: zks trust list, then zks trust remove <key>.',
   ]);
 });
 
@@ -228,9 +228,8 @@ test("S10: the three-button dialog maps only explicit answers; everything else d
   assert.equal(await createMacDialogs(once.exec, "darwin").approveWithTrust("t", ["a"]), "once");
   const script = once.calls[0]!.input;
   assert.equal(once.calls[0]!.command, "/usr/bin/osascript");
-  assert.ok(script.includes('buttons {"Deny", "Approve this time", "Always approve here"} default button "Deny" cancel button "Deny"'), script);
-  assert.equal(await createMacDialogs(answer("always\n").exec, "darwin").approveWithTrust("t", ["a"]), "always");
-  for (const stdout of ["deny\n", "timeout\n", "", "approve\n"]) {
+  assert.ok(script.includes('buttons {"Deny", "Approve this time", "Remember..."} default button "Deny" cancel button "Deny"'), script);
+  for (const stdout of ["deny\n", "timeout\n", "", "approve\n", "always\n"]) {
     assert.equal(await createMacDialogs(answer(stdout).exec, "darwin").approveWithTrust("t", ["a"]), "deny", stdout);
   }
   assert.equal(await createMacDialogs(answer("always\n", 1).exec, "darwin").approveWithTrust("t", ["a"]), "deny");
@@ -243,4 +242,112 @@ test("S10: the three-button dialog maps only explicit answers; everything else d
   const big = answer("always\n");
   assert.equal(await createMacDialogs(big.exec, "darwin").approveWithTrust("t", Array(26).fill("x")), "deny");
   assert.equal(linux.calls.length + big.calls.length, 0);
+});
+
+test("timed trust: a duration persists a signed expiry, skips the dialog until it passes and asks again after", async () => {
+  const h = harness({ policy, keychain, decision: "1h" });
+
+  const first = await run(["apply", "--target", "supa", "--agent", "codex:1"], h.deps);
+
+  assert.equal(first.exitCode, 0, first.stdout);
+  assert.deepEqual(parse(first.stdout).trusted, [SUPA_KEY]);
+  assert.equal(parse(first.stdout).trustedUntil, "2026-11-04T13:00:00.000Z");
+  assert.deepEqual(h.trust!.destinations, [
+    { key: SUPA_KEY, addedAt: "2026-11-04T12:00:00.000Z", addedBy: "codex:1", expiresAt: "2026-11-04T13:00:00.000Z" },
+  ]);
+  const canonical = JSON.stringify({
+    destinations: [{ addedAt: "2026-11-04T12:00:00.000Z", addedBy: "codex:1", expiresAt: "2026-11-04T13:00:00.000Z", key: SUPA_KEY }],
+    version: 1,
+  });
+  assert.equal(h.trust!.mac, createHmac("sha256", h.keychain.store.get("zks/trust-hmac")!).update(canonical).digest("hex"));
+
+  h.deps.now = () => new Date("2026-11-04T12:59:59.000Z");
+  const inside = await run(["apply", "--target", "supa"], h.deps);
+  assert.equal(parse(inside.stdout).approval, "trusted");
+  assert.equal(h.human.approvals.length, 1, "no dialog inside the window");
+  assert.deepEqual(parse((await run(["trust", "list"], h.deps)).stdout).destinations, [
+    {
+      key: SUPA_KEY,
+      addedAt: "2026-11-04T12:00:00.000Z",
+      addedBy: "codex:1",
+      expiresAt: "2026-11-04T13:00:00.000Z",
+      expired: false,
+      description: "Supabase project abcdefghijklmnopqrst",
+    },
+  ]);
+
+  h.deps.now = () => new Date("2026-11-04T13:00:00.000Z");
+  assert.equal(parse((await run(["trust", "list"], h.deps)).stdout).destinations[0].expired, true);
+  const after = await run(["apply", "--target", "supa", "--agent", "codex:1"], h.deps);
+  assert.equal(after.exitCode, 0, after.stdout);
+  assert.equal(parse(after.stdout).approval, "dialog");
+  assert.equal(h.human.approvals.length, 2, "asked again once expired");
+  assert.match(h.human.approvals[1]!.join("\n"), /\[NEW place\]/);
+  // The expired entry is replaced, not kept beside the new one.
+  assert.deepEqual(h.trust!.destinations, [
+    { key: SUPA_KEY, addedAt: "2026-11-04T13:00:00.000Z", addedBy: "codex:1", expiresAt: "2026-11-04T14:00:00.000Z" },
+  ]);
+});
+
+test("timed trust: an expiry that is removed, changed or malformed makes the store trust nothing", async () => {
+  for (const tamper of [
+    (d: { expiresAt?: string }) => delete d.expiresAt,
+    (d: { expiresAt?: string }) => (d.expiresAt = "2099-01-01T00:00:00.000Z"),
+    (d: { expiresAt?: string }) => (d.expiresAt = "soon"),
+  ]) {
+    const h = harness({ policy, keychain, decision: "15m" });
+    await run(["apply", "--target", "supa"], h.deps);
+    tamper(h.trust!.destinations[0]!);
+
+    const out = await run(["apply", "--target", "supa"], h.deps);
+
+    assert.equal(parse(out.stdout).approval, "dialog");
+    assert.equal(parse(out.stdout).trust, "invalid");
+    assert.equal(h.human.approvals.length, 2);
+  }
+});
+
+test("timed trust: Remember... opens a list; its answer is the decision and anything else denies", async () => {
+  const answers = (...stdout: string[]) => {
+    let i = 0;
+    return fakeExec(() => ({ stdout: Buffer.from(stdout[i++] ?? "") }));
+  };
+  for (const token of ["15m", "1h", "8h", "always"] as const) {
+    assert.equal(await createMacDialogs(answers("remember\n", `${token}\n`).exec, "darwin").approveWithTrust("t", ["a"]), token);
+  }
+  const f = answers("remember\n", "deny\n");
+  assert.equal(await createMacDialogs(f.exec, "darwin").approveWithTrust("t", ["a"]), "deny");
+  assert.equal(f.calls.length, 2);
+  assert.ok(f.calls[0]!.input.includes('buttons {"Deny", "Approve this time", "Remember..."} default button "Deny" cancel button "Deny"'), f.calls[0]!.input);
+  const list = f.calls[1]!.input;
+  assert.ok(list.includes('choose from list {"15 minutes", "1 hour", "8 hours", "Always"}'), list);
+  assert.ok(list.includes('default items {"15 minutes"}'), list);
+  assert.ok(list.includes('if c is false then return "deny"'), list);
+  for (const stdout of ["", "once\n", "remember\n", "2h\n", "Always\n", "toString\n"]) {
+    assert.equal(await createMacDialogs(answers("remember\n", stdout).exec, "darwin").approveWithTrust("t", ["a"]), "deny", stdout);
+  }
+  // The button dialog alone can no longer grant standing trust.
+  for (const stdout of ["always\n", "1h\n"]) {
+    const direct = answers(stdout);
+    assert.equal(await createMacDialogs(direct.exec, "darwin").approveWithTrust("t", ["a"]), "deny", stdout);
+    assert.equal(direct.calls.length, 1);
+  }
+});
+
+test("timed trust: rotate still asks inside the window, with Deny / Approve only since no place is new", async () => {
+  const h = harness({
+    policy: { version: 1, project: "web", targets: { supa: targets.supa }, variables: { KEY: { sensitive: true, source: { kind: "generate", bytes: 32 }, targets: ["supa"] } } },
+    keychain,
+    decision: "8h",
+  });
+  assert.equal((await run(["apply"], h.deps)).exitCode, 0);
+  const before = structuredClone(h.trust);
+
+  const out = await run(["rotate", "KEY"], h.deps);
+
+  assert.equal(out.exitCode, 0, out.stdout);
+  const body = parse(out.stdout);
+  assert.deepEqual([body.approval, body.trusted, body.trustedUntil], ["dialog", undefined, undefined]);
+  assert.deepEqual(h.human.dialogs.map((d) => d.kind), ["approveWithTrust", "approve"]);
+  assert.deepEqual(h.trust, before, "nothing to trust, so trust.json is not rewritten");
 });

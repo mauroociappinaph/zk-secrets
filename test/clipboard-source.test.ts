@@ -172,7 +172,7 @@ function changingClipboardExec(reads: string[]) {
 
 const promptPolicy = { ...githubPolicy, variables: { OTHER: { sensitive: true, source: { kind: "prompt" }, targets: ["gh"] } } };
 
-/** A harness whose GitHub owner acme is already trusted ("Always approve here" on a first apply without the clipboard). */
+/** A harness whose GitHub owner acme is already trusted ("Remember..." > Always on a first apply without the clipboard). */
 async function trustedHarness(policy: unknown) {
   const h = harness({ policy: promptPolicy, prompt: "typed-value", decision: "always", exec: clipboardExec(CANARY) });
   const first = await run(["apply"], h.deps);
@@ -195,6 +195,7 @@ test("S5: a clipboard value always opens the dialog, even for a trusted destinat
 test("S5: a denied dialog for a trusted destination reads no clipboard", async () => {
   const h = await trustedHarness(githubPolicy);
   h.deps.human.approveWithTrust = async () => "deny";
+  h.deps.human.approve = async () => false;
   const out = await run(["apply"], h.deps);
   assert.equal(out.exitCode, 3, out.stdout);
   assert.deepEqual(h.exec.calls.filter((c) => c.command === PBPASTE || c.command === PBCOPY), []);
@@ -390,6 +391,7 @@ test("S3: a denied rotation never reads the clipboard", async () => {
   };
   const h = await trustedHarness(policy);
   h.deps.human.approveWithTrust = async () => "deny";
+  h.deps.human.approve = async () => false;
   const out = await run(["rotate", "GEN"], h.deps);
   assert.equal(out.exitCode, 3, out.stdout);
   assert.deepEqual(h.exec.calls.filter((c) => c.command === PBPASTE || c.command === PBCOPY), []);

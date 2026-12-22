@@ -7,11 +7,29 @@ import type { Operation } from "./types.ts";
 /** Keychain account (service "zks") holding the HMAC key that signs trust.json. */
 export const TRUST_HMAC_ACCOUNT = "trust-hmac";
 
+/** How long "Remember..." can trust a place for, besides always. */
+export const TRUST_DURATIONS_MS = { "15m": 15 * 60_000, "1h": 60 * 60_000, "8h": 8 * 60 * 60_000 } as const;
+export type TrustDuration = keyof typeof TRUST_DURATIONS_MS;
+
 export interface TrustedDestination {
   key: string;
   addedAt: string;
   addedBy: string;
+  /** ISO time the trust ends at; absent for "always". Signed with the rest of the entry. */
+  expiresAt?: string;
 }
+
+/** An entry with no expiry is trusted always; one with an expiry only before it. */
+export const isTrustActive = (d: TrustedDestination, nowMs: number): boolean =>
+  d.expiresAt === undefined || Date.parse(d.expiresAt) > nowMs;
+
+/** A copy with its keys sorted; expiresAt only when set, so files written before it existed still verify. */
+const entry = (d: TrustedDestination): TrustedDestination => ({
+  addedAt: d.addedAt,
+  addedBy: d.addedBy,
+  ...(d.expiresAt === undefined ? {} : { expiresAt: d.expiresAt }),
+  key: d.key,
+});
 
 /** ~/.config/zks/trust.json: destinations whose writes skip the approval dialog. */
 export interface TrustFile {
@@ -36,7 +54,7 @@ export interface TrustIo {
 }
 
 /**
- * The scope "Always approve here" trusts: a GitHub owner, a Vercel team (or the personal account),
+ * The scope "Remember..." trusts: a GitHub owner, a Vercel team (or the personal account),
  * an AWS profile + role + region, a Railway project or a Supabase project. Vercel keys are
  * "vercel:team:<teamId>" or "vercel:personal", so a team named "personal" is not the account.
  */
@@ -109,7 +127,7 @@ export function describeTrustKey(key: string): string {
 function signedText(destinations: TrustedDestination[]): string {
   return canonicalJson({
     version: 1,
-    destinations: destinations.map((d) => ({ addedAt: d.addedAt, addedBy: d.addedBy, key: d.key })),
+    destinations: destinations.map(entry),
   });
 }
 
@@ -122,7 +140,9 @@ const isDestination = (d: unknown): d is TrustedDestination =>
   d !== null &&
   typeof (d as TrustedDestination).key === "string" &&
   typeof (d as TrustedDestination).addedAt === "string" &&
-  typeof (d as TrustedDestination).addedBy === "string";
+  typeof (d as TrustedDestination).addedBy === "string" &&
+  ((d as TrustedDestination).expiresAt === undefined ||
+    (typeof (d as TrustedDestination).expiresAt === "string" && Number.isFinite(Date.parse((d as TrustedDestination).expiresAt as string))));
 
 /** Reads and verifies trust.json. A missing file is an empty valid store; anything else unverified trusts nothing. */
 export async function loadTrust(io: TrustIo): Promise<TrustState> {
@@ -142,7 +162,10 @@ export async function loadTrust(io: TrustIo): Promise<TrustState> {
   } finally {
     key.dispose();
   }
-  return { valid: true, destinations: f.destinations.map((d) => ({ key: d.key, addedAt: d.addedAt, addedBy: d.addedBy })) };
+  return {
+    valid: true,
+    destinations: f.destinations.map((d) => ({ key: d.key, addedAt: d.addedAt, addedBy: d.addedBy, ...(d.expiresAt === undefined ? {} : { expiresAt: d.expiresAt }) })),
+  };
 }
 
 /** Signs and writes trust.json, creating the Keychain HMAC key (32 random bytes) on first use. */
