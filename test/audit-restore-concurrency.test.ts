@@ -546,6 +546,55 @@ test("restore: a COMMIT that fails after trust.json was written, with no prior t
   assert.deepEqual(triggerNames(paths.auditDb), triggersBefore);
 });
 
+test("restore: a place removed while the dialog is open refuses the restore, so the remove is not undone", async () => {
+  const { h } = setup();
+  await seedLocal(h, 2);
+  await seedLocalTrustFile(h);
+  const anchor = h.keychain.store.get(ANCHOR_KEY);
+  const approve = h.deps.human.approve;
+  h.deps.human.approve = async (title, lines) => {
+    assert.equal((await run(["trust", "remove", "github:local"], h.deps)).exitCode, 0);
+    return approve(title, lines);
+  };
+  const out = await restoreFrom(h, makeArchive(3));
+  assert.equal(out.exitCode, 2);
+  assert.equal(out.body.error.message, "restore: the remembered places changed after you approved; nothing was changed, run restore again");
+  assert.deepEqual(h.trust!.destinations, []);
+  assert.equal(h.keychain.store.get(ANCHOR_KEY), anchor);
+  const store = h.deps.openAudit();
+  assert.equal(store.head().count, 2);
+  store.close();
+});
+
+test("restore: trust.json stays locked from the check to the rollback, and is free afterwards", async () => {
+  const { h, paths } = setup();
+  await seedLocal(h, 2);
+  await seedLocalTrustFile(h);
+  const locked = () => {
+    mkdirSync(paths.stateDir, { recursive: true });
+    const probe = new DatabaseSync(join(paths.stateDir, "trust.lock"));
+    try {
+      probe.exec("PRAGMA busy_timeout=0; BEGIN EXCLUSIVE");
+      return false;
+    } catch {
+      return true;
+    } finally {
+      probe.close();
+    }
+  };
+  const seen: boolean[] = [];
+  const realWrite = h.deps.writeTrust;
+  h.deps.writeTrust = async (file) => {
+    seen.push(locked());
+    await realWrite(file);
+    if (seen.length === 1) throw new Error("failed after persisting");
+  };
+  assert.equal((await restoreFrom(h, makeArchive(3))).exitCode, 1);
+  assert.deepEqual(seen, [true, true], "the write and its rollback");
+  assert.equal(locked(), false);
+  assert.deepEqual(h.trust!.destinations.map((d) => d.key), ["github:local"]);
+});
+
 async function seedLocalTrustFile(h: TestHarness) {
   const io = { keychain: h.deps.keychain, readTrust: h.deps.readTrust, writeTrust: h.deps.writeTrust, randomBytes: h.deps.randomBytes };
   await saveTrust(io, [{ key: "github:local", addedAt: "2026-10-01T00:00:00.000Z", addedBy: "tester" }]);

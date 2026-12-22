@@ -1,6 +1,6 @@
 import { randomBytes } from "node:crypto";
 import { readFileSync } from "node:fs";
-import { chmod, mkdir, readFile, writeFile } from "node:fs/promises";
+import { mkdir, readFile, writeFile } from "node:fs/promises";
 import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { openAuditStore } from "../audit/store.ts";
@@ -13,7 +13,8 @@ import { ZKS_KEYCHAIN_SERVICE, createKeychain, type Keychain } from "../platform
 import { SYSTEM_LIBEXEC, installLayout, zksPaths } from "../platform/paths.ts";
 import { fixPermissions } from "../platform/permissions.ts";
 import { NO_PINS, TOOLS_FILE, TOOL_NAMES, parseToolPins, pinnedExec, resolveTools, sha256File, type ToolPaths, type ToolPins } from "../platform/tools.ts";
-import { isTrustActive, loadTrust, type TrustFile } from "../policy/trust.ts";
+import { createTrustFile } from "../policy/trust-file.ts";
+import { isTrustActive, loadTrust } from "../policy/trust.ts";
 import { TokenBucketRateLimiter } from "../rate-limit/rate-limiter.ts";
 import { TOKEN_ACCOUNTS, type Deps, type ZksConfig } from "../core/types.ts";
 import { run } from "../run.ts";
@@ -69,20 +70,7 @@ export async function buildMcpDeps(identity: McpIdentity, keychainOverride?: Key
       return {};
     }
   };
-  const readTrust = async (): Promise<TrustFile | null> => {
-    let text: string;
-    try {
-      text = await readFile(paths.trustFile, "utf8");
-    } catch (error) {
-      if ((error as NodeJS.ErrnoException).code === "ENOENT") return null;
-      throw error;
-    }
-    try {
-      return JSON.parse(text) as TrustFile;
-    } catch {
-      return { version: 1, destinations: [], mac: "" };
-    }
-  };
+  const trustFile = createTrustFile(paths);
   const { tools, pins, source: toolsSource } = loadTools();
   const exec = pinnedExec(createExec({ home: identity.home, user: identity.user }), tools, pins, {
     hashFile: sha256File,
@@ -136,12 +124,7 @@ export async function buildMcpDeps(identity: McpIdentity, keychainOverride?: Key
       await mkdir(paths.configDir, { recursive: true, mode: 0o700 });
       await writeFile(paths.configFile, `${JSON.stringify(config, null, 2)}\n`, { mode: 0o600 });
     },
-    readTrust,
-    writeTrust: async (file) => {
-      await mkdir(paths.configDir, { recursive: true, mode: 0o700 });
-      await writeFile(paths.trustFile, `${JSON.stringify(file, null, 2)}\n`, { mode: 0o600 });
-      await chmod(paths.trustFile, 0o600);
-    },
+    ...trustFile,
     doctor: async () => {
       const which = async (tool: string) => (await exec("/usr/bin/which", [tool]).catch(() => null))?.code === 0;
       const tokens: Record<string, boolean> = {};
@@ -150,7 +133,7 @@ export async function buildMcpDeps(identity: McpIdentity, keychainOverride?: Key
       const store = openAuditStore(paths.auditDb);
       const audit = { ...store.verify(anchor ?? undefined), anchored: anchor !== null };
       store.close();
-      const trust = await loadTrust({ keychain, readTrust, writeTrust: async () => undefined }).catch(() => ({ valid: false, destinations: [] }));
+      const trust = await loadTrust({ keychain, ...trustFile }).catch(() => ({ valid: false, destinations: [] }));
       return {
         version: pkg.version,
         platform: process.platform,
@@ -177,7 +160,8 @@ export async function buildMcpDeps(identity: McpIdentity, keychainOverride?: Key
         audit: { path: paths.auditDb, ...audit },
         mirror: { sheetsWebhook: Boolean((await readConfig()).sheets?.webhookUrl) },
         trust: trust.valid ? "ok" : "invalid",
-        trustedDestinations: trust.destinations.filter((d) => isTrustActive(d, Date.now())).length,
+        // A place may have several entries, one per approval.
+        trustedDestinations: new Set(trust.destinations.filter((d) => isTrustActive(d, Date.now())).map((d) => d.key)).size,
       };
     },
     fixPermissions: () => fixPermissions(paths),

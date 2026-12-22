@@ -42,8 +42,8 @@ Human                    Agent                         zks                      
   │  auditId              │                             │                              │
   │◀──────────────────────│                             │                              │
 
-═══ = human-only channel the agent cannot read or drive. When every destination of the apply is
-already trusted ("Remember..." earlier, and its time has not run out), there is no dialog and the result says `"approval": "trusted"`.
+═══ = human-only channel the agent cannot read or drive. When every write of the apply is
+already covered ("Remember..." earlier for the same value at the same place, and its time has not run out), there is no dialog and the result says `"approval": "trusted"`.
 ```
 
 Branches:
@@ -127,4 +127,4 @@ Branches: `loggedIn: true` → continue. `pending: "2fa" | "captcha"` (exit 0) �
 
 Every row with a `source` needs `"sensitive": true`; zks rejects a source on a non-sensitive variable. Only a literal `value` can be `sensitive: false`.
 
-The approval dialog and `zks plan` show each write's real destination (`destination`), for example `github acme/shop env production secret` or `aws-ssm us-east-1 /acme-shop/prod/NAME role arn:…`. `zks config set|unset sheets-webhook` also opens an approval dialog. The apply dialog marks writes to destinations that are not trusted yet with `[NEW place]` and offers **Deny**, **Approve this time** and **Remember...**; `zks trust list` shows what is trusted, remembered commands included, and `zks trust remove <key>` drops one.
+The approval dialog and `zks plan` show each write's real destination (`destination`), for example `github acme/shop env production secret` or `aws-ssm us-east-1 /acme-shop/prod/NAME role arn:…`. `zks config set|unset sheets-webhook` also opens an approval dialog. The apply dialog marks what is not covered yet with `[NEW place]`, or `[NEW value for this place]` when the destination is trusted but this value is not, and offers **Deny**, **Approve this time** and **Remember...**; `zks trust list` shows what is trusted, remembered commands included, and `zks trust remove <key>` drops one.

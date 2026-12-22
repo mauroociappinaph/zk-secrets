@@ -24,7 +24,7 @@ C3 Evidence with the real CLI: vercel@48.12.1 from npm, run in scratch against a
 Not in scope, told to the owner: any program of the same user can read Keychain items through /usr/bin/security. Closing that changes daily use (a locked keychain or a separate system user) and needs an owner decision.
 
 ## Tasks
-- [ ] T1 A1-A5. Risk: items 2, 3. Commit:
+- [x] T1 A1-A5. Risk: items 2, 3. Commit:
 - [ ] T2 B1-B3. Risk: item 2. Commit:
 - [ ] T3 C1-C3. Risk: items 2, 5. Commit:
 

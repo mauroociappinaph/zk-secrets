@@ -3,8 +3,8 @@ import { createHmac } from "node:crypto";
 import { test } from "node:test";
 import { openAuditStore } from "../src/audit/store.ts";
 import { createMacDialogs } from "../src/gate/dialog.ts";
-import { describeTrustKey, trustKeyOf } from "../src/policy/trust.ts";
-import type { Operation, TargetConfig } from "../src/policy/types.ts";
+import { describeTrustKey, trustKeyOf, valueDigest } from "../src/policy/trust.ts";
+import type { Operation, Policy, TargetConfig } from "../src/policy/types.ts";
 import { run } from "../src/run.ts";
 import { CANARY, fakeExec, harness, parse, type TestHarness } from "./helpers.ts";
 
@@ -26,6 +26,8 @@ function op(target: TargetConfig): Operation {
   return { name: "A", targetKey: "t", target, variable: { sensitive: true, targets: ["t"], source: { kind: "prompt" } }, sourceKind: "prompt" };
 }
 
+/** What every remembered place of this file covers. */
+const VALUES = [{ name: "STRIPE", digest: valueDigest(policy as Policy, "STRIPE", "/") }];
 const GH_KEY = "github:acme";
 const SSM_KEY = "aws:prod:arn:aws:iam::123456789012:role/w:sa-east-1";
 const SUPA_KEY = "supabase:abcdefghijklmnopqrst";
@@ -81,12 +83,12 @@ test("S10: Remember... > Always persists the new destinations and the next apply
   assert.deepEqual(body.trusted, [GH_KEY, SSM_KEY, SUPA_KEY]);
   assert.deepEqual(
     h.trust!.destinations,
-    [GH_KEY, SSM_KEY, SUPA_KEY].map((key) => ({ key, addedAt: "2026-11-04T12:00:00.000Z", addedBy: "codex:1" })),
+    [GH_KEY, SSM_KEY, SUPA_KEY].map((key) => ({ key, addedAt: "2026-11-04T12:00:00.000Z", addedBy: "codex:1", values: VALUES })),
   );
   const hmacKey = h.keychain.store.get("zks/trust-hmac")!;
   assert.match(hmacKey, /^[0-9a-f]{64}$/);
   const canonical = JSON.stringify({
-    destinations: h.trust!.destinations.map((d) => ({ addedAt: d.addedAt, addedBy: d.addedBy, key: d.key })),
+    destinations: h.trust!.destinations.map((d) => ({ addedAt: d.addedAt, addedBy: d.addedBy, key: d.key, values: [{ digest: VALUES[0]!.digest, name: "STRIPE" }] })),
     version: 1,
   });
   assert.equal(h.trust!.mac, createHmac("sha256", hmacKey).update(canonical).digest("hex"));
@@ -119,7 +121,7 @@ test("S10: a mixed apply shows every write and marks only the new destinations",
     "- STRIPE (secret) -> GitHub ACME/api, as secret; value: from the Keychain app/stripe",
     "- STRIPE (secret) -> AWS SSM /app/STRIPE (sa-east-1, role w@123456789012, profile prod); value: from the Keychain app/stripe [NEW place]",
     "",
-    '"Remember..." saves now and stops asking, for a time you choose, in every project: AWS profile prod, role w@123456789012, region sa-east-1 (any name). Rotations and clipboard reads still ask. Undo: zks trust list, then zks trust remove <key>.',
+    '"Remember..." saves now and stops asking, for a time you choose, for the values marked NEW, at: AWS profile prod, role w@123456789012, region sa-east-1 (any name). Another value, or another source for the same name, asks again. Rotations and clipboard reads still ask. Undo: zks trust list, then zks trust remove <key>.',
   ]);
 });
 
@@ -192,8 +194,8 @@ test("S10: trust list shows keys, dates, descriptions and validity", async () =>
     ok: true,
     valid: true,
     destinations: [
-      { key: GH_KEY, addedAt: "2026-11-04T12:00:00.000Z", addedBy: "codex:1", description: "GitHub owner acme (every repository)" },
-      { key: SUPA_KEY, addedAt: "2026-11-04T12:00:00.000Z", addedBy: "codex:1", description: "Supabase project abcdefghijklmnopqrst" },
+      { key: GH_KEY, addedAt: "2026-11-04T12:00:00.000Z", addedBy: "codex:1", values: ["STRIPE"], description: "GitHub owner acme (every repository)" },
+      { key: SUPA_KEY, addedAt: "2026-11-04T12:00:00.000Z", addedBy: "codex:1", values: ["STRIPE"], description: "Supabase project abcdefghijklmnopqrst" },
     ],
   });
 
@@ -253,10 +255,10 @@ test("timed trust: a duration persists a signed expiry, skips the dialog until i
   assert.deepEqual(parse(first.stdout).trusted, [SUPA_KEY]);
   assert.equal(parse(first.stdout).trustedUntil, "2026-11-04T13:00:00.000Z");
   assert.deepEqual(h.trust!.destinations, [
-    { key: SUPA_KEY, addedAt: "2026-11-04T12:00:00.000Z", addedBy: "codex:1", expiresAt: "2026-11-04T13:00:00.000Z" },
+    { key: SUPA_KEY, addedAt: "2026-11-04T12:00:00.000Z", addedBy: "codex:1", expiresAt: "2026-11-04T13:00:00.000Z", values: VALUES },
   ]);
   const canonical = JSON.stringify({
-    destinations: [{ addedAt: "2026-11-04T12:00:00.000Z", addedBy: "codex:1", expiresAt: "2026-11-04T13:00:00.000Z", key: SUPA_KEY }],
+    destinations: [{ addedAt: "2026-11-04T12:00:00.000Z", addedBy: "codex:1", expiresAt: "2026-11-04T13:00:00.000Z", key: SUPA_KEY, values: [{ digest: VALUES[0]!.digest, name: "STRIPE" }] }],
     version: 1,
   });
   assert.equal(h.trust!.mac, createHmac("sha256", h.keychain.store.get("zks/trust-hmac")!).update(canonical).digest("hex"));
@@ -271,6 +273,7 @@ test("timed trust: a duration persists a signed expiry, skips the dialog until i
       addedAt: "2026-11-04T12:00:00.000Z",
       addedBy: "codex:1",
       expiresAt: "2026-11-04T13:00:00.000Z",
+      values: ["STRIPE"],
       expired: false,
       description: "Supabase project abcdefghijklmnopqrst",
     },
@@ -285,7 +288,7 @@ test("timed trust: a duration persists a signed expiry, skips the dialog until i
   assert.match(h.human.approvals[1]!.join("\n"), /\[NEW place\]/);
   // The expired entry is replaced, not kept beside the new one.
   assert.deepEqual(h.trust!.destinations, [
-    { key: SUPA_KEY, addedAt: "2026-11-04T13:00:00.000Z", addedBy: "codex:1", expiresAt: "2026-11-04T14:00:00.000Z" },
+    { key: SUPA_KEY, addedAt: "2026-11-04T13:00:00.000Z", addedBy: "codex:1", expiresAt: "2026-11-04T14:00:00.000Z", values: VALUES },
   ]);
 });
 
