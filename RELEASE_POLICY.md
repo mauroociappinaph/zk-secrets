@@ -97,6 +97,9 @@ Approve one exact `zks run` command for 15 minutes or 1 hour; any change to it, 
 ### 3.6.0 — released 2026-12-22
 `zks deploy`: publish a commit in production on Vercel with one dialog, a token the build never sees, a check of the output, and a restore when the health check fails. Never run against real Vercel by the authors: the first use must be a throwaway project (odd/tasks/zks-3.5-3.6-run-deploy.md). Also a rare wrong `pending` answer of `zks capture login`.
 
+### 3.6.1 — released 2026-12-22
+Security: a remembered place covers only the values approved there; places remembered before ask once more (odd/tasks/zks-3.6.x-hardening.md T1).
+
 ### Queue (approved by the owner on 2026-12-22, in this order, each one its own cut)
 - **3.7.0** (paused by the owner) `zks capture login` for Atlassian: logins in two steps and a recipe. Built and tested on the branch `feat/login-two-steps`; missing: one login with a real account, the review and the release.
 - **3.8.0** TOTP: `zks totp NAME` and filling the code into the pinned page without showing it. Replaces a script in `/tmp`.
