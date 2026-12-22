@@ -41,7 +41,7 @@ E15 Honest docs: never run against real Vercel by the authors, first use on a th
 ## Tasks
 - [x] T1 S1 S2 S4 D1-D10: timed approval of an exact run command. Risk: item 2. Route: worker, then verify and native review. Commit: c650b7b, 166376b and the hardening commit after it
 - [x] T2 release 3.5.0. Commit: tag v3.5.0
-- [ ] T3 S3 S4: `zks deploy`. E1-E10. Risk: items 2 and 5. Commit:
+- [x] T3 S3 S4: `zks deploy`. E1-E10. Risk: items 2 and 5. Commit:
 - [ ] T4 release 3.6.0. Commit:
 
 ## Log
@@ -55,3 +55,4 @@ L7 (user, verbatim): "Hace hasta la la 3.6.0 una vez que est etodo en main e ins
 L8 (evidence): the native review found folders and pipes unpinned (fixed, approved). The verifier ran other code in a remembered command through `node deploy` -> deploy.js and a planted `node_modules/.bin` interpreter (both closed), and by racing a file swap against the start (131 of 300 tries; not closable from zks, now stated in README and architecture; needs a hostile program running as the same user).
 L9 (decision): restore uses Vercel's rollback endpoint, because a deployment promoted before cannot be promoted again. Secrets under 8 characters are refused for the build. Not run against real Vercel: it stays off until a policy has a `deploy` object, and the first real use must be a throwaway project.
 L10 (evidence): native review approved with 11 advisories; the verifier blocked on missing docs and on `targets.production` having no documented meaning. Decision: E11-E15, in the same version.
+L11 (evidence): second review approved, 7 advisories; second verification found one blocker (success reported when someone else publishes during the health check). Fixed: the domain is read again after the health check. Advisories fixed in the same commit: file links out of static, readable build output, bounded retry before a restore.

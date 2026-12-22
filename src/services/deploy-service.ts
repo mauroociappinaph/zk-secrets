@@ -35,6 +35,7 @@ const LIMITS = { git: MINUTE, version: MINUTE, pull: 5 * MINUTE, build: 45 * MIN
 const POLL_MS = 3_000;
 const READY_POLLS = 100;
 const LIVE_POLLS = 40;
+const JOB_READS = 5;
 const CHECK_MS = 5 * MINUTE;
 const HEALTH_MS = 5_000;
 const HEALTH_POLLS = 20;
@@ -374,7 +375,7 @@ async function publish(ctx: Context, before: AliasJob | null, redactor: Redactor
     }
     if (command === "pull") {
       pulled = readPulled(join(vercelDir, PULLED_VARIABLES));
-      for (const form of [...pulled.values()].flat()) log.register(SecretBuffer.fromString(form));
+      for (const [name, forms] of pulled) if (!isPublicPulled(name, forms)) for (const form of forms) log.register(SecretBuffer.fromString(form));
     }
     for (const text of res ? [res.stdout, res.stderr].map((bytes) => log.scrub(bytes.toString("utf8")).trimEnd()) : []) {
       if (text !== "") process.stderr.write(`${text}\n`);
@@ -461,10 +462,14 @@ function readPulled(path: string): Map<string, string[]> {
   return pulled;
 }
 
-/** Whether a pulled variable must not be in the public files. VERCEL_* are facts of the build, except its tokens. */
+/** Public by its name, a fact of the build (VERCEL_*, except its tokens) or a plain switch: hiding it would only blur the output. */
+function isPublicPulled(name: string, forms: string[]): boolean {
+  return PUBLIC_NAME.test(name) || (/^VERCEL_/.test(name) && !/TOKEN|SECRET/.test(name)) || forms.every((form) => /^(?:true|false)$/i.test(form));
+}
+
+/** Whether a pulled variable must not be in the public files. */
 function isPrivatePulled(name: string, value: string): boolean {
-  if (value.length < MIN_PULLED_SEARCHABLE || PUBLIC_NAME.test(name)) return false;
-  if (/^VERCEL_/.test(name) && !/TOKEN|SECRET/.test(name)) return false;
+  if (value.length < MIN_PULLED_SEARCHABLE || isPublicPulled(name, [value])) return false;
   if (!/^https?:\/\//i.test(value) || !URL.canParse(value)) return true;
   const url = new URL(value);
   return url.username !== "" || url.password !== "" || url.search !== "";
@@ -482,7 +487,7 @@ async function checkOutput(ctx: Context, output: string, secrets: Map<string, st
   const deadline = Date.now() + (ctx.deps.deployCheckMs ?? CHECK_MS);
   const goOn = () => {
     interrupted();
-    if (Date.now() >= deadline) throw new DeployError("check_timeout", `the build output could not be checked in ${CHECK_MS / MINUTE} minutes; make it smaller`);
+    if (Date.now() >= deadline) throw new DeployError("check_timeout", `the build output could not be checked in time; make it smaller`);
   };
   const toNeedles = (variable: string, value: string): Needle[] => secretForms(value).map((form) => ({ variable, bytes: Buffer.from(form) }));
   const needles = [...secrets].filter(([, value]) => value.length >= MIN_SEARCHABLE).flatMap(([name, value]) => toNeedles(name, value));
@@ -496,7 +501,7 @@ async function checkOutput(ctx: Context, output: string, secrets: Map<string, st
   ];
   const inside = { output: `${await realpath(output)}/`, public: `${await realpath(staticDir)}/` };
   const unreadable = (path: string) =>
-    new DeployError("output_unreadable", `zks cannot check ${path} of the build output (a broken link, or one to a folder outside ${path.startsWith("static/") ? "static" : "the output"})`);
+    new DeployError("output_unreadable", `zks cannot check ${path} of the build output (a broken link, or one that leaves ${path.startsWith("static/") ? "static" : "the output"})`);
   const walk = async (dir: string, isPublic: boolean): Promise<void> => {
     for (const entry of await readdir(dir, { withFileTypes: true })) {
       goOn();
@@ -510,7 +515,10 @@ async function checkOutput(ctx: Context, output: string, secrets: Map<string, st
         continue;
       }
       if (!info?.isFile()) throw unreadable(shown);
-      const isMap = isPublic && (/\.map$/i.test(entry.name) || /\.map$/i.test(await realpath(path)));
+      const real = await realpath(path);
+      const isMap = isPublic && (/\.map$/i.test(entry.name) || /\.map$/i.test(real));
+      // Files of static are published: one linked from the server code, or from outside, is not checked as such.
+      if (isPublic && !isMap && !real.startsWith(inside.public)) throw unreadable(shown);
       const hit = isMap ? { variable: null } : await searchFile(path, isPublic ? publicNeedles : needles, goOn);
       if (hit === null) continue;
       if (hit.variable === null) {
@@ -610,8 +618,8 @@ async function goLive(ctx: Context, uploaded: string, before: AliasJob | null): 
     facts.live = await waitLive(ctx, uploaded);
     return error;
   });
-  const unconfirmed = `zks could not confirm the promotion of ${uploaded}${refused ? `: ${refused}` : ""}; the live version is ${facts.live}${facts.previous ? ` (the version before was ${facts.previous})` : ""}`;
-  if (facts.live !== uploaded && facts.live !== UNKNOWN) throw new DeployError("promote_failed", `${unconfirmed}; check production in Vercel now`);
+  const unconfirmed = () => `zks could not confirm the promotion of ${uploaded}${refused ? `: ${refused}` : ""}; the live version is ${facts.live}${facts.previous ? ` (the version before was ${facts.previous})` : ""}`;
+  if (facts.live !== uploaded && facts.live !== UNKNOWN) throw new DeployError("promote_failed", `${unconfirmed()}; check production in Vercel now`);
 
   // Ours is live, or nobody can say what is: then too, visitors may be getting it.
   const { healthUrl } = config;
@@ -619,9 +627,11 @@ async function goLive(ctx: Context, uploaded: string, before: AliasJob | null): 
   else {
     facts.health = (await step("checking the health address", () => healthy(deps, healthUrl))) ? "ok" : "failed";
     if (facts.health === "failed") await restore(ctx, uploaded, before);
+    // The health address may have answered for a version someone else published meanwhile.
+    facts.live = await waitLive(ctx, uploaded);
   }
   if (facts.live !== uploaded) {
-    throw new DeployError("promote_failed", `${unconfirmed}; ${facts.health === "ok" ? "the health address answers well" : "the site was not checked"}; check production in Vercel now`);
+    throw new DeployError("promote_failed", `${unconfirmed()}; ${facts.health === "ok" ? "the health address answers well" : "the site was not checked"}; check production in Vercel now`);
   }
   if (refused !== null) {
     throw new DeployError("promote_unconfirmed", `Vercel answered the promotion with an error (${refused}), but ${uploaded} is live; check production in Vercel before you deploy again`);
@@ -637,7 +647,14 @@ async function restore(ctx: Context, uploaded: string, before: AliasJob | null):
   if (facts.live !== uploaded && facts.live !== UNKNOWN) {
     throw new DeployError("health_failed", `${failed}, but visitors no longer get it: zks restored nothing and ${liveIs()}`);
   }
-  const { job } = await readProject(deps, config).catch(() => ({ job: null }));
+  let job: AliasJob | null = null;
+  // A project that stays unreadable does not leave a broken version live: the restore is asked anyway.
+  for (let i = 0; i < JOB_READS; i++) {
+    const project = await readProject(deps, config).catch(() => null);
+    job = project?.job ?? null;
+    if (project !== null) break;
+    await pause(deps, POLL_MS);
+  }
   // Not ours, not the one seen before the dialog, and one that moved production or still may.
   if (job && job.to !== uploaded && !isSameJob(job, before) && (isRunning(deps, job) || job.status === "succeeded")) {
     throw new DeployError("health_failed", `${failed}, but someone else asked for a ${job.type} to ${job.to} (${sanitizeLine(job.status)}), so zks restored nothing; ${liveIs()}; check production in Vercel now`);

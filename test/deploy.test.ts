@@ -497,6 +497,7 @@ test("E4 E6 E7 E9: a deploy pulls, builds, checks, uploads, promotes and confirm
     "health",
     "health",
     "health",
+    READ_LIVE,
   ]);
   const argsOf = (step: Step) => s.cli.find((c) => c.step === step)!.args.filter((a) => !a.startsWith("/"));
   assert.deepEqual(argsOf("pull"), ["pull", "--yes", "--environment=production", "--global-config"]);
@@ -627,7 +628,7 @@ test("E5: a build output with a source map, a secret or no static folder is neve
 test("E5 E13: links in static are followed inside it and refused when they lead to another folder", async () => {
   const secret = tempDir();
   write(join(secret, "k.txt"), CANARY);
-  for (const [target, code] of [[secret, "output_unreadable"], [join(secret, "k.txt"), "secret_in_output"], ["missing", "output_unreadable"], ["../functions", "output_unreadable"], ["../static", undefined]] as const) {
+  for (const [target, code] of [[secret, "output_unreadable"], [join(secret, "k.txt"), "output_unreadable"], ["../functions/api.func/index.js", "output_unreadable"], ["index.html", undefined], ["missing", "output_unreadable"], ["../functions", "output_unreadable"], ["../static", undefined]] as const) {
     const s = setup();
     s.world.onCli = (call) => void (call.step === "build" && symlinkSync(target, join(s.h.dir, ".vercel", "output", "static", "link")));
     const res = await go(s.h);
@@ -739,6 +740,7 @@ test("E13: the output check stops on a signal and when its time is over", async 
     const res = await go(s.h);
     assert.equal(res.json.error?.code, code, res.stdout);
     assert.match(res.json.error.message, /production was not changed/);
+    assert.ok(res.stderr.includes("zks: checking the build output"), "it was the check that stopped");
     assert.deepEqual(uploadedOrPromoted(s.events), []);
     assertClean(s.h, s.cli, handlers);
   }
@@ -936,6 +938,42 @@ test("E12: no restore is asked while a promotion or rollback of someone else is 
     assert.equal((await go(s.h)).json.live, "dpl_old", JSON.stringify(other));
     assert.equal(s.events.filter((e) => e === RESTORE).length, 1);
   }
+});
+
+test("E11: a version published by someone else during the health check is never reported as our success", async () => {
+  for (const [live, shown] of [["dpl_other", "dpl_other"], [null, "unknown"]] as const) {
+    const s = setup({ health: (n) => (n === 1 && (s.world.live = live), 200) });
+    const res = await go(s.h);
+    assert.equal(res.exitCode, 1, res.stdout);
+    assert.deepEqual([res.json.ok, res.json.live, res.json.error.code], [false, shown, "promote_failed"]);
+    assert.equal(s.events.includes(RESTORE), false, "nothing of someone else is undone");
+  }
+});
+
+test("E12: a project that cannot be read for a moment does not hide the promotion of someone else", async () => {
+  let failures = 2;
+  const s = setup({
+    health: (n) => (n === 5 && (s.world.project = { lastAliasRequest: job("dpl_hotfix", "in-progress") }), 500),
+    onApi: (_call, key) => (key === READ_PROJECT && s.world.project.lastAliasRequest && failures-- > 0 ? { status: 500 } : undefined),
+  });
+  const res = await go(s.h);
+  assert.match(res.json.error.message, /dpl_hotfix/);
+  assert.equal(s.events.includes(RESTORE), false);
+  // Never readable: a broken version is not left live for that.
+  const down = setup({ health: (n) => (n === 5 && (s2 = true), 500), onApi: (_call, key) => (key === READ_PROJECT && s2 ? { status: 500 } : undefined) });
+  let s2 = false;
+  assert.equal((await go(down.h)).json.live, "dpl_old");
+  assert.equal(down.events.filter((e) => e === RESTORE).length, 1);
+});
+
+test("E9: ordinary words and public values Vercel returned stay readable in the forwarded output", async () => {
+  const s = setup();
+  const write_ = pulls(s, `NX_DAEMON="false"\nVERCEL_ENV="production"\nNEXT_PUBLIC_MODE="open"\nVERCEL_OIDC_TOKEN="oidc-token-value"\n`);
+  s.world.onCli = (call) => {
+    write_(call);
+    if (call.step === "build") return { stdout: Buffer.from("false production open oidc-token-value") };
+  };
+  assert.ok((await go(s.h)).stderr.includes("false production open [REDACTED]"));
 });
 
 test("E7: a failed health check restores the previous version, confirms it and exits 1", async () => {
