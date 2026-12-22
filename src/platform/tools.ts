@@ -85,12 +85,12 @@ export function sha256File(path: string): Promise<string> {
   });
 }
 
-/** One file a command names: its path, real path and sha256; sha256 is null when zks cannot read it. */
+/** One file a command names: its path, real path and sha256; sha256 is null when zks cannot pin its content (unreadable, a folder, a pipe, a device). */
 export type FilePin = [path: string, realPath: string | null, sha256: string | null];
 
 /**
  * The files a command names, sorted by path: its executable, package.json of cwd, every argument (and
- * what follows each "=" in it) that is a regular file, and every one without "/" that is a command on
+ * what follows each "=" in it) that exists, and every one without "/" that is a command on
  * searchPath ("env vercel" names vercel). Files the command uses in any other way are not found here.
  */
 export async function pinCommandFiles(executable: string, args: string[], cwd: string, searchPath: string): Promise<FilePin[]> {
@@ -99,6 +99,7 @@ export async function pinCommandFiles(executable: string, args: string[], cwd: s
     const parts = arg.split("=");
     for (let i = 0; i < parts.length; i++) {
       const word = parts.slice(i).join("=");
+      if (word === "") continue;
       paths.add(resolvePath(cwd, word));
       const tool = word.includes("/") ? null : resolveExecutable(word, cwd, searchPath);
       if (tool !== null) paths.add(tool);
@@ -109,10 +110,11 @@ export async function pinCommandFiles(executable: string, args: string[], cwd: s
     let real: string | null = null;
     let sha256: string | null = null;
     try {
-      if (!(await stat(path)).isFile()) continue;
+      const isFile = (await stat(path)).isFile();
       real = await realpath(path);
       // /dev/stdin and /dev/fd/N share their position with the command: reading them here would eat its input.
-      if (!real.startsWith("/dev/")) sha256 = await sha256File(path);
+      // A pipe or a folder can hand the command something else each time, so its content is never pinned.
+      if (isFile && !real.startsWith("/dev/")) sha256 = await sha256File(path);
     } catch (error) {
       if (["ENOENT", "ENOTDIR", "ENAMETOOLONG"].includes((error as NodeJS.ErrnoException).code ?? "")) continue;
     }

@@ -12,7 +12,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - `zks trust list` shows remembered commands (the executable, never the arguments) and `zks trust remove <key>` ends one.
 
 ### Changed
-- The `run` dialog has three buttons, "Deny", "Approve this time" and "Remember...", and says what "Remember..." covers. A command that reads the clipboard, or names a file zks cannot read, still has only "Deny" and "Approve" and asks every time.
+- The `run` dialog has three buttons, "Deny", "Approve this time" and "Remember...", and says what "Remember..." covers. A command that reads the clipboard, or names a folder, a pipe or a file zks cannot read, still has only "Deny" and "Approve" and asks every time.
 - The `audit restore` dialog lists a remembered command by its executable.
 
 ### Fixed

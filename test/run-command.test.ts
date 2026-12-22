@@ -657,6 +657,25 @@ test("D2: a file that cannot be read makes the command not rememberable, and it 
   assert.equal(t.starts(), 2);
 });
 
+test("D2: a named pipe or a folder given as an argument, alone or after =, makes the command not rememberable", async () => {
+  for (const make of [(path: string) => void spawnSync("/usr/bin/mkfifo", [path]), (path: string) => mkdirSync(path)]) {
+    for (const args of [["job"], ["--file=job"]]) {
+      const t = timedSetup("1h");
+      make(join(t.h.dir, "job"));
+      assert.ok(existsSync(join(t.h.dir, "job")));
+      for (let i = 0; i < 2; i++) assert.equal((await t.go(args)).exitCode, 0);
+      assert.deepEqual(t.h.human.dialogs.map((d) => d.kind), ["approve", "approve"], args[0]);
+      assert.equal(t.h.trust, null);
+    }
+  }
+});
+
+test("D2: an empty argument or an empty value names no file, so the command is still rememberable", async () => {
+  const t = timedSetup("1h");
+  for (let i = 0; i < 2; i++) assert.equal((await t.go(["", "--name="])).exitCode, 0);
+  assert.deepEqual(t.h.human.dialogs.map((d) => d.kind), ["approveWithTrust"]);
+});
+
 test("D2: an argument that names the command's own input does not consume it", () => {
   const dir = tempDir();
   writeFileSync(join(dir, "input.sql"), "select 1;");
