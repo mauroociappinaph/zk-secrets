@@ -119,7 +119,7 @@ test("S10: a mixed apply shows every write and marks only the new destinations",
     "- STRIPE (secret) -> GitHub ACME/api, as secret; value: from the Keychain app/stripe",
     "- STRIPE (secret) -> AWS SSM /app/STRIPE (sa-east-1, role w@123456789012, profile prod); value: from the Keychain app/stripe [NEW place]",
     "",
-    '"Remember..." saves now and stops asking for the time you choose next (15 minutes, 1 hour, 8 hours or always), in every project, for: AWS profile prod, role w@123456789012, region sa-east-1 (any name). Rotations and clipboard reads still ask. Undo: zks trust list, then zks trust remove <key>.',
+    '"Remember..." saves now and stops asking, for a time you choose, in every project: AWS profile prod, role w@123456789012, region sa-east-1 (any name). Rotations and clipboard reads still ask. Undo: zks trust list, then zks trust remove <key>.',
   ]);
 });
 
@@ -332,4 +332,22 @@ test("timed trust: Remember... opens a list; its answer is the decision and anyt
     assert.equal(await createMacDialogs(direct.exec, "darwin").approveWithTrust("t", ["a"]), "deny", stdout);
     assert.equal(direct.calls.length, 1);
   }
+});
+
+test("timed trust: rotate still asks inside the window, with Deny / Approve only since no place is new", async () => {
+  const h = harness({
+    policy: { version: 1, project: "web", targets: { supa: targets.supa }, variables: { KEY: { sensitive: true, source: { kind: "generate", bytes: 32 }, targets: ["supa"] } } },
+    keychain,
+    decision: "8h",
+  });
+  assert.equal((await run(["apply"], h.deps)).exitCode, 0);
+  const before = structuredClone(h.trust);
+
+  const out = await run(["rotate", "KEY"], h.deps);
+
+  assert.equal(out.exitCode, 0, out.stdout);
+  const body = parse(out.stdout);
+  assert.deepEqual([body.approval, body.trusted, body.trustedUntil], ["dialog", undefined, undefined]);
+  assert.deepEqual(h.human.dialogs.map((d) => d.kind), ["approveWithTrust", "approve"]);
+  assert.deepEqual(h.trust, before, "nothing to trust, so trust.json is not rewritten");
 });

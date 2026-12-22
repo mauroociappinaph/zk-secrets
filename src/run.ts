@@ -1472,7 +1472,15 @@ async function writeOperations(
     const record = (op: Operation, result: OperationResult["result"], extra: { version?: string; errorCode?: string }) =>
       appendOperation(deps, store, ctx, op, result, extra, approval);
 
-    const decision = dialog === null ? "once" : await deps.human.approveWithTrust(dialog.title, dialog.lines);
+    // With no new place there is nothing to remember: only Deny / Approve.
+    const decision =
+      dialog === null
+        ? "once"
+        : newKeys.length > 0
+          ? await deps.human.approveWithTrust(dialog.title, dialog.lines)
+          : (await deps.human.approve(dialog.title, dialog.lines))
+            ? "once"
+            : "deny";
     if (decision === "deny") {
       for (const op of ops) {
         const entry = record(op, "denied", { errorCode: "not_approved" });
@@ -2077,6 +2085,8 @@ async function audit(deps: Deps, sub: string | undefined, flags: Map<string, str
           } catch {
             compareFailed = true;
           }
+          // A timed trust that already ran out grants nothing, so it is not announced.
+          const places = trustState.destinations.filter((d) => isTrustActive(d, deps.now().getTime()));
           const restoreMessages = (await resolveMessages(deps.lang));
           const dialog = restoreMessages.restoreAudit({
             divergenceAt,
@@ -2084,9 +2094,9 @@ async function audit(deps: Deps, sub: string | undefined, flags: Map<string, str
             backupOlder: backupHead.count < current.count,
             backupRecords: backupHead.count,
             currentRecords: current.count,
-            places: trustState.destinations.slice(0, 15).map((d) => shownText(d.key, 80)),
-            morePlaces: Math.max(0, trustState.destinations.length - 15),
-            placesCount: trustState.destinations.length,
+            places: places.slice(0, 15).map((d) => shownText(d.key, 80)),
+            morePlaces: Math.max(0, places.length - 15),
+            placesCount: places.length,
           });
           if (!(await deps.human.approve(dialog.title, dialog.lines))) {
             return json(EXIT_DENIED, { ok: false, error: { code: "not_approved", message: "restore not approved" } });

@@ -330,8 +330,8 @@ function kindText(lang: Lang, op: Operation): string {
 function alwaysNote(lang: Lang, buttons: Buttons, places: Operation[]): string {
   const en = lang === "en";
   const head = en
-    ? `"${buttons.remember}" saves now and stops asking for the time you choose next (15 minutes, 1 hour, 8 hours or always), in every project, for: `
-    : `"${buttons.remember}" guarda ahora y deja de preguntar durante el tiempo que se elija a continuación (15 minutos, 1 hora, 8 horas o siempre), en todos los proyectos, por: `;
+    ? `"${buttons.remember}" saves now and stops asking, for a time you choose, in every project: `
+    : `"${buttons.remember}" guarda y deja de preguntar, por un tiempo a elegir, en todos los proyectos: `;
   const tail = en
     ? ". Rotations and clipboard reads still ask. Undo: zks trust list, then zks trust remove <key>."
     : ". Las rotaciones y las lecturas del portapapeles siguen preguntando. Deshacer: zks trust list y luego zks trust remove <clave>.";

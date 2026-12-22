@@ -255,3 +255,21 @@ test("the Spanish restore and import dialogs call the log the history and a reco
   }
   assert.match(dialogs[1]!.lines.join("\n"), /desde la entrada 2/);
 });
+
+test("the Remember... note keeps naming each place of an ordinary two-place apply, in both languages", async () => {
+  for (const lang of LANGS) {
+    const policy = {
+      version: 1,
+      project: "p",
+      targets: {
+        v: { provider: "vercel", projectId: "prj_1", teamId: "team_abc123", environments: ["production"] },
+        a: { provider: "aws-ssm", region: "us-east-1", prefix: "/a/", profile: "prod", roleArn: "arn:aws:iam::123456789012:role/zks-deploy" },
+      },
+      variables: { K: { sensitive: true, source: { kind: "keychain", ...keychain }, targets: ["v", "a"] } },
+    };
+    const h = harness({ policy, approve: false, lang, keychain: { "app/key": CANARY } });
+    await run(["apply"], h.deps);
+    const note = h.human.dialogs[0]!.lines.at(-1)!;
+    assert.ok(note.includes("team_abc123") && note.includes("zks-deploy@123456789012"), note);
+  }
+});

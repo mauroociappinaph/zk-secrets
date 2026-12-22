@@ -95,6 +95,21 @@ for (const lang of ["en", "es"] as Lang[]) {
   });
 }
 
+for (const [lang, labels] of [
+  ["en", ["15 minutes", "1 hour", "8 hours", "Always"]],
+  ["es", ["15 minutos", "1 hora", "8 horas", "Siempre"]],
+] as const) {
+  test(`${lang}: the list Remember... opens compiles and maps each label to its token`, async () => {
+    const scripts: string[] = [];
+    const exec = fakeExec((call) => ({ stdout: Buffer.from(scripts.push(call.input) === 1 ? "remember\n" : "deny\n") }));
+    await createMacDialogs(exec.exec, "darwin", lang).approveWithTrust('título "x"', ["a"]);
+    const list = scripts[1]!;
+    for (const [i, token] of ["15m", "1h", "8h", "always"].entries()) assert.ok(list.includes(`if c is "${labels[i]}" then return "${token}"`), list);
+    const result = compiles(list);
+    if (result) assert.ok(result.ok, `${result.stderr}\n${list}`);
+  });
+}
+
 test("a dialog answers by its token; a label, a timeout or any failure is a denial", async () => {
   const answer = (stdout: string, code = 0) => fakeExec(() => ({ code, stdout: Buffer.from(stdout) })).exec;
   for (const lang of ["en", "es"] as Lang[]) {

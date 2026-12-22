@@ -13,6 +13,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Changed
 - "Always approve here" is now "Remember..." > "Always": one more click. Places already trusted stay trusted.
+- When no place is new (a rotation or a clipboard read to remembered places), the dialog offers only Deny and Approve: there is nothing to remember.
 - The `audit restore` dialog says "remembered places", since they may be timed.
 
 ### Security

@@ -195,6 +195,7 @@ test("S5: a clipboard value always opens the dialog, even for a trusted destinat
 test("S5: a denied dialog for a trusted destination reads no clipboard", async () => {
   const h = await trustedHarness(githubPolicy);
   h.deps.human.approveWithTrust = async () => "deny";
+  h.deps.human.approve = async () => false;
   const out = await run(["apply"], h.deps);
   assert.equal(out.exitCode, 3, out.stdout);
   assert.deepEqual(h.exec.calls.filter((c) => c.command === PBPASTE || c.command === PBCOPY), []);
@@ -390,6 +391,7 @@ test("S3: a denied rotation never reads the clipboard", async () => {
   };
   const h = await trustedHarness(policy);
   h.deps.human.approveWithTrust = async () => "deny";
+  h.deps.human.approve = async () => false;
   const out = await run(["rotate", "GEN"], h.deps);
   assert.equal(out.exitCode, 3, out.stdout);
   assert.deepEqual(h.exec.calls.filter((c) => c.command === PBPASTE || c.command === PBCOPY), []);

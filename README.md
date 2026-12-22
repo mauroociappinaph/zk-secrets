@@ -320,7 +320,7 @@ zks wants to save 2 values for project "my-app". Values are never shown here. Ap
 - API_KEY (secret) -> Vercel project prj_abc (production); value: from the Keychain my-app/api [NEW place]
 - API_KEY (secret) -> GitHub acme/web, as secret; value: from the Keychain my-app/api [NEW place]
 
-"Remember..." saves now and stops asking for the time you choose next (15 minutes, 1 hour, 8 hours or always), in every project, for: Vercel team my-team (all its projects); GitHub owner acme (all its repositories). Rotations and clipboard reads still ask. Undo: zks trust list, then zks trust remove <key>.
+"Remember..." saves now and stops asking, for a time you choose, in every project: Vercel team my-team (all its projects); GitHub owner acme (all its repositories). Rotations and clipboard reads still ask. Undo: zks trust list, then zks trust remove <key>.
 ```
 
 The same dialog in Spanish:
@@ -333,7 +333,7 @@ zks quiere guardar 2 valores del proyecto "my-app". Aquí nunca se muestran los 
 - API_KEY (secreto) -> Vercel, proyecto prj_abc (production); valor: del Llavero my-app/api [LUGAR NUEVO]
 - API_KEY (secreto) -> GitHub acme/web, como secreto; valor: del Llavero my-app/api [LUGAR NUEVO]
 
-"Recordar..." guarda ahora y deja de preguntar durante el tiempo que se elija a continuación (15 minutos, 1 hora, 8 horas o siempre), en todos los proyectos, por: el equipo my-team de Vercel (todos sus proyectos); el dueño acme de GitHub (todos sus repositorios). Las rotaciones y las lecturas del portapapeles siguen preguntando. Deshacer: zks trust list y luego zks trust remove <clave>.
+"Recordar..." guarda y deja de preguntar, por un tiempo a elegir, en todos los proyectos: el equipo my-team de Vercel (todos sus proyectos); el dueño acme de GitHub (todos sus repositorios). Las rotaciones y las lecturas del portapapeles siguen preguntando. Deshacer: zks trust list y luego zks trust remove <clave>.
 ```
 
 Running a command (`zks run`):
@@ -370,7 +370,7 @@ A dialog is never cut: at most 25 lines (20 writes plus 5 lines of header and no
 
 ## Trusted destinations
 
-The first write to a destination opens the dialog with three buttons: **Deny** (default), **Approve this time** and **Remember...** (in Spanish: **Rechazar**, **Aprobar solo esta vez** and **Recordar...**). "Remember..." asks for how long (15 minutes, 1 hour, 8 hours or always) and trusts each place marked `[NEW place]` of that apply, from any project, for that time; the dialog names what it trusts for each kind of place and how to undo it (`zks trust list`, then `zks trust remove <key>`); an apply whose destinations are all trusted opens no dialog and is audited with `approval: "trusted"`, unless it reads the clipboard (a clipboard value always asks).
+The first write to a destination opens the dialog with three buttons: **Deny** (default), **Approve this time** and **Remember...** (in Spanish: **Rechazar**, **Aprobar solo esta vez** and **Recordar...**). "Remember..." asks for how long (15 minutes, 1 hour, 8 hours or always) and trusts each place marked `[NEW place]` of that apply, from any project, for that time; the dialog names what it trusts for each kind of place and how to undo it (`zks trust list`, then `zks trust remove <key>`); an apply whose destinations are all trusted opens no dialog and is audited with `approval: "trusted"`, unless it reads the clipboard (a clipboard value always asks). When the dialog opens but no place is new (a rotation, a clipboard read), it offers only **Deny** and **Approve**.
 
 | Destination key | Trusts |
 |---|---|
