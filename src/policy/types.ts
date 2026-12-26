@@ -197,6 +197,11 @@ export interface LoginConfig {
   successSelector?: string;
   /** Keychain item of the password, SERVICE/ACCOUNT. */
   from: string;
+  /** Keychain item of the base32 secret that makes the verification code; together with codeSelector. */
+  totpFrom?: string;
+  codeSelector?: string;
+  /** Absent when the page submits the code by itself. */
+  codeSubmitSelector?: string;
 }
 
 export interface Policy {

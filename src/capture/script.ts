@@ -19,6 +19,7 @@ export const CAPTURE_ERROR_CODES = [
   "isolated_profile_not_isolated",
   "login_required",
   "login_redirected",
+  "totp_invalid",
 ] as const;
 export type CaptureErrorCode = (typeof CAPTURE_ERROR_CODES)[number];
 export type CaptureOutcome = { ok: true; length: number } | { ok: false; code: CaptureErrorCode };
@@ -38,6 +39,8 @@ export interface LoginScriptSpec {
   userSelector: string;
   submitSelector: string;
   successSelector: string | null;
+  /** The verification code: the Keychain item with its base32 secret, the input and what submits it (null: the page does). */
+  code?: { service: string; account: string; selector: string; submitSelector: string | null };
 }
 
 const MAX_LENGTH = 100_000;
@@ -226,17 +229,10 @@ function pageResult(r) {
   return { ok: false, code: "browser_failed" };
 }
 
-// The secret never enters page JavaScript as an evaluate argument: it is typed through the
-// browser's input pipeline into the input that a secret-free evaluate focused, and the origin
-// is checked again right before the Keychain read and right before typing.
-async function fill(page) {
-  if (!(await originMatches(page))) return { ok: false, code: "origin_mismatch" };
-  if (!(await waitForElement(page))) return { ok: false, code: "not_found" };
-  const prepared = pageResult(await page.evaluate(preparePassword, { selector: spec.selector, expected: spec.origin }));
-  if (!prepared.ok) return prepared;
-  if (!(await originMatches(page))) return { ok: false, code: "origin_mismatch" };
+/** A Keychain item, read inside ego: its value, or the error code. */
+function storedValue(service, account) {
   // -g, not -w: -w prints non-printable values as hex, indistinguishable from a hex-looking value.
-  const found = spawnSync(SECURITY, ["find-generic-password", "-s", spec.service, "-a", spec.account, "-g"], { timeout: 15000 });
+  const found = spawnSync(SECURITY, ["find-generic-password", "-s", service, "-a", account, "-g"], { timeout: 15000 });
   if (found.status === 44) return { ok: false, code: "not_found" };
   if (found.status !== 0 || !found.stderr) return { ok: false, code: "keychain_failed" };
   const bytes = found.stderr;
@@ -258,6 +254,22 @@ async function fill(page) {
   if (found.stdout) found.stdout.fill(0);
   if (value === null) return { ok: false, code: "keychain_failed" };
   if (value.length === 0) return { ok: false, code: "not_found" };
+  return { ok: true, value };
+}
+
+// The secret never enters page JavaScript as an evaluate argument: it is typed through the
+// browser's input pipeline into the input that a secret-free evaluate focused, and the origin
+// is checked again right before the Keychain read and right before typing.
+async function fill(page) {
+  if (!(await originMatches(page))) return { ok: false, code: "origin_mismatch" };
+  if (!(await waitForElement(page))) return { ok: false, code: "not_found" };
+  const prepared = pageResult(await page.evaluate(preparePassword, { selector: spec.selector, expected: spec.origin }));
+  if (!prepared.ok) return prepared;
+  if (!(await originMatches(page))) return { ok: false, code: "origin_mismatch" };
+  const stored = storedValue(spec.service, spec.account);
+  if (!stored.ok) return stored;
+  let value = stored.value;
+  stored.value = null;
   const length = value.length;
   let typed = false;
   let confirmed = { ok: false, code: "browser_failed" };
@@ -317,7 +329,7 @@ function setUser({ selector, expected, user }) {
 }
 
 /** Runs in the page after submit, without the secret: what the page shows now, as booleans only. */
-function inspectLogin({ expected, passwordSelector, successSelector }) {
+function inspectLogin({ expected, passwordSelector, successSelector, codeSelector }) {
   if (document.location.origin !== expected) return { away: true };
   const any = (selector) => {
     try {
@@ -338,6 +350,7 @@ function inspectLogin({ expected, passwordSelector, successSelector }) {
     password: any(passwordSelector),
     otp: any('input[type="tel"], input[type="number"], input[autocomplete="one-time-code"]'),
     captcha,
+    ...(codeSelector === undefined ? {} : { code: any(codeSelector) }),
   };
 }
 
@@ -350,30 +363,36 @@ async function loginState(page) {
   if (origin !== spec.origin) return { origin, url, away: true };
   let seen = null;
   try {
-    seen = await page.evaluate(inspectLogin, { expected: spec.origin, passwordSelector: spec.selector, successSelector: spec.login.successSelector });
+    seen = await page.evaluate(inspectLogin, { expected: spec.origin, passwordSelector: spec.selector, successSelector: spec.login.successSelector, ...(spec.login.code ? { codeSelector: spec.login.code.selector } : {}) });
   } catch {}
   const s = seen !== null && typeof seen === "object" ? seen : {};
   if (s.away === true) return { origin, url, away: true };
   // An unreadable page counts as still showing the password field: fail towards loggedIn false.
-  return { origin, url, away: false, success: s.success === true, password: s.password !== false, otp: s.otp === true, captcha: s.captcha === true };
+  return { origin, url, away: false, success: s.success === true, password: s.password !== false, otp: s.otp === true, captcha: s.captcha === true, code: s.code };
 }
 
 /**
  * A captcha frame or code input counts only when it is new since the submit, or once the page
  * changed (another URL, or the password field is gone): one that was already on the login page
  * (an invisible reCAPTCHA, a phone field) is not a challenge. A found success selector wins.
+ * With a configured code, phase "code" waits for its input (enter) and nothing else but success; in
+ * phase "after" only that same input, still there or unreadable, means 2fa.
  */
-function judge(before, state) {
-  const changed = state.url !== before.url || (before.password && !state.password);
+function judge(before, state, phase) {
+  const changed = state.url !== before.url || (before.password && !state.password) || (phase === "after" && state.code === false);
   const captcha = state.captcha && (changed || !before.captcha);
-  const otp = state.otp && (changed || !before.otp);
+  const otp = phase === "after" ? state.code !== false : state.otp && (changed || !before.otp);
   const success = spec.login.successSelector !== null && state.success;
-  const done = success || captcha || otp || (spec.login.successSelector === null && !state.password);
-  return { ...state, success, captcha: !success && captcha, otp: !success && otp, done };
+  const enter = phase === "code" && !success && state.code === true && (changed || !before.code);
+  const done =
+    phase === "code"
+      ? success || enter
+      : success || captcha || (phase !== "after" && otp) || (spec.login.successSelector === null && !state.password && !otp);
+  return { ...state, success, captcha: !success && captcha, otp: !success && otp, enter, done };
 }
 
 /** Waits, bounded by waitMs, for the page to show a result; leaving the origin twice in a row ends it. */
-async function settle(page, before) {
+async function settle(page, before, phase) {
   const deadline = Date.now() + spec.waitMs;
   let away = 0;
   for (;;) {
@@ -385,8 +404,107 @@ async function settle(page, before) {
       if (++away >= 2 || late) return state;
     } else {
       away = 0;
-      const judged = judge(before, state);
+      const judged = judge(before, state, phase);
       if (judged.done || late) return judged;
+    }
+  }
+}
+
+/** The bytes of a base32 secret (spaces, dashes, padding and lower case accepted), or null. */
+function base32Bytes(text) {
+  const clean = text.replace(/[\\s=-]/g, "").toUpperCase();
+  if (clean.length < 2 || !/^[A-Z2-7]+$/.test(clean)) return null;
+  const bytes = Buffer.alloc(Math.floor((clean.length * 5) / 8));
+  let bits = 0;
+  let held = 0;
+  let at = 0;
+  for (const char of clean) {
+    held = ((held << 5) | "ABCDEFGHIJKLMNOPQRSTUVWXYZ234567".indexOf(char)) & 0xfff;
+    bits += 5;
+    if (bits >= 8) {
+      bits -= 8;
+      bytes[at++] = held >> bits;
+    }
+  }
+  return bytes;
+}
+
+const CODE_PERIOD_MS = 30000;
+
+/** RFC 6238: SHA-1, 30 s, 6 digits, for the current time. */
+function timeCode(secret, createHmac) {
+  const counter = Buffer.alloc(8);
+  counter.writeBigUInt64BE(BigInt(Math.floor(Date.now() / CODE_PERIOD_MS)));
+  const mac = createHmac("sha1", secret).update(counter).digest();
+  const number = mac.readUInt32BE(mac[19] & 15) & 0x7fffffff;
+  return String(number % 1000000).padStart(6, "0");
+}
+
+/** Runs right before typing, without the secret or the code: same origin, exactly one input, cleared and focused. */
+function prepareCode({ selector, expected }) {
+  if (document.location.origin !== expected) return "origin_mismatch";
+  const nodes = document.querySelectorAll(selector);
+  const node = nodes.length === 1 ? nodes[0] : null;
+  if (!(node instanceof HTMLInputElement)) return "not_found";
+  Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, "value").set.call(node, "");
+  node.focus();
+  return document.activeElement === node ? "ready" : "browser_failed";
+}
+
+/** Runs after typing: whether the input holds 6 digits; null when the page already moved on. */
+function holdsCode({ selector, expected }) {
+  const nodes = document.querySelectorAll(selector);
+  if (document.location.origin !== expected || nodes.length === 0) return null;
+  return nodes.length === 1 && String(nodes[0].value).replace(/\\D/g, "").length === 6;
+}
+
+// The verification code: its secret is read and the code computed here, never in the page, and typed
+// like the password. ok means submitted, with the state of the page right before.
+async function enterCode(page) {
+  const C = spec.login.code;
+  const target = { selector: C.selector, expected: spec.origin };
+  let typed = false;
+  let submitted = false;
+  try {
+    const before = await loginState(page);
+    if (before.away) return await redirected(page);
+    const { createHmac } = await import("node:crypto");
+    const stored = storedValue(C.service, C.account);
+    if (!stored.ok) return stored;
+    const secret = base32Bytes(stored.value);
+    stored.value = null;
+    if (secret === null) return { ok: false, code: "totp_invalid" };
+    // A code about to expire could be refused: use the next one.
+    for (let left; (left = CODE_PERIOD_MS - (Date.now() % CODE_PERIOD_MS)) < 5000; ) await sleep(left);
+    let code = timeCode(secret, createHmac);
+    secret.fill(0);
+    const ready = await page.evaluate(prepareCode, target);
+    if (ready === "origin_mismatch") return await redirected(page);
+    if (ready !== "ready") return { ok: false, code: ready === "not_found" ? "not_found" : "browser_failed" };
+    typed = true;
+    await page.keyboard.insertText(code);
+    code = null;
+    // A page that submits by itself may be gone already, even during this check: settle judges it.
+    let holds = null;
+    try {
+      holds = await page.evaluate(holdsCode, target);
+    } catch {}
+    if (holds === false) return { ok: false, code: "browser_failed" };
+    if (holds === true && C.submitSelector !== null) {
+      try {
+        await page.click(C.submitSelector, { timeout: spec.waitMs });
+      } catch {
+        return { ok: false, code: "not_found" };
+      }
+    }
+    submitted = true;
+    return { ok: true, before };
+  } finally {
+    if (!submitted) {
+      for (const selector of [C.selector, spec.selector]) {
+        try { await page.evaluate(clearAfterFailure, selector); } catch {}
+      }
+      if (typed) await blank(page);
     }
   }
 }
@@ -424,7 +542,15 @@ async function login(page, navigated) {
       try { await page.goto("about:blank"); } catch {}
     }
   }
-  const state = await settle(page, before);
+  let state = await settle(page, before, L.code ? "code" : undefined);
+  if (!state.away && state.enter) {
+    const entered = await enterCode(page);
+    if (!entered.ok) return entered;
+    state = await settle(page, entered.before, "after");
+    if (!state.away && state.code !== false) {
+      try { await page.evaluate(clearAfterFailure, L.code.selector); } catch {}
+    }
+  }
   if (state.away) return { ok: false, code: "login_redirected", finalOrigin: state.origin };
   const loggedIn = L.successSelector !== null ? state.success : !state.password && !state.otp && !state.captcha;
   // The click may not have submitted (or a success selector matched the login page itself): never
@@ -510,6 +636,16 @@ export function buildCaptureScript(spec: CaptureScriptSpec, security: string = S
             userSelector: spec.login.userSelector,
             submitSelector: spec.login.submitSelector,
             successSelector: spec.login.successSelector,
+            ...(spec.login.code
+              ? {
+                  code: {
+                    service: spec.login.code.service,
+                    account: spec.login.code.account,
+                    selector: spec.login.code.selector,
+                    submitSelector: spec.login.code.submitSelector,
+                  },
+                }
+              : {}),
           },
         }
       : {}),
@@ -576,8 +712,8 @@ export function parseCaptureOutput(text: string): CaptureOutcome {
     const length = result.length;
     return typeof length === "number" && Number.isInteger(length) && length > 0 && length <= MAX_LENGTH ? { ok: true, length } : FAILED;
   }
-  // login_redirected belongs to a login only; a read or fill never reports it.
-  if (result.ok === false && keys === "code,ok" && result.code !== "login_redirected" && (CAPTURE_ERROR_CODES as readonly unknown[]).includes(result.code)) {
+  // login_redirected and totp_invalid belong to a login only; a read or fill never reports them.
+  if (result.ok === false && keys === "code,ok" && result.code !== "login_redirected" && result.code !== "totp_invalid" && (CAPTURE_ERROR_CODES as readonly unknown[]).includes(result.code)) {
     return { ok: false, code: result.code as CaptureErrorCode };
   }
   return FAILED;

@@ -8,9 +8,9 @@ import {
   type LoginOutcome,
 } from "./script.ts";
 
-// Longer than every wait inside the script (click, selector, value poll, Keychain, login settle),
+// Longer than every wait inside the script (click, selector, value poll, Keychain, login and code settle),
 // so the script's own cleanup (about:blank after a reveal) runs before zks gives up on it.
-export const CAPTURE_TIMEOUT_MS = 120_000;
+export const CAPTURE_TIMEOUT_MS = 180_000;
 
 /**
  * Pipes zks's own script to `ego-browser nodejs` (absolute path, no shell, fixed env) and returns

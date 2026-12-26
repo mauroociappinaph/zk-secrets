@@ -21,7 +21,7 @@ export interface AuditEntryInput {
    * "keychain" for captures, whose target is "<service>/<account>" and environment the page origin.
    * "run" for `zks run`, whose target is the absolute path of the executable (never its arguments).
    * "capture" for `zks capture login`, whose target is the origin and variableName the item "<service>/<account>"
-   * (never the username).
+   * (never the username); environment is "code:<service>/<account>" when the login also types a verification code.
    * "database" for `zks db-credential sweep`, whose target is "<engine>:<database>@<host>", variableName the policy
    * variable and environment "all" or "expired", providerVersion "user=<generated zks user>" (never a password or URL).
    * "vercel" with action "deploy" for `zks deploy`: target is the project id, variableName "" and providerVersion

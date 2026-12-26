@@ -25,7 +25,7 @@ const NO_MIRROR = (pending: number) => ({ configured: false, pushed: 0, pending 
 const LOGIN_USAGE =
   "usage: zks capture login --origin ORIGIN --url URL --user USERNAME --user-selector CSS --password-selector CSS " +
   "--submit-selector SELECTOR --from SERVICE/ACCOUNT [--success-selector CSS] [--recipe NAME] [--agent LABEL] " +
-  "(--isolated | --space ID --page LABEL)";
+  "(--isolated | --space ID --page LABEL) [--totp-from SERVICE/ACCOUNT --code-selector CSS [--code-submit-selector SELECTOR]]";
 
 function ego(marker: string) {
   return (call: ExecCall) => (call.command === TEST_TOOLS.egoBrowser ? { stdout: Buffer.from(`${CANARY}\n${marker}\n`) } : {});

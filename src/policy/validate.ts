@@ -30,7 +30,10 @@ const HTTPS_URL = /^https:\/\/[\x21-\x7E]{1,190}$/;
 /** Lower case, at least two labels, no scheme, port, path or trailing dot. */
 const DOMAIN_NAME = /^(?=.{4,253}$)[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?(?:\.[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?)+$/;
 const DEPLOY_FIELDS = ["provider", "teamId", "projectId", "branch", "domain", "cli", "variables", "commitVariable", "healthUrl"];
-const LOGIN_FIELDS = ["recipe", "origin", "url", "user", "userSelector", "passwordSelector", "submitSelector", "successSelector", "from"];
+const LOGIN_FIELDS = [
+  "recipe", "origin", "url", "user", "userSelector", "passwordSelector", "submitSelector", "successSelector", "from",
+  "totpFrom", "codeSelector", "codeSubmitSelector",
+];
 const GIT_BRANCH = /^[A-Za-z0-9_.\/-]{1,250}$/;
 const GITHUB_ENVIRONMENT = /^[A-Za-z0-9_.-]{1,255}$/;
 const RAILWAY_ID = /^[A-Za-z0-9-]{1,64}$/;

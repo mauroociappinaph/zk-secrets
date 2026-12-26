@@ -76,13 +76,18 @@ Usage:
   zks capture login --origin ORIGIN --url URL --user USERNAME --user-selector CSS --password-selector CSS
                     --submit-selector SELECTOR --from SERVICE/ACCOUNT [--success-selector CSS] [--recipe NAME]
                     [--agent LABEL] (--isolated | --space ID --page LABEL)
+                    [--totp-from SERVICE/ACCOUNT --code-selector CSS [--code-submit-selector SELECTOR]]
                                               Log the browser into a site: sets the user field, types the
                                               stored password (never shown), submits. Asks first, unless you
                                               remembered that exact login for 15 minutes or 1 hour.
                                               Exit 0 with loggedIn true, or false with pending 2fa|captcha|
                                               unknown (the human finishes in the browser; --isolated keeps
                                               that page open and adds space and page); login_redirected
-                                              (exit 1) when the page leaves --origin
+                                              (exit 1) when the page leaves --origin.
+                                              --totp-from: Keychain item with the base32 secret of the site's
+                                              verification codes; zks makes the 6-digit code and types it into
+                                              --code-selector, with the same approval (code never shown);
+                                              without --code-submit-selector the page submits it by itself
   zks capture login --name NAME [--with NAME,NAME] [--policy FILE] [--agent LABEL] (--isolated | --space ID --page LABEL)
                                               Same, for a login declared in "logins" of the policy; the dialog
                                               also lists the ones of --with, so Remember... covers them all.

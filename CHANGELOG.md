@@ -7,6 +7,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+- **Verification code in `zks capture login`**: `--totp-from SERVICE/ACCOUNT --code-selector CSS [--code-submit-selector SELECTOR]`, or `totpFrom`, `codeSelector` and `codeSubmitSelector` in a login of the policy. After the password, zks makes the 6-digit code from the base32 secret in the Keychain and types it, with the same approval and without showing it to the agent. Before, each code took its own `zks run` dialog and the agent saw it. The dialog, the output (`codeFrom`) and the audit name the item; Remember... also covers it and asks again when it changes. A secret that is not base32 is `totp_invalid`. Logins without these options, and the ones already remembered, work as before.
+
 ## [3.7.0] - 2026-12-25
 
 ### Added
