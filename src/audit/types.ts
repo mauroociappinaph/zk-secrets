@@ -31,8 +31,8 @@ export interface AuditEntryInput {
   target: string;
   environment: string;
   variableName: string;
-  /** "rotate": a write made by `zks rotate`; "run": a value injected into a `zks run` command; "revoke": a database user dropped by `zks db-credential sweep`; "deploy": one `zks deploy`. */
-  action: "set" | "rotate" | "capture" | "run" | "import" | "restore" | "revoke" | "deploy";
+  /** "rotate": a write made by `zks rotate`; "run": a value injected into a `zks run` command; "revoke": a database user dropped by `zks db-credential sweep`; "deploy": one `zks deploy`; "protect" and "unprotect": a Keychain item converted by `zks vault`, with the origin of its last capture when it had not changed since. */
+  action: "set" | "rotate" | "capture" | "run" | "import" | "restore" | "revoke" | "deploy" | "protect" | "unprotect";
   sensitive: boolean;
   sourceKind: SourceKind | CaptureSourceKind;
   result: AuditResult;
@@ -110,9 +110,15 @@ export interface AuditStore {
    * item "<service>/<account>"; "" when it was read without --origin, null when there is none.
    */
   lastCaptureOrigin(target: string): string | null;
-  /** Origin and time of the last applied capture-read/capture-generate of target. */
-  /** itemModified: the Keychain item's modification time recorded at capture (ISO), or "". */
+  /**
+   * Origin and time of the last applied capture-read/capture-generate of target, or of the `zks vault` conversion that carried it forward.
+   * itemModified: the Keychain item's modification time recorded then, as Vault.stamp() writes it, or "".
+   */
   lastCapture(target: string): { origin: string; ts: string; itemModified: string } | null;
+  /** The latest applied record that stored or converted a Keychain item (a fill or a login only uses it); null when there is none. */
+  lastStored(target: string): { action: string; providerVersion: string } | null;
+  /** Every Keychain item "<service>/<account>" an applied capture or `zks vault` conversion used, sorted. */
+  keychainItems(): string[];
   /** Per (provider, target, variable) of project: its latest applied set/rotate record (never run or capture). */
   writtenDestinations(project: string): WrittenDestination[];
   pendingMirror(limit: number): AuditRecord[];

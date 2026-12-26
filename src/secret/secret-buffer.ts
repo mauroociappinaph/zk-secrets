@@ -38,6 +38,12 @@ export class SecretBuffer {
     return this.#bytes.toString("utf8");
   }
 
+  /** The raw bytes, for a caller that encrypts or stores them; it must zero the copy. */
+  copyBytes(): Buffer {
+    if (this.#disposed) throw new Error("secret already disposed");
+    return Buffer.from(this.#bytes);
+  }
+
   /**
    * True when `bytes` holds exactly these raw bytes (no string round trip, so non-UTF-8 bytes
    * compare as they are). Constant time for equal lengths; `bytes` is not modified or kept.

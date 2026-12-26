@@ -23,10 +23,12 @@ test("v2 S1: an app under /usr/local/libexec/zks is a system install with a root
   assert.deepEqual(installLayout("/usr/local/libexec/zks/0.2.0", "/Users/u"), {
     mode: "system",
     integrityFile: "/usr/local/libexec/zks/integrity.json",
+    launcher: "/usr/local/libexec/zks/bin/zks",
   });
   assert.deepEqual(installLayout("/Users/u/.local/libexec/zks/0.2.0", "/Users/u"), {
     mode: "user",
     integrityFile: "/Users/u/.config/zks/integrity.json",
+    launcher: "/Users/u/.local/bin/zks",
   });
   // A look-alike prefix is not the system install.
   assert.equal(installLayout("/usr/local/libexec/zks-evil/0.2.0", "/Users/u").mode, "user");
