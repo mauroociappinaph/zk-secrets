@@ -8,7 +8,7 @@ import type { VaultHandoff } from "../vault/handoff.ts";
 
 const MCP_VERSION = "2024-11-05";
 const SERVER_NAME = "zks";
-const SERVER_VERSION = "3.8.0";
+const SERVER_VERSION = "3.9.0";
 
 interface JsonRpcRequest {
   jsonrpc: "2.0";

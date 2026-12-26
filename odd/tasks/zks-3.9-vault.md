@@ -28,11 +28,11 @@ S15 Without swiftc or codesign, or on Linux, install keeps the sh launcher: `vau
 S16 Docs say what it does not stop: a program that rewrites the installed files in the instant between the check and the start (the `--system` install closes it), the values a human approves to send to a program or page, deleting items, and someone with the login password.
 
 ## Tasks
-- [ ] T1 S2, S4-S10, S13, S14: src/vault, Keychain, commands, dialogs, audit, tests, help.
-- [ ] T2 S12: one-use socket for the browser script, tests.
-- [ ] T3 S3, S6, S11, S15: Swift launcher, install.sh, tests on macOS only.
-- [ ] T4 S16, README, SECURITY, architecture, skill, CHANGELOG.
-- [ ] T5 release; install only after the running publisher (zks 3.6.2 process) ends; protect items after that.
+- [x] T1 S2, S4-S10, S13, S14: src/vault, Keychain, commands, dialogs, audit, tests, help.
+- [x] T2 S12: one-use socket for the browser script, tests.
+- [x] T3 S3, S6, S11, S15: Swift launcher, install.sh, tests on macOS only.
+- [x] T4 S16, README, SECURITY, architecture, skill, CHANGELOG.
+- [x] T5 release; install only after the running publisher (zks 3.6.2 process) ends; protect items after that.
 Risk of all: items 1 (stored values), 2 (security), 5 (installer).
 
 ## Log
@@ -42,3 +42,4 @@ L3 Independent verification: F1 every write and conversion holds `vault.lock`, a
 L4 Review G1-G11. G1 replaces S3 and S4 as built: the launcher starts a helper and becomes the signed node, which runs a loader compiled into the launcher; the helper reads the app once, compares those bytes with the digest, and sends them with the key through a pipe only after the process it serves runs that node (code signature seen by the system). The loader runs the app from memory. The helper serves only the launcher that made it: besides the code of its parent it checks that the parent had the same process version when it made the helper, because a program can start the helper and then become the launcher. G2 a plain value left in an item recorded as protected is protected again by the next write. G4 new state `broken`.
 L5 H1: a program in the place of the app's node could run the genuine node afterwards, with its own code and the inherited pipe, and got the key. Now macOS itself enforces which node may run: the launcher becomes it with POSIX_SPAWN_SETEXEC and a launch constraint on its code hash, and the helper accepts only that as the first program. build.sh proves at install that a wrong hash is refused, or install.sh falls back to the shell launcher. Before macOS 14.4 zks runs without the key and says why.
 L6 Independent attack testing of the launcher was not completed (the verifier stopped). Evidence: native review of the launcher slice, permanent tests of the two leaks found, reading by the owner's agent. Adoption is gradual: own items of zks first.
+L7 `vault unlock` after an upgrade was tried by the owner with a test keychain: one macOS prompt, "Always Allow", and later commands did not ask.
