@@ -250,3 +250,29 @@ test("the README quotes the policy example of named logins", async () => {
   const t = setup(JSON.parse(block!).logins);
   assert.equal((await t.go(["validate"])).exitCode, 0);
 });
+
+test("S1: when one login of --with cannot be remembered the dialog only approves the one that starts", async () => {
+  const t = setup();
+  const modifiedAt = t.h.deps.keychain.modifiedAt;
+  t.h.deps.keychain.modifiedAt = async (service, account) => (account === "doctor" ? null : modifiedAt(service, account));
+  const res = await t.go(named("patient", "--with", "doctor"), "once");
+  assert.deepEqual([res.exitCode, res.dialogs[0]!.kind, res.dialogs[0]!.lines.at(-1), t.h.trust], [0, "approve", "zks asks every time.", null]);
+});
+
+test("S1: an approved login that cannot be saved still runs, says trustError and is not remembered", async () => {
+  const t = setup();
+  t.h.deps.lockTrust = () => {
+    throw new Error("busy");
+  };
+  const res = await t.go([...byFlags(), ...BROWSER], "1h");
+  assert.deepEqual([res.exitCode, res.started, res.body.trustError, res.body.trustedUntil, t.h.trust], [0, 1, "could not remember the login; this one was still approved", undefined, null]);
+});
+
+test("S1: where no human can be asked a remembered login does not run", async () => {
+  const t = setup();
+  await t.go([...byFlags(), ...BROWSER], "1h");
+  const human = fakeHuman({ approve: false });
+  t.h.deps.human = { ...human.human, unattended: true };
+  assert.equal((await run([...byFlags(), ...BROWSER], t.h.deps)).exitCode, 3);
+  assert.equal(t.logins(), 1);
+});
