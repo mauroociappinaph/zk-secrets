@@ -138,6 +138,8 @@ export interface LoginIdentity {
   /** SERVICE/ACCOUNT of the password, and when that Keychain item last changed (ISO). */
   item: string;
   itemModified: string;
+  /** The same of the secret of the verification code, and its selectors; absent without one, so older keys still match. */
+  code?: { item: string; itemModified: string; selector: string; submitSelector: string | null };
   /** The separate browser profile, or null for a window of the agent's browser. */
   profile: string | null;
 }
@@ -153,7 +155,7 @@ export function loginOfTrustKey(key: string): string | null {
 
 export function describeTrustKey(key: string): string {
   const login = loginOfTrustKey(key);
-  if (login !== null) return `${login}, exact page, user, form and password`;
+  if (login !== null) return `${login}, exact page, user, form and secrets`;
   const command = commandOfTrustKey(key);
   if (command !== null) {
     return COMMAND_KEY.exec(key)?.[1] === undefined
