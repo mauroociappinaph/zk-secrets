@@ -93,6 +93,8 @@ export interface LoginDialogInput {
   url: string;
   user: string;
   item: string;
+  /** Keychain item that makes the verification code, when the login has one. */
+  codeItem?: string;
   from: string;
   changed: boolean;
   /** Isolated browser profile id, or the browser window the page lives in. */
@@ -100,7 +102,7 @@ export interface LoginDialogInput {
   /** False when the login always asks (Deny / Approve only): zks cannot tell whether a password changed. */
   rememberable: boolean;
   /** The logins "Remember..." covers besides this one; they do not start now. */
-  others: Array<{ name: string; url: string; user: string; item: string; from: string; changed: boolean }>;
+  others: Array<{ name: string; url: string; user: string; item: string; codeItem?: string; from: string; changed: boolean }>;
 }
 
 export type ConfigChange =
@@ -606,11 +608,12 @@ const EN: Messages = {
         `User name: ${i.user}`,
         `Password: the one saved in the Keychain as ${i.item}. zks types it into the password box and submits the form.`,
         i.changed ? `It was saved from ${placeOf("en", i.from)}, but it was changed after that.` : `It was saved from ${placeOf("en", i.from)}.`,
+        ...(i.codeItem === undefined ? [] : [`Verification code: zks makes it from the secret saved in the Keychain as ${i.codeItem} and types it.`]),
         `Browser: ${browser}. The login stays open there afterwards.`,
         ...(i.rememberable && i.others.length > 0
           ? [
               `"${EN.buttons.remember}" also covers these logins, which do not start now:`,
-              ...i.others.map((o) => `- ${o.name}: user name ${o.user}, page ${o.url}, password saved as ${o.item} (from ${placeOf("en", o.from)}${o.changed ? ", but changed after that" : ""})`),
+              ...i.others.map((o) => `- ${o.name}: user name ${o.user}, page ${o.url}, password saved as ${o.item} (from ${placeOf("en", o.from)}${o.changed ? ", but changed after that" : ""})${o.codeItem === undefined ? "" : `, verification code from ${o.codeItem}`}`),
             ]
           : []),
         i.rememberable
@@ -817,11 +820,12 @@ const ES: Messages = {
         `Usuario: ${i.user}`,
         `Contraseña: la guardada en el Llavero como ${i.item}. zks la escribe en el campo de contraseña y envía el formulario.`,
         i.changed ? `Se guardó desde ${placeOf("es", i.from)}, pero se modificó después.` : `Se guardó desde ${placeOf("es", i.from)}.`,
+        ...(i.codeItem === undefined ? [] : [`Código de verificación: zks lo genera con el secreto guardado en el Llavero como ${i.codeItem} y lo escribe.`]),
         `Navegador: ${browser}. La sesión queda abierta ahí después.`,
         ...(i.rememberable && i.others.length > 0
           ? [
               `"${ES.buttons.remember}" también cubre estos inicios de sesión, que no empiezan ahora:`,
-              ...i.others.map((o) => `- ${o.name}: usuario ${o.user}, página ${o.url}, contraseña guardada como ${o.item} (desde ${placeOf("es", o.from)}${o.changed ? ", pero se modificó después" : ""})`),
+              ...i.others.map((o) => `- ${o.name}: usuario ${o.user}, página ${o.url}, contraseña guardada como ${o.item} (desde ${placeOf("es", o.from)}${o.changed ? ", pero se modificó después" : ""})${o.codeItem === undefined ? "" : `, código de verificación de ${o.codeItem}`}`),
             ]
           : []),
         i.rememberable

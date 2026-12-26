@@ -11,6 +11,8 @@ import {
 // Longer than every wait inside the script (click, selector, value poll, Keychain, login settle),
 // so the script's own cleanup (about:blank after a reveal) runs before zks gives up on it.
 export const CAPTURE_TIMEOUT_MS = 120_000;
+/** A verification code adds a Keychain read, a wait for the next period, a click and another settle. */
+export const captureTimeout = (spec: Pick<CaptureScriptSpec, "login">): number => CAPTURE_TIMEOUT_MS + (spec.login?.code ? 60_000 : 0);
 
 /**
  * Pipes zks's own script to `ego-browser nodejs` (absolute path, no shell, fixed env) and returns
@@ -20,7 +22,7 @@ export const CAPTURE_TIMEOUT_MS = 120_000;
 async function runScript(exec: Exec, egoBrowser: string, spec: CaptureScriptSpec): Promise<string | null> {
   let res;
   try {
-    res = await exec(egoBrowser, ["nodejs"], { input: buildCaptureScript(spec), timeoutMs: CAPTURE_TIMEOUT_MS });
+    res = await exec(egoBrowser, ["nodejs"], { input: buildCaptureScript(spec), timeoutMs: captureTimeout(spec) });
   } catch {
     return null;
   }

@@ -10,7 +10,7 @@ import { isUtf8 } from "node:buffer";
 import { UNKNOWN_PLACE, resolveMessages } from "../gate/messages.ts";
 import { LOGIN_RECIPES, loginRecipe } from "../capture/recipes.ts";
 import { runCapture, runLogin } from "../capture/run.ts";
-import { CAPTURE_WAIT_MS, ISOLATED_PAGE, type CaptureErrorCode, type CaptureOutcome, type LoginPending } from "../capture/script.ts";
+import { CAPTURE_WAIT_MS, ISOLATED_PAGE, type CaptureErrorCode, type CaptureOutcome, type LoginPending, type LoginScriptSpec } from "../capture/script.ts";
 import type { FileInfo } from "../platform/files.ts";
 import { ZKS_KEYCHAIN_SERVICE } from "../platform/keychain.ts";
 import { REMEMBER_CHOICES, isTrustActive, loadTrust, loginTrustKey, rememberTrust } from "../policy/trust.ts";
@@ -113,6 +113,7 @@ export const CAPTURE_ERRORS: Record<CaptureFailure, string> = {
   isolated_profile_not_isolated: "the configured capture-profile is the default ego-browser profile; pick a separate profile",
   login_required: "the isolated page did not stay on --origin; log in to the site once in the capture profile; nothing was read or filled",
   login_redirected: "the page left --origin during the login",
+  totp_invalid: "the secret of --totp-from is not base32 text; no code was typed",
   restore_failed: "the previous value of the Keychain item could not be written back",
 };
 
@@ -150,6 +151,8 @@ export interface LoginRequest {
   successSelector: string | null;
   service: string;
   account: string;
+  /** The verification code, when the login has one. */
+  code: LoginScriptSpec["code"];
   agent: string | undefined;
 }
 
@@ -228,7 +231,7 @@ export const FILE_USAGE = "usage: zks capture file --store SERVICE/ACCOUNT PATH"
 export const LOGIN_USAGE =
   "usage: zks capture login --origin ORIGIN --url URL --user USERNAME --user-selector CSS --password-selector CSS " +
   "--submit-selector SELECTOR --from SERVICE/ACCOUNT [--success-selector CSS] [--recipe NAME] [--agent LABEL] " +
-  "(--isolated | --space ID --page LABEL)";
+  "(--isolated | --space ID --page LABEL) [--totp-from SERVICE/ACCOUNT --code-selector CSS [--code-submit-selector SELECTOR]]";
 /** The flag each field of a policy login stands for. */
 const LOGIN_FLAGS: Record<keyof LoginConfig, string> = {
   recipe: "--recipe",
@@ -240,6 +243,9 @@ const LOGIN_FLAGS: Record<keyof LoginConfig, string> = {
   submitSelector: "--submit-selector",
   successSelector: "--success-selector",
   from: "--from",
+  totpFrom: "--totp-from",
+  codeSelector: "--code-selector",
+  codeSubmitSelector: "--code-submit-selector",
 };
 /** A login name or e-mail: printable ASCII, no leading or trailing space. Not a secret, but never echoed. */
 export const LOGIN_USER = /^[\x21-\x7E](?:[\x20-\x7E]{0,252}[\x21-\x7E])?$/;
@@ -858,6 +864,9 @@ export function parseLogin(flags: Map<string, string>): LoginRequest {
   const submitSelector = flags.get("--submit-selector") ?? recipe?.submitSelector;
   const successSelector = flags.get("--success-selector") ?? recipe?.successSelector ?? null;
   const from = flags.get("--from");
+  const totpFrom = flags.get("--totp-from");
+  const codeSelector = flags.get("--code-selector");
+  const codeSubmitSelector = flags.get("--code-submit-selector") ?? null;
   const isolated = flags.has("--isolated");
   const space = flags.get("--space");
   const page = flags.get("--page");
@@ -888,17 +897,31 @@ export function parseLogin(flags: Map<string, string>): LoginRequest {
     ["--password-selector", passwordSelector],
     ["--submit-selector", submitSelector],
     ["--success-selector", successSelector],
+    ["--code-selector", codeSelector ?? null],
+    ["--code-submit-selector", codeSubmitSelector],
   ];
   for (const [flag, value] of selectors) {
     if (value !== null && !CAPTURE_SELECTOR.test(value)) throw new UsageError(`${flag} must be 1-300 printable ASCII characters`);
   }
-  let service: string, account: string;
-  try {
-    ({ service, account } = keychainRef(from, "--from"));
-  } catch (error) {
-    throw new UsageError(error instanceof Error ? error.message : String(error));
+  const itemOf = (value: string, flag: string) => {
+    let ref: { service: string; account: string };
+    try {
+      ref = keychainRef(value, flag);
+    } catch (error) {
+      throw new UsageError(error instanceof Error ? error.message : String(error));
+    }
+    if (ref.service.toLowerCase() === ZKS_KEYCHAIN_SERVICE) throw new UsageError("capture login cannot use the Keychain service zks");
+    return ref;
+  };
+  const { service, account } = itemOf(from, "--from");
+  if (codeSubmitSelector !== null && (totpFrom === undefined || codeSelector === undefined)) {
+    throw new UsageError("--code-submit-selector needs --totp-from and --code-selector");
   }
-  if (service.toLowerCase() === ZKS_KEYCHAIN_SERVICE) throw new UsageError("capture login cannot use the Keychain service zks");
+  if ((totpFrom === undefined) !== (codeSelector === undefined)) throw new UsageError("--totp-from and --code-selector go together");
+  const code =
+    totpFrom === undefined || codeSelector === undefined
+      ? undefined
+      : { ...itemOf(totpFrom, "--totp-from"), selector: codeSelector, submitSelector: codeSubmitSelector };
   return {
     space: isolated ? null : Number(space),
     page: isolated ? null : (page as string),
@@ -912,6 +935,7 @@ export function parseLogin(flags: Map<string, string>): LoginRequest {
     successSelector,
     service,
     account,
+    code,
     agent: flags.get("--agent"),
   };
 }
@@ -957,9 +981,15 @@ function requestedLogins(
   return { req: request(name), others: names.map((other) => ({ name: other, req: request(other) })) };
 }
 
+/** SERVICE/ACCOUNT of the secret that makes the verification code; undefined for a login without one. */
+const codeItemOf = ({ code }: LoginRequest): string | undefined => (code === undefined ? undefined : `${code.service}/${code.account}`);
+
+const hasItems = async (deps: Deps, req: LoginRequest): Promise<boolean> =>
+  (await deps.keychain.has(req.service, req.account)) && (req.code === undefined || (await deps.keychain.has(req.code.service, req.code.account)));
+
 /**
- * What the dialog says about the password of a login, from metadata only, and the key that remembers the login:
- * null when the Keychain does not say when the item changed, because another password could not be told apart.
+ * What the dialog says about the secrets of a login, from metadata only, and the key that remembers the login:
+ * null when the Keychain does not say when an item changed, because another secret could not be told apart.
  */
 async function loginFacts(deps: Deps, audit: AuditStore, req: LoginRequest, profile: string | null) {
   const item = `${req.service}/${req.account}`;
@@ -967,25 +997,41 @@ async function loginFacts(deps: Deps, audit: AuditStore, req: LoginRequest, prof
   const modified = await deps.keychain.modifiedAt(req.service, req.account);
   const { origin, url, user, userSelector, passwordSelector, submitSelector, successSelector } = req;
   const identity = { origin, url, user, userSelector, passwordSelector, submitSelector, successSelector, item, profile };
+  const codeItem = codeItemOf(req);
+  const codeModified = req.code === undefined ? undefined : await deps.keychain.modifiedAt(req.code.service, req.code.account);
+  const code =
+    req.code === undefined || codeItem === undefined || !codeModified
+      ? {}
+      : { code: { item: codeItem, itemModified: codeModified.toISOString(), selector: req.code.selector, submitSelector: req.code.submitSelector } };
   return {
     item,
+    codeItem,
     from: recorded?.origin || UNKNOWN_PLACE,
     changed: recorded !== null && (recorded.itemModified === "" || modified === null || modified.toISOString() !== recorded.itemModified),
-    trustKey: modified === null ? null : loginTrustKey({ ...identity, itemModified: modified.toISOString() }),
+    trustKey: modified === null || codeModified === null ? null : loginTrustKey({ ...identity, itemModified: modified.toISOString(), ...code }),
   };
 }
 
 /**
  * Logs an ego-browser session into a site with a stored password: zks's own script sets the
- * username, reads the Keychain item and types it into the password field inside ego, submits and
- * reports booleans only. A login asks first unless that exact login is remembered (15 minutes or
- * 1 hour); the audit holds the origin and the item. `logins` are the policy's, for --name and --with.
+ * username, reads the Keychain item and types it into the password field inside ego, submits, does
+ * the same with the verification code when the login has one, and reports booleans only. A login
+ * asks first unless that exact login is remembered (15 minutes or 1 hour); the audit holds the origin and the item. `logins` are the policy's, for --name and --with.
  */
 export async function captureLogin(deps: Deps, flags: Map<string, string>, logins: Record<string, LoginConfig> = {}): Promise<RunOutput> {
   const { req, others } = requestedLogins(flags, logins);
   const name = flags.get("--name");
   const item = `${req.service}/${req.account}`;
-  const base = { command: "capture", mode: "login", ...(name === undefined ? {} : { name }), origin: req.origin, from: item, ...(req.isolated ? { isolated: true } : {}) };
+  const codeFrom = codeItemOf(req);
+  const base = {
+    command: "capture",
+    mode: "login",
+    ...(name === undefined ? {} : { name }),
+    origin: req.origin,
+    from: item,
+    ...(codeFrom === undefined ? {} : { codeFrom }),
+    ...(req.isolated ? { isolated: true } : {}),
+  };
   const audit = deps.openAudit();
   try {
     let approval: ApprovalMode | undefined;
@@ -1004,7 +1050,7 @@ export async function captureLogin(deps: Deps, flags: Map<string, string>, login
         project: req.service,
         provider: "capture",
         target: req.origin,
-        environment: "",
+        environment: codeFrom === undefined ? "" : `code:${codeFrom}`,
         variableName: item,
         action: "capture",
         sensitive: true,
@@ -1046,10 +1092,10 @@ export async function captureLogin(deps: Deps, flags: Map<string, string>, login
     if (!egoBrowser) return await finish("failed", { code: "browser_failed" });
     const profileId = req.isolated ? captureProfile(await deps.readConfig()) : null;
     if (req.isolated && profileId === null) return await finish("failed", { code: "isolated_profile_unset" });
-    if (!(await deps.keychain.has(req.service, req.account))) return await finish("failed", { code: "not_found" });
+    if (!(await hasItems(deps, req))) return await finish("failed", { code: "not_found" });
 
     for (const other of others) {
-      if (await deps.keychain.has(other.req.service, other.req.account)) continue;
+      if (await hasItems(deps, other.req)) continue;
       return await finish("failed", { code: "not_found", message: `the Keychain item of login "${other.name}" was not found` });
     }
 
@@ -1070,6 +1116,7 @@ export async function captureLogin(deps: Deps, flags: Map<string, string>, login
         url: req.url,
         user: req.user,
         item,
+        codeItem: codeFrom,
         from,
         changed,
         browser: req.isolated ? { isolated: true, profile: profileId ?? "" } : { isolated: false, space: String(req.space), page: String(req.page) },
@@ -1109,7 +1156,7 @@ export async function captureLogin(deps: Deps, flags: Map<string, string>, login
       account: req.account,
       waitMs: CAPTURE_WAIT_MS,
       ...(profileId !== null && spaceName !== null ? { isolated: { profileId, url: req.url, name: spaceName } } : {}),
-      login: { url: req.url, user: req.user, userSelector: req.userSelector, submitSelector: req.submitSelector, successSelector: req.successSelector },
+      login: { url: req.url, user: req.user, userSelector: req.userSelector, submitSelector: req.submitSelector, successSelector: req.successSelector, code: req.code },
     });
     if (outcome.ok) {
       // A pending isolated login left its page open in the capture profile: name it for the human.

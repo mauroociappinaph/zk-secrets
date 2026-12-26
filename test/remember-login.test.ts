@@ -238,7 +238,7 @@ test("S1: trust list names a remembered login without its user, and trust remove
   await t.go(named("patient"), "1h");
   const listed = await t.go(["trust", "list"]);
   const [entry] = listed.body.destinations;
-  assert.equal(entry.description, `login at ${ORIGIN} with app/patient, exact page, user, form and password`);
+  assert.equal(entry.description, `login at ${ORIGIN} with app/patient, exact page, user, form and secrets`);
   assert.deepEqual([entry.values, entry.expired, JSON.stringify(listed.body).includes("patient@example.com")], [undefined, false, false]);
   assert.equal((await t.go(["trust", "remove", entry.key])).exitCode, 0);
   assert.equal((await t.go(named("patient"))).dialogs.length, 1);
