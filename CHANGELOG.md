@@ -7,6 +7,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [3.7.0] - 2026-12-25
+
+### Added
+- **"Remember..." for `zks capture login`**: 15 minutes or 1 hour, never always. It covers one exact login: website, page, user name, selectors, Keychain item, the password in it and the browser profile; any change asks again. The output says `approval: "trusted"` or `trustedUntil`, and `zks trust list` and `zks trust remove` show and end it.
+- **Logins by name**: `"logins"` in `zks.policy.json` and `zks capture login --name NAME [--with NAME,NAME]`. One dialog lists every account and Remember... covers them all, so going back and forth between two test users takes one approval instead of one per login. Approving only this time covers just the login being started.
+
+### Changed
+- The login dialog has three buttons: Deny, Approve this time and Remember.... Before it had Deny and Approve. It still asks every time when zks cannot tell whether the password changed.
+
 ## [3.6.2] - 2026-12-22
 
 ### Changed

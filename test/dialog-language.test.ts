@@ -253,7 +253,7 @@ test("an item with no recorded capture is shown as an unknown place, in both lan
   assert.equal(UNKNOWN_PLACE, "unknown");
   for (const [lang, text] of [["en", "an unknown place"], ["es", "un lugar desconocido"]] as const) {
     const fill = messagesFor(lang).fillStored({ store: "a/b", origin: "https://x.example", from: UNKNOWN_PLACE, changed: false });
-    const login = messagesFor(lang).login({ origin: "https://x.example", url: "https://x.example/l", user: "u", item: "a/b", from: UNKNOWN_PLACE, changed: true, browser: { isolated: false, space: "4", page: "p1" } });
+    const login = messagesFor(lang).login({ origin: "https://x.example", url: "https://x.example/l", user: "u", item: "a/b", from: UNKNOWN_PLACE, changed: true, browser: { isolated: false, space: "4", page: "p1" }, rememberable: false, others: [] });
     assert.ok(fill.lines.join("\n").includes(text) && login.lines.join("\n").includes(text), lang);
   }
 });

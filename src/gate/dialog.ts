@@ -4,7 +4,7 @@ import { MAX_DIALOG_LINES } from "../core/limits.ts";
 import { REMEMBER_CHOICES, type RememberKind, type TrustDuration } from "../policy/trust.ts";
 import { messagesFor, type Buttons, resolveLang, type LangSource } from "./messages.ts";
 
-/** Answer of the apply or run dialog: "always" or a duration also trusts the new places, or the command, for later. */
+/** Answer of the apply, run or login dialog: "always" or a duration also trusts the new places, the command or the logins, for later. */
 export type TrustDecision = "deny" | "once" | "always" | TrustDuration;
 
 /** Human channel the agent cannot read: native macOS dialogs driven through osascript stdin. */

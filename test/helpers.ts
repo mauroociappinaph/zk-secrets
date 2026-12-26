@@ -15,7 +15,7 @@ import type { Keychain } from "../src/platform/keychain.ts";
 import type { ToolPaths } from "../src/platform/tools.ts";
 import { zksPaths } from "../src/platform/paths.ts";
 import { lockTrustFile } from "../src/policy/trust-file.ts";
-import type { TrustFile } from "../src/policy/trust.ts";
+import type { RememberKind, TrustFile } from "../src/policy/trust.ts";
 import type { Deps, ZksConfig } from "../src/run.ts";
 import { TokenBucketRateLimiter } from "../src/rate-limit/rate-limiter.ts";
 import { SecretBuffer } from "../src/secret/secret-buffer.ts";
@@ -156,7 +156,7 @@ export function fakeHuman(options: { approve?: boolean; prompt?: string | null; 
   const approvals: string[][] = [];
   const prompts: string[] = [];
   /** Every dialog in order: its kind, title and text (prompts hold their message in `lines`). */
-  const dialogs: Array<{ kind: "approve" | "approveWithTrust" | "promptSecret"; title: string; lines: string[]; remember?: "places" | "command" }> = [];
+  const dialogs: Array<{ kind: "approve" | "approveWithTrust" | "promptSecret"; title: string; lines: string[]; remember?: RememberKind }> = [];
   const human: HumanChannel = {
     async approve(title, lines) {
       approvals.push(lines);
