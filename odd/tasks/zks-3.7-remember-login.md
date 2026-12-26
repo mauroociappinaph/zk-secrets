@@ -10,9 +10,10 @@ S5 Existing `capture login` flags, output and refusals stay as they are.
 
 ## Tasks
 - [x] T1 S1-S5, tests, docs. Risk: item 2.
-- [ ] T2 release 3.7.0 to main, sync develop, install.
+- [x] T2 release 3.7.0 to main, sync develop, install.
 
 ## Log
 L1 user: "Como podemos mejorar la herramienta para que sea mas sencillo hacer esto : Dale, arranco las tres a la vez. Mauro: te va a aparecer un cartel de zks, y van a ser unos cuatro en total, porque tengo que pasar del paciente al profesional y volver. ??"
 L2 user, on the proposal (1 remember, 2 one dialog for several accounts, 3 one session per account): "Si y subilo a su propio repo con su release nueava y todo en main. Hace 1 y 2"
 L3 Not done on purpose: one browser session per account (proposal 3). Logins of the same site in the same profile still replace each other's session.
+L4 Evidence for T1: commits b586020 and 122d93f, 920 tests pass; independent verification S1-S5 met; native review approved (risk, reliability). Not verified: the real dialog and a real website login.
