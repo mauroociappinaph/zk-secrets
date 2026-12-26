@@ -298,9 +298,13 @@ export function createVault(raw: Keychain, handoff: VaultHandoff, services: Part
       }
       const ready = await holds();
       if (ready !== "old") throw ready === "unreadable" ? kept : changed();
+      let tooLong = false;
       const stored = await raw.set(service, account, next, { sealed: !wasSealed }).then(
         () => true,
-        () => false,
+        (error: unknown) => {
+          tooLong = error instanceof Error && error.message.endsWith("the value is too long");
+          return false;
+        },
       );
       if (stored && (await holds()) === "written") return "changed";
       let now = await holds();
@@ -308,6 +312,7 @@ export function createVault(raw: Keychain, handoff: VaultHandoff, services: Part
         await raw.set(service, account, before, { sealed: wasSealed }).catch(() => undefined);
         now = await holds();
       }
+      if (now === "old" && tooLong) throw new VaultError("keychain_failed", `the value of ${name} is too long for a plain item, so it stays protected`);
       if (now === "old") throw kept;
       if (now === "other") throw changed();
       throw new VaultError("restore_failed", `${name} could not be converted and its previous value could not be written back`);

@@ -548,6 +548,22 @@ test("S2: security gets the encrypted text as an argument and never a plain valu
   assert.equal(exec.calls.length, 2);
 });
 
+test("S8: a value too long for a plain item stays protected, and the error says why", async () => {
+  const fake = fakeKeychain();
+  const raw: Keychain = {
+    ...fake.keychain,
+    async set(service, account, value, options) {
+      if (!options?.sealed) throw new Error(`keychain write failed for ${service}/${account}: the value is too long`);
+      return fake.keychain.set(service, account, value, options);
+    },
+  };
+  const vault = createVault(raw, on());
+  await vault.keychain.set("app", "item", SecretBuffer.fromString(CANARY));
+  const before = fake.store.get("app/item");
+  await assert.rejects(vault.convert("app", "item", "plain"), /too long for a plain item, so it stays protected/);
+  assert.equal(fake.store.get("app/item"), before);
+});
+
 test("S14: with the vault never turned on, items, outputs and audit are the ones of 3.8.0", async () => {
   for (const state of ["off", "unsupported"] as const) {
     const h = harness({ vault: { state, key: null }, exec: ego() });

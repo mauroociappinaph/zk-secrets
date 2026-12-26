@@ -96,7 +96,8 @@ function exchange(at, frame) {
   return new Promise((resolve) => {
     const parts = [];
     const socket = connect(at.path);
-    socket.setTimeout(15000, () => socket.destroy());
+    // zks may have to wait for its lock and for the Keychain before it answers.
+    socket.setTimeout(60000, () => socket.destroy());
     socket.on("connect", () => socket.write(Buffer.concat([Buffer.from(at.token), frame])));
     socket.on("data", (part) => parts.push(part));
     socket.on("error", () => resolve(null));

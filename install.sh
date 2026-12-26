@@ -151,7 +151,10 @@ finish() {
 }
 # Nothing to put back until the old app is set aside (see previous:begin).
 put_back() { :; }
-trap finish EXIT INT TERM
+trap finish EXIT
+# A signal must end the script, not only clean up and go on.
+trap 'exit 130' INT
+trap 'exit 143' TERM
 # The build runs as the user, so under sudo its scratch is the user's own; root keeps $TMP_DIR.
 if [ "$(id -u)" = 0 ]; then BUILD_TMP="$(as_user mktemp -d)"; else BUILD_TMP="$TMP_DIR"; fi
 
@@ -173,21 +176,24 @@ remove_app() {
     rm -rf "$1"
   fi
 }
-REPLACING=1
+PREVIOUS="$LIBEXEC/.previous-${DEST##*/}"
+REPLACING=0
 put_back() {
   [ "$REPLACING" = 1 ] || return 0
   REPLACING=0
   remove_app "$DEST"
   if [ -e "$PREVIOUS" ]; then mv "$PREVIOUS" "$DEST"; fi
 }
+# Left by an install that was cut while it deleted an app nobody used any more.
+for cut in "$LIBEXEC"/.old-*; do remove_app "$cut"; done
 for cut in "$LIBEXEC"/.previous-*; do
   if [ -e "$cut" ]; then
     remove_app "$LIBEXEC/${cut##*/.previous-}"
     mv "$cut" "$LIBEXEC/${cut##*/.previous-}"
   fi
 done
-PREVIOUS="$LIBEXEC/.previous-${DEST##*/}"
 if [ -e "$DEST" ]; then mv "$DEST" "$PREVIOUS"; fi
+REPLACING=1
 # The protected launcher is never replaced by the shell one: its protected items would not open any more.
 PROTECTED=0
 for installed in "$LAUNCHER" "$USER_LAUNCHER"; do
@@ -308,7 +314,8 @@ if [ "$MODE" = system ]; then chown root:wheel "$NEW_LAUNCHER"; fi
 mv -f "$NEW_LAUNCHER" "$LAUNCHER"
 # From here on the new app is the one in use.
 REPLACING=0
-remove_app "$PREVIOUS"
+if [ -e "$PREVIOUS" ]; then mv "$PREVIOUS" "$LIBEXEC/.old-${DEST##*/}"; fi
+remove_app "$LIBEXEC/.old-${DEST##*/}"
 if [ "$MODE" = system ]; then
   (umask 022 && printf '%s\n' "$BIN_DIR" >/etc/paths.d/zks)
   chown root:wheel /etc/paths.d/zks

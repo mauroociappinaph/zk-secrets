@@ -520,6 +520,15 @@ test("J1: an install that was cut before it ended is put back by the next one", 
   assert.deepEqual([readdirSync(join(cut.dir, "lib")), readFileSync(join(cut.dir, "lib/9.9.9/sub/file"), "utf8")], [["9.9.9"], "old app"]);
 });
 
+test("J1: an app that was being deleted after the new launcher was in place never comes back", { skip: ON_MACOS }, () => {
+  const done = installStep({ build: WORKS, installed: "protected" });
+  mkdirSync(join(done.dir, "lib/.old-9.9.9/sub"), { recursive: true });
+  chmodSync(join(done.dir, "lib/.old-9.9.9"), 0o555);
+  const again = spawnSync("/bin/sh", ["-c", ["set -eu", `LIBEXEC="${done.dir}/lib"; DEST="$LIBEXEC/9.9.9"; LAUNCHER="${done.dir}/bin/zks"; USER_LAUNCHER="$LAUNCHER"`, part("previous"), "put_back"].join("\n")], { encoding: "utf8" });
+  assert.equal(again.status, 0, again.stderr);
+  assert.deepEqual([readdirSync(join(done.dir, "lib")), readdirSync(join(done.dir, "lib/9.9.9"))], [["9.9.9"], done.app]);
+});
+
 test("J4: the tool of Apple is always the one of the system", () => {
   assert.match(INSTALL, /^XCODE_SELECT=\/usr\/bin\/xcode-select$/m);
   assert.ok(!INSTALL.includes("${XCODE_SELECT:-"));
