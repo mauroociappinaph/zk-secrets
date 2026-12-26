@@ -7,6 +7,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [3.9.0] - 2026-12-26
+
 ### Added
 - **`zks vault`: Keychain items that other programs of your user cannot read.** `vault on` makes a key that macOS gives only to the zks launcher; `vault protect SERVICE/ACCOUNT...` or `--all [--except ...]` encrypts items with it, `vault unprotect` puts them back (always asks), `vault status` lists them and `vault unlock` is needed once after each upgrade. zks opens protected items by itself and shows no new prompt. It refuses while an older zks runs (`old_zks_running`), because that one would take encrypted text for a value. New errors: `vault_locked`, `vault_damaged`, `vault_key_missing`, `vault_busy`, `item_changed`. It is off until you turn it on.
 - `--plain` in `zks capture read`, `fill`, `clipboard` and `file`: with the vault on, leave a new item readable by a tool that uses the Keychain by itself. With the vault on, the output of a capture says `protected`.
