@@ -88,6 +88,8 @@ Agent                      ego-browser page              zks                    
 
 The agent never snapshots, screenshots or evaluates the page between the reveal and `about:blank`, nor after a fill, while a secret may be shown; zks does the reveal click itself. Once the click was attempted, zks sends the page to `about:blank` on every outcome, so on `not_found` after a reveal the agent reopens the token list without looking, deletes the orphan token by name and retries with another selector. One-time e-mail verification codes are not captured: the agent types them with normal ego actions.
 
+When the item is, or will be, protected by `zks vault`, the script does not call `security`: it sends the value to zks, or takes it from zks, over a one-use private socket, and zks reads or writes the Keychain itself (see [Vault](./architecture.md#vault)).
+
 ## Login sequence
 
 How the agent logs a browser into a website with a stored password (`zks capture login`). The username is a plain flag; the password stays in the Keychain item `--from`.

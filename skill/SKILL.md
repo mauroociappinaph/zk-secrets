@@ -79,7 +79,7 @@ cPanel (one token per cPanel account; the token screen was not verified on a liv
 
 ### Flow C — local-only tools (an app that reads the Keychain itself)
 
-Capture straight into the Keychain item the app expects. Example: a tool that reads `security find-generic-password -s mrm-indec -a indec -w` → register at the API site (Flow B), then `zks capture read --click "<generate>" --selector "<token>" --store mrm-indec/indec --origin https://api.indec.gob.ar`. No policy or apply is needed.
+Capture straight into the Keychain item the app expects. Example: a tool that reads `security find-generic-password -s mrm-indec -a indec -w` → register at the API site (Flow B), then `zks capture read --click "<generate>" --selector "<token>" --store mrm-indec/indec --origin https://api.indec.gob.ar`. No policy or apply is needed. If `zks vault status` says `on`, add `--plain`, or the tool gets only encrypted text.
 
 ### Hostinger (hPanel and a VPS)
 
@@ -93,6 +93,12 @@ Capture straight into the Keychain item the app expects. Example: a tool that re
 - `origin_mismatch`: the page is not where you expect (redirect, phishing, login wall). Snapshot it (no secret shown), fix the navigation, retry.
 - `not_password_field`: nothing was filled. Snapshot the page, pick a selector for the one `<input type="password">` in the main frame, retry. Never fill a password into another kind of field.
 - `browser_failed`: check the TaskSpace id and page label; do not open a new TaskSpace to recover.
+- `vault_locked`: zks has no key for the protected items; the message says why. After an upgrade it asks for `zks vault unlock`: tell the human to run `zks vault unlock`, type the login password and choose "Always Allow"; do not run it yourself and never answer that prompt. Then retry.
+- `vault_damaged`: the protected value does not open. If it is one item, capture it again; never try to read or repair it. If several stopped opening at once, another program touched the Keychain: store nothing new, tell the human and point to "Vault" in the README.
+- `vault_key_missing`: the vault was on and its key is gone, or zks was installed without the protected launcher. Nothing was stored. Tell the human; do not add `--plain` to get around it.
+- `old_zks_running` (`vault on`, `vault protect`): an older zks is still running. Tell the human its process ids; never stop it yourself.
+- `start_failed`: zks could not check its own files in time and ran nothing. Try once more; if it repeats, tell the human.
+- `install_modified`: a file of the installed zks changed. Tell the human; do not reinstall on your own.
 - Exit 3 on a replacement or a `fill --from`: the human denied replacing an existing item or filling it into that origin. Ask before retrying.
 
 ## Hard rules
@@ -100,6 +106,7 @@ Capture straight into the Keychain item the app expects. Example: a tool that re
 - Never see, ask for, print or store a secret value. Every `zks` output is metadata only; keep it that way.
 - Never snapshot, screenshot, `page.evaluate`, `page.fetch`, read or print a page while a secret may be shown (a new token, an API key) or after a `zks capture fill` (the password field holds it). Let `zks capture --click` perform the reveal, every time. One-time e-mail verification codes are the exception: type them yourself with normal ego actions.
 - Never print or read Keychain items (`security find-generic-password -w`, `security dump-keychain`). zks reads them itself.
+- `zks vault status` lists which items other programs can read. Run `zks vault on` or `zks vault protect` only when the human asks: a tool that reads a protected item by itself stops working, so ask which items to leave out with `--except`. `zks vault unprotect` always opens a dialog. Never touch the Keychain item `zks`/`vault-key`.
 - Call only `zks` for secret values. Do not call provider CLIs or APIs to read or write secrets.
 - Never pass `--value`, `--secret`, `--token` or `--password`. zks rejects them; do not look for a workaround.
 - Never read `.env*` files, `auth.json`, `op read`, `vercel env pull`, `aws ... --with-decryption`, `aws secretsmanager get-secret-value` or the secret views of provider dashboards.

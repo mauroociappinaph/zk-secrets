@@ -27,7 +27,7 @@ Free software under the [Apache License 2.0](#license): you may use, change and 
 - Nothing is written to a new destination until you click **Approve this time** or **Remember...** in a macOS dialog, written in plain words in the language of your Mac (see [What the approval dialogs say](#what-the-approval-dialogs-say)). The dialog lists every write with its real destination (Vercel project/team, AWS region/name/role/profile/encryption key, GitHub repo/environment, Railway ids, Supabase project, Netlify account/site/context, docker host and secret name, the absolute path of a Compose secret file, the absolute path of a dotenv file, the cPanel file path, server and account), marks what no remembered approval covers with `[NEW place]` or `[NEW value for this place]`, and is never truncated: at most 20 writes, 420 characters per line and 6000 in total per apply (`too_many_operations` / `dialog_too_long` otherwise). Denial, timeout or no GUI writes nothing and is audited as `denied`. See [Trusted destinations](#trusted-destinations).
 - zks ignores the caller's environment: the launcher runs node through `env -i` with only `HOME`, `USER`, `LOGNAME`, `LANG`, a fixed `PATH` and the agent label, and zks empties `process.env` again before loading anything else. Variables such as `AWS_ENDPOINT_URL`, `HTTPS_PROXY`, `NODE_EXTRA_CA_CERTS`, `GH_HOST` or `XDG_CONFIG_HOME` cannot redirect a write, and `endpoint_url` in `~/.aws/config` is ignored.
 - GitHub writes go from zks straight to `https://api.github.com` (secrets sealed with the repository's libsodium public key). The `gh` CLI is only asked for your login token (`gh auth token --hostname github.com`), so its config (hosts, `http_unix_socket`) cannot redirect a write.
-- Provider tokens live in the macOS Keychain; AWS uses your existing SSO or profile credentials.
+- Provider tokens live in the macOS Keychain; AWS uses your existing SSO or profile credentials. With the vault on, the items you protect are encrypted and other programs of your user get only encrypted text from the Keychain (see [Vault](#vault) and its limits).
 - `zks capture` reads a token from a web page (or fills a password into one) inside a script zks builds and pipes to `ego-browser nodejs`; the value goes straight between the page and `/usr/bin/security`, and zks prints only its length. zks provider tokens (`zks/vercel`, `zks/railway`, `zks/supabase`, `zks/netlify`, `zks/sheets-hmac`) are only captured from their pinned provider origin, and a cPanel API token (`zks/cpanel_<user>_<host>[_<port>]`) only from the `https://<host>[:<port>]` its name encodes. See [Web token capture](#web-token-capture).
 - zks never looks `ego-browser`, `gh`, `op` or `docker` up on `PATH`: `install.sh` records `docker` only when it finds it on the fixed system path (`/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin`) and records their real paths and the sha256 of each binary in the read-only install (`tools.json`, covered by the integrity digest). zks runs a tool only while its binary still has that hash; a changed binary is refused with a stderr warning (`zks: gh changed since install (sha256 mismatch); rerun ./install.sh to pin the new binary`), the command reports the tool unavailable, and `zks doctor` shows `tools.pins.<tool>: "changed"`.
 
@@ -36,16 +36,16 @@ Free software under the [Apache License 2.0](#license): you may use, change and 
 - Values transit the zks process memory briefly: read, send, zero. zks zeroes its buffers and disables core dumps, but it cannot stop the OS from paging memory to swap, and the short-lived JavaScript strings sent to provider APIs cannot be zeroed.
 - An agent running as the **same macOS user** has the same file and Keychain access as you:
   - with the default user install, the install integrity check (`zks doctor`) is **tamper-evident, not tamper-proof**: it detects a modified install, it cannot prevent one. `sudo ./install.sh --system` makes the app, its node, the launcher and the manifest root-owned and read-only, so the user cannot modify them (see [System install](#system-install)); a same-user agent can still put another `zks` earlier on `PATH`, so agents should call `/usr/local/libexec/zks/bin/zks`;
-  - Keychain items (provider tokens, the audit anchor) can be read with `/usr/bin/security find-generic-password -w` by any process of the same user. The skill and `~/AGENTS.md` rule forbid this; they cannot enforce it. For a hard boundary, run the agent as a dedicated macOS user;
+  - Keychain items (provider tokens, the audit anchor) can be read with `/usr/bin/security find-generic-password -w` by any process of the same user, unless they are protected with [`zks vault`](#vault). The skill and `~/AGENTS.md` rule forbid this; they cannot enforce it. For a hard boundary, run the agent as a dedicated macOS user;
   - it can edit the files zks trusts after `env -i`: `~/.aws/config` (`credential_process`), `~/.config/gh` (the login token zks reads) and the Homebrew binaries on the fixed `PATH` (`/opt/homebrew/bin/gh`, `op`);
-  - it can read the `trust-hmac` Keychain item and forge `~/.config/zks/trust.json`, so trusted destinations stop a confused or prompt-injected agent, not a same-user agent that attacks zks itself.
+  - it can read the `trust-hmac` Keychain item and forge `~/.config/zks/trust.json`, so trusted destinations stop a confused or prompt-injected agent, not a same-user agent that attacks zks itself. With the vault on, zks believes only a protected `trust-hmac`, which no other program can read or make.
 - The agent field of the audit log (`actorAgent`) is a **self-declared label** (`--agent`, `PI_SESSION_ID`, `AI_AGENT`); zks cannot authenticate who asked.
 - The local hash chain, the Keychain anchor (`audit-head`) and the Sheet mirror make tampering with the audit log **evident, not impossible**.
 - After the write, the provider's own access rules apply. Vercel `sensitive` variables and GitHub secrets cannot be read back; SSM SecureString and Secrets Manager values can be read by any principal with decrypt/read permission; Railway variables stay readable by every member of the Railway project.
 - `zks capture` trusts the same-user agent to follow the skill: while a page shows a revealed token, or after a fill while the password field holds the value, the agent's own ego-browser session could read it. zks shrinks that window (it clicks the reveal itself, blanks the element, leaves the page on `about:blank` after every reveal click, and fills only password inputs), it cannot close it. The ego-browser runtime holds the value in memory while the script runs.
 - The first capture into a `zks/*` token (`zks/vercel`, `zks/railway`, `zks/supabase`, `zks/netlify`, `zks/sheets-hmac`, `zks/cpanel_<user>_<host>[_<port>]`) needs no approval: only replacing an existing one does. The pinned origin limits it to the provider's own site, so an agent can only store a token that site issued to your logged-in session; a same-user agent could still store a token of its choosing there (same-user limit). A cPanel token account names its own server, so the pin does not pick the server: it only ties the token to the server the `cpanel` sink later sends it to (captured from `https://<host>[:<port>]`, sent only to that origin).
 - File destinations (`compose`, `dotenv`) are plaintext files the same-user agent can read once written. Prefer **Approve this time** over **Remember...** for them: the agent can read the approved values back from that file. A remembered approval covers only the exact values you approved there (3.6.1); any other secret asks.
-- `fill --from` decides "same origin, no dialog" from the local audit log, which a same-user process can rewrite (tamper-evident through `zks audit verify`, not tamper-proof).
+- `fill --from` decides "same origin, no dialog" from the local audit log, which a same-user process can rewrite (tamper-evident through `zks audit verify`, not tamper-proof). For a protected item the record also carries a proof made with the key of the vault, so an invented one asks.
 - `tools.json` pins each tool by path and sha256: after upgrading `gh`, `op`, `docker` or ego-browser, rerun `./install.sh`, or zks refuses the changed binary and reports the tool unavailable (`zks doctor`: `"changed"`). The hash is checked once per zks process before the first run of each tool; a binary swapped between that check and the run is not caught (same-user limit).
 - `zks run` hands the values to the command it starts: that process and everything it spawns can read, print or send them. See [Run](#run). `zks deploy` does the same with the build of your project. See [Deploy](#deploy).
 - The Google Sheets audit is a **mirror**. The source of truth is the local log (`zks audit verify`) and the providers' own audit logs.
@@ -182,6 +182,13 @@ zks audit sync                              Push pending audit records to Google
 zks audit import --input FILE               Append exported records that continue the local hash chain (asks first)
 zks audit backup --output FILE              Tarball of audit.db, trust.json and the Keychain anchor
 zks audit restore --input FILE              Restore a backup after verifying its chain and trust.json (asks first); verifies the backup first, then replaces the rows in one SQLite transaction on the live audit.db, committed after the anchor and trust.json are written. The full-chain verifications (the backup, the live log against the Keychain anchor) run before the write lock is taken, so the lock covers only O(1) head checks, the row writes, the Keychain anchor and trust.json writes, and COMMIT; a restore of a very large log does not stall a concurrent zks process on verification (3.2.1). A concurrent zks process waits up to 5 s (busy timeout); if the restore holds the lock longer (e.g. a Keychain prompt) its audit append fails loudly (`database is locked`) and is never written to a lost file. After the COMMIT the committed log is fully verified outside the lock; if it does not verify, restore exits 1 with `error.code` `restore_unverified` (`restored: true`) and writes nothing more. If the log changed after you approved, nothing is changed. If a later step fails, the log and trust.json are put back and the Keychain anchor returns to its old value (it moves up to the log's head only when the log verified against that anchor and had records after it; a log that already disagreed with its anchor stays flagged by `zks audit verify`)
+zks vault status                            Say which Keychain items other programs can read (names only)
+zks vault on                                Make the key of the vault; new items, the trust key and the audit
+                                            anchor of zks are protected from then on
+zks vault protect SERVICE/ACCOUNT... | --all [--except SERVICE/ACCOUNT,...]
+                                            Encrypt items so that only zks can read them
+zks vault unprotect SERVICE/ACCOUNT...      Make them readable by every program again (always asks)
+zks vault unlock                            After an upgrade: macOS asks once for your login password
 zks trust list                              Show trusted destinations, the values each one covers, and remembered commands
 zks trust remove <key>                      Stop trusting a destination (every value) or command (no dialog needed)
 zks db-credential sweep NAME [--all]        Drop expired zks database users of NAME; --all revokes all (asks)
@@ -658,6 +665,44 @@ Every `plan` operation carries `effect`, and `effects` groups the operations by 
 
 It never follows a symlink (reported in `notFixable` as `symlink`) and never touches the install, `integrity.json`, trust content, the audit chain or the Keychain. Those appear in `notFixable` as `{check, status, command}`: a modified install or a changed tool pin → `./install.sh` (`sudo ./install.sh --system` for a system install), `trust: "invalid"` → re-trust in the next apply, a broken audit chain → `zks audit verify`, a missing token → `zks auth set <provider>`. `zks doctor` without `--fix` changes nothing.
 
+## Vault
+
+By default any program that runs as you can read a Keychain item zks stored, with no prompt. The vault closes that for the items you choose: their value in the Keychain becomes encrypted text, and macOS gives the key only to the zks launcher.
+
+```sh
+zks vault status            # off, on, locked or unsupported, and the names of the protected and plain items
+zks vault on                # once: makes the key
+zks vault protect --all --except my-tool/token
+```
+
+- **Daily use does not change and shows no new prompt.** Every zks command opens protected items by itself, and `zks capture` sends them to the browser script through a private one-use connection instead of the Keychain.
+- **What `--all` covers:** the provider tokens of zks, its trust and audit keys, and every item a capture stored. Name any other item yourself, such as a cPanel token saved with `zks auth set`. Each item is read back and compared; if anything fails the old value is put back. zks needs no approval to protect; `unprotect` always asks.
+- **A tool that reads the Keychain by itself** (`security find-generic-password`) gets only encrypted text from a protected item. Leave its items out with `--except`, and capture new ones for it with `--plain` (`capture read`, `fill`, `clipboard` and `file`). With the vault on, a new item is protected unless you say so, and a write never changes whether an existing one is protected.
+- **Approvals you remembered ask once more.** `vault on` makes a new protected `zks/trust-hmac` and forgets what the old one signed, and protects the audit anchor `zks/audit-head`: another program could have read the old one and signed its own approvals. A remembered login also asks once more when its item is protected.
+- **After an upgrade** the launcher is another program for macOS, so the vault is `locked`: commands that need a protected item, or store a new one, fail with `vault_locked`. The others work: remembered approvals ask, and the output carries `anchorError` because the audit anchor cannot be updated until you unlock. Run `zks vault unlock`, type your login password and choose **Always Allow**. A running `zks mcp` must be started again.
+- `vault_damaged` means the encrypted value does not open: it was copied from another item, damaged or made with another key. zks never types or sends it. If it is one item, store its value again.
+- **If several protected items stop opening at once, another program touched the Keychain.** The likely cause is that it deleted the key of the vault and left another one in its place, which it may know. What to do:
+  1. Do not store new values: they would be encrypted with that other key.
+  2. Run `zks vault status` to see which items are protected.
+  3. In Keychain Access, delete the item `zks`/`vault-key` and the protected items that do not open.
+  4. Run `zks vault on` to create the key again, and capture the items again.
+  5. Renew at the provider any value you stored after the items stopped opening, and find the program that did it.
+- **Do not delete the Keychain item `zks`/`vault-key`.** Without it the protected values cannot be recovered. `zks vault on` refuses to make another one while protected items remain, and a new item is refused (`vault_key_missing`) instead of being stored plain; plain items keep working. Before you uninstall zks, unprotect what you want to keep.
+- **No older zks may run with protected items.** A version before 3.9.0 takes the encrypted text for the value and could send it to a provider. `vault on` and `vault protect` refuse while one runs (`old_zks_running`, with its process ids); do not start one afterwards.
+- Another tool that changes an item while zks converts it keeps its value: zks says `item_changed`. Two zks processes wait for each other (up to 5 s, then `vault_busy`).
+- A plain value over about 2,000 bytes does not fit in the way zks writes plain items, so `unprotect` of a longer one fails and leaves it protected.
+
+It needs macOS 14.4 or newer and an install made with Apple's command line tools (`xcode-select --install`) and the Node of nodejs.org: a Node that loads libraries from its own folder, as the one of Homebrew does, cannot run as the protected copy the launcher uses. Otherwise `./install.sh` says why, installs the launcher of always and `zks vault status` says `unsupported`. Over an install that already has the protected launcher it stops instead, with the reason, and leaves that install working: an update never takes the vault away. Before each command the launcher reads the whole install once, compares it with what was installed and runs exactly those bytes from memory, which adds about 0.07 s. A changed file is `install_modified` and nothing runs (`start_failed` when the files could not be checked in time: try again); one changed during or after the check is never used. macOS itself allows only the Node of the install to run there and ends any other program (`Killed: 9`).
+
+**What the vault does not stop:**
+
+- **values leaving without a dialog where you did not ask for one.** `capture fill --from` into the website an item came from does not ask, and neither do a remembered login, a remembered `zks run` command or a remembered place. Another program of your user can start them, and if it also drives the browser on that website it can read the field zks filled;
+- a program that replaces the launcher file for good. In an install for one user the file is yours, so that program can put its own there: it does not get the key, but it can show you a false zks and ask for your password. `--system` closes it;
+- the values you approve to send to a program or a page: `zks run`, a file or a website holds them after that, and another program can read them there;
+- a program that deletes a protected item, or replaces it with an old encrypted value of the same item or with a plain one;
+- someone who has your login password, or a dialog of macOS in which you give it to a program that is not zks;
+- what other programs read before you protected an item. If you suspect one did, renew the value at the provider.
+
 ## Web token capture
 
 The agent drives the non-secret steps in an ego-browser TaskSpace (open the token page, fill the token name and expiry), then hands the secret step to zks:
@@ -869,7 +914,7 @@ The build, the skill and the `~/AGENTS.md` block still run and write as you (`$S
 ./uninstall.sh
 ```
 
-Removes the launcher, `~/.local/libexec/zks` (with `tools.json`), the skill and the `~/AGENTS.md` block. Keeps the audit log, `~/.config/zks`, the Keychain tokens and any item `zks capture` stored under another service, and prints where they are.
+Removes the launcher, `~/.local/libexec/zks` (with `tools.json`), the skill and the `~/AGENTS.md` block. Keeps the audit log, `~/.config/zks`, the Keychain tokens and any item `zks capture` stored under another service, and prints where they are. Protected items stay encrypted: run `zks vault unprotect` first for the ones another tool needs.
 
 ## Development
 
