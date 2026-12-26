@@ -67,7 +67,7 @@ function dialog(browser: string, provenance = "It was saved from an unknown plac
     `Password: the one saved in the Keychain as ${ITEM}. zks types it into the password box and submits the form.`,
     provenance,
     `Browser: ${browser}. The login stays open there afterwards.`,
-    "zks asks every time.",
+    `"Remember..." stops asking, for the time you choose, while the page, the user name, the form, the saved password and the browser profile stay the same. Until then zks can log in again without asking: use it for test accounts, not for real ones.`,
   ];
 }
 const AGENT_BROWSER = "browser window 4, page p1";
@@ -84,7 +84,7 @@ async function refused(argv: string[], message: string) {
 
 // zks side: dialog, denial, outcomes, audit
 
-test("S1/S2/S5: a login asks every time, runs zks's own script and audits metadata only", async () => {
+test("S1/S2/S5: a login approved only this time asks again, runs zks's own script and audits metadata only", async () => {
   const h = withItem();
   for (let i = 1; i <= 2; i++) {
     const out = await run(LOGIN, h.deps);
@@ -104,7 +104,7 @@ test("S1/S2/S5: a login asks every time, runs zks's own script and audits metada
     assert.ok(!out.stdout.includes(CANARY));
     assert.ok(!out.stdout.includes(USER), "the username stays out of the output");
   }
-  assert.deepEqual(h.human.approvals, [dialog(AGENT_BROWSER), dialog(AGENT_BROWSER)], "S2: no trust, no silent login");
+  assert.deepEqual(h.human.approvals, [dialog(AGENT_BROWSER), dialog(AGENT_BROWSER)], "S2: nothing remembered, no silent login");
 
   const calls = egoCalls(h);
   assert.equal(calls.length, 2);

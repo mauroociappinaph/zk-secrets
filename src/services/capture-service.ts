@@ -13,7 +13,10 @@ import { runCapture, runLogin } from "../capture/run.ts";
 import { CAPTURE_WAIT_MS, ISOLATED_PAGE, type CaptureErrorCode, type CaptureOutcome, type LoginPending } from "../capture/script.ts";
 import type { FileInfo } from "../platform/files.ts";
 import { ZKS_KEYCHAIN_SERVICE } from "../platform/keychain.ts";
-import type { ApprovalMode, AuditResult, CaptureSourceKind } from "../audit/types.ts";
+import { REMEMBER_CHOICES, isTrustActive, loadTrust, loginTrustKey, rememberTrust } from "../policy/trust.ts";
+import type { LoginConfig } from "../policy/types.ts";
+import { MAX_DIALOG_LINES } from "../core/limits.ts";
+import type { ApprovalMode, AuditResult, AuditStore, CaptureSourceKind } from "../audit/types.ts";
 import { Redactor } from "../secret/redactor.ts";
 import { SecretBuffer } from "../secret/secret-buffer.ts";
 import { SourceError, clearClipboard, generatePassword, pasteClipboard } from "../sources/resolve.ts";
@@ -25,6 +28,7 @@ import {
   EXIT_DENIED,
   EXIT_USAGE,
   MAX_DIALOG_LINE,
+  MAX_DIALOG_TEXT,
   TOKEN_ACCOUNTS,
   TOKEN_ACCOUNTS_TEXT,
   UsageError,
@@ -225,6 +229,18 @@ export const LOGIN_USAGE =
   "usage: zks capture login --origin ORIGIN --url URL --user USERNAME --user-selector CSS --password-selector CSS " +
   "--submit-selector SELECTOR --from SERVICE/ACCOUNT [--success-selector CSS] [--recipe NAME] [--agent LABEL] " +
   "(--isolated | --space ID --page LABEL)";
+/** The flag each field of a policy login stands for. */
+const LOGIN_FLAGS: Record<keyof LoginConfig, string> = {
+  recipe: "--recipe",
+  origin: "--origin",
+  url: "--url",
+  user: "--user",
+  userSelector: "--user-selector",
+  passwordSelector: "--password-selector",
+  submitSelector: "--submit-selector",
+  successSelector: "--success-selector",
+  from: "--from",
+};
 /** A login name or e-mail: printable ASCII, no leading or trailing space. Not a secret, but never echoed. */
 export const LOGIN_USER = /^[\x21-\x7E](?:[\x20-\x7E]{0,252}[\x21-\x7E])?$/;
 
@@ -663,7 +679,6 @@ export async function capture(
   if (sub === "recipes") {
     return json(EXIT_OK, { ok: true, recipes: Object.entries(LOGIN_RECIPES).map(([name, recipe]) => ({ name, ...recipe })) });
   }
-  if (sub === "login") return captureLogin(deps, flags);
   if (sub === "clipboard") return captureClipboard(deps, flags, redactor);
   if (sub === "file") return captureFile(deps, flags, path, redactor);
   const req = parseCapture(sub, flags);
@@ -901,18 +916,81 @@ export function parseLogin(flags: Map<string, string>): LoginRequest {
   };
 }
 
+const loginFlags = (login: LoginConfig): Map<string, string> =>
+  new Map(Object.entries(login).map(([field, value]) => [LOGIN_FLAGS[field as keyof LoginConfig], value as string]));
+
+/** What is wrong with the logins of a policy: each one is checked as the flags it stands for. */
+export function checkLogins(logins: Record<string, LoginConfig>): string[] {
+  return Object.entries(logins).flatMap(([name, login]) => {
+    try {
+      parseLogin(new Map([...loginFlags(login), ["--isolated", ""]]));
+      return [];
+    } catch (error) {
+      if (!(error instanceof UsageError)) throw error;
+      if (error.message === LOGIN_USAGE) {
+        return [`logins.${name}: needs origin, url, user, userSelector, passwordSelector, submitSelector and from (a recipe can fill some)`];
+      }
+      const fields = Object.entries(LOGIN_FLAGS);
+      return [`logins.${name}: ${error.message.replace(/--[a-z-]+/g, (flag) => fields.find(([, f]) => f === flag)?.[0] ?? flag)}`];
+    }
+  });
+}
+
+/** The login to start and, with --name, the other logins of the policy that --with adds to the same dialog. */
+function requestedLogins(
+  flags: Map<string, string>,
+  logins: Record<string, LoginConfig>,
+): { req: LoginRequest; others: Array<{ name: string; req: LoginRequest }> } {
+  const name = flags.get("--name");
+  if (name === undefined) {
+    for (const flag of ["--with", "--policy"]) if (flags.has(flag)) throw new UsageError(`${flag} needs --name`);
+    return { req: parseLogin(flags), others: [] };
+  }
+  const mixed = Object.values(LOGIN_FLAGS).find((flag) => flags.has(flag));
+  if (mixed !== undefined) throw new UsageError(`${mixed} cannot be combined with --name: the login comes from the policy`);
+  if (!Object.hasOwn(logins, name)) throw new UsageError('unknown login; declare it in "logins" of the policy');
+  const names = flags.get("--with")?.split(",") ?? [];
+  if (names.some((other, i) => other === name || names.indexOf(other) !== i || !Object.hasOwn(logins, other))) {
+    throw new UsageError("--with must list other logins of the policy, separated by commas, each one once");
+  }
+  const request = (login: string) => parseLogin(new Map([...flags, ...loginFlags(logins[login]!)]));
+  return { req: request(name), others: names.map((other) => ({ name: other, req: request(other) })) };
+}
+
+/**
+ * What the dialog says about the password of a login, from metadata only, and the key that remembers the login:
+ * null when the Keychain does not say when the item changed, because another password could not be told apart.
+ */
+async function loginFacts(deps: Deps, audit: AuditStore, req: LoginRequest, profile: string | null) {
+  const item = `${req.service}/${req.account}`;
+  const recorded = audit.lastCapture(item);
+  const modified = await deps.keychain.modifiedAt(req.service, req.account);
+  const { origin, url, user, userSelector, passwordSelector, submitSelector, successSelector } = req;
+  const identity = { origin, url, user, userSelector, passwordSelector, submitSelector, successSelector, item, profile };
+  return {
+    item,
+    from: recorded?.origin || UNKNOWN_PLACE,
+    changed: recorded !== null && (recorded.itemModified === "" || modified === null || modified.toISOString() !== recorded.itemModified),
+    trustKey: modified === null ? null : loginTrustKey({ ...identity, itemModified: modified.toISOString() }),
+  };
+}
+
 /**
  * Logs an ego-browser session into a site with a stored password: zks's own script sets the
  * username, reads the Keychain item and types it into the password field inside ego, submits and
- * reports booleans only. Every login asks first (no trust); the audit holds the origin and the item.
+ * reports booleans only. A login asks first unless that exact login is remembered (15 minutes or
+ * 1 hour); the audit holds the origin and the item. `logins` are the policy's, for --name and --with.
  */
-export async function captureLogin(deps: Deps, flags: Map<string, string>): Promise<RunOutput> {
-  const req = parseLogin(flags);
+export async function captureLogin(deps: Deps, flags: Map<string, string>, logins: Record<string, LoginConfig> = {}): Promise<RunOutput> {
+  const { req, others } = requestedLogins(flags, logins);
+  const name = flags.get("--name");
   const item = `${req.service}/${req.account}`;
-  const base = { command: "capture", mode: "login", origin: req.origin, from: item, ...(req.isolated ? { isolated: true } : {}) };
+  const base = { command: "capture", mode: "login", ...(name === undefined ? {} : { name }), origin: req.origin, from: item, ...(req.isolated ? { isolated: true } : {}) };
   const audit = deps.openAudit();
   try {
     let approval: ApprovalMode | undefined;
+    /** What a remembered login adds to the output. */
+    let remembered: { approval?: "trusted"; trustedUntil?: string; trustError?: string } = {};
     const finish = async (
       result: AuditResult,
       outcome:
@@ -946,6 +1024,7 @@ export async function captureLogin(deps: Deps, flags: Map<string, string>): Prom
           finalOrigin: outcome.finalOrigin,
           ...(outcome.pending ? { pending: outcome.pending } : {}),
           ...(outcome.left ?? {}),
+          ...remembered,
           auditId: entry.auditId,
           mirror,
           ...anchorError,
@@ -956,6 +1035,7 @@ export async function captureLogin(deps: Deps, flags: Map<string, string>): Prom
         ...base,
         error: { code: outcome.code, message: outcome.message ?? CAPTURE_ERRORS[outcome.code] },
         ...(outcome.finalOrigin !== undefined ? { finalOrigin: outcome.finalOrigin } : {}),
+        ...remembered,
         auditId: entry.auditId,
         mirror,
         ...anchorError,
@@ -968,30 +1048,53 @@ export async function captureLogin(deps: Deps, flags: Map<string, string>): Prom
     if (req.isolated && profileId === null) return await finish("failed", { code: "isolated_profile_unset" });
     if (!(await deps.keychain.has(req.service, req.account))) return await finish("failed", { code: "not_found" });
 
-    // Metadata only: where the item came from, and whether it changed since that capture.
-    const recorded = audit.lastCapture(item);
-    const modified = await deps.keychain.modifiedAt(req.service, req.account);
-    const from = recorded?.origin || UNKNOWN_PLACE;
-    const changed = recorded !== null && (recorded.itemModified === "" || modified === null || modified.toISOString() !== recorded.itemModified);
-    const loginDialog = (await resolveMessages(deps.lang)).login({
-      origin: req.origin,
-      url: req.url,
-      user: req.user,
-      item,
-      from,
-      changed,
-      browser: req.isolated ? { isolated: true, profile: profileId ?? "" } : { isolated: false, space: String(req.space), page: String(req.page) },
-    });
-    const lines = loginDialog.lines;
-    if (lines.some((line) => line.length > MAX_DIALOG_LINE)) {
-      return json(EXIT_USAGE, {
-        ok: false,
-        error: { code: "dialog_too_long", message: "the approval text is too long for one dialog (a line over 420 characters: shorten --url, --user or the --from item name)" },
-      });
+    for (const other of others) {
+      if (await deps.keychain.has(other.req.service, other.req.account)) continue;
+      return await finish("failed", { code: "not_found", message: `the Keychain item of login "${other.name}" was not found` });
     }
-    approval = "dialog";
-    if (!(await deps.human.approve(loginDialog.title, lines))) {
-      return await finish("denied", { code: "not_approved", message: "the login was not approved; nothing was read" });
+
+    const { from, changed, trustKey } = await loginFacts(deps, audit, req, profileId);
+    // A trust.json that cannot be read or verified remembers nothing: the dialog opens.
+    const trust = deps.human.unattended ? [] : (await loadTrust(deps).catch(() => ({ destinations: [] }))).destinations;
+    if (trustKey !== null && trust.some((d) => d.key === trustKey && isTrustActive(d, deps.now().getTime()))) {
+      approval = "trusted";
+      remembered = { approval };
+    } else {
+      const otherFacts = await Promise.all(
+        others.map(async (o) => ({ name: o.name, url: o.req.url, user: o.req.user, ...(await loginFacts(deps, audit, o.req, profileId)) })),
+      );
+      const keys = [trustKey, ...otherFacts.map((o) => o.trustKey)].filter((key) => key !== null);
+      const rememberable = keys.length === 1 + others.length;
+      const { title, lines } = (await resolveMessages(deps.lang)).login({
+        origin: req.origin,
+        url: req.url,
+        user: req.user,
+        item,
+        from,
+        changed,
+        browser: req.isolated ? { isolated: true, profile: profileId ?? "" } : { isolated: false, space: String(req.space), page: String(req.page) },
+        rememberable,
+        others: otherFacts,
+      });
+      if (lines.length > MAX_DIALOG_LINES || lines.some((line) => line.length > MAX_DIALOG_LINE) || lines.join("\n").length > MAX_DIALOG_TEXT) {
+        const fix =
+          name === undefined
+            ? "a line over 420 characters: shorten --url, --user or the --from item name"
+            : "list fewer logins in --with, or shorten a url, a user or an item name in the policy";
+        return json(EXIT_USAGE, { ok: false, error: { code: "dialog_too_long", message: `the approval text is too long for one dialog (${fix})` } });
+      }
+      approval = "dialog";
+      const decision = rememberable ? await deps.human.approveWithTrust(title, lines, "login") : (await deps.human.approve(title, lines)) ? "once" : "deny";
+      const time = REMEMBER_CHOICES.login.find((t) => t === decision);
+      if (decision !== "once" && time === undefined) {
+        return await finish("denied", { code: "not_approved", message: "the login was not approved; nothing was read" });
+      }
+      if (time !== undefined) {
+        remembered = await rememberTrust(deps, keys.map((key) => ({ key })), time, req.agent ?? deps.agentId, deps.now()).then(
+          (trustedUntil) => ({ trustedUntil }),
+          () => ({ trustError: "could not remember the login; this one was still approved" }),
+        );
+      }
     }
 
     const spaceName = req.isolated ? `zks-capture-${(deps.randomBytes ?? nodeRandomBytes)(8).toString("hex")}` : null;

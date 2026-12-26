@@ -16,7 +16,7 @@ Ask the human **only** for:
 - a captcha;
 - 2FA, a passkey or a security key;
 - a browser-owned prompt (permissions, device chooser) — call `task.handOff()`, say what to do, resume after;
-- the zks approval dialog for a new destination, for replacing a Keychain item, for filling a stored item into another origin than it came from, or for a `zks capture login` (every time);
+- the zks approval dialog for a new destination, for replacing a Keychain item, for filling a stored item into another origin than it came from, or for a `zks capture login` that is not remembered;
 - a 2FA code or captcha after a `zks capture login` reports `pending`.
 
 ### How `zks capture` keeps the value away from you
@@ -39,7 +39,9 @@ When a task needs a website login (a hosting panel such as HostGator or cPanel, 
 
 - Known sites: `zks capture recipes` lists recipes. `zks capture login --recipe hostgator --user <email> --from <svc>/<account> --isolated` (or `--space ID --page p1`). cPanel: `--recipe cpanel --origin https://<host>:2083`. Hostinger hPanel: `--recipe hostinger` (see Hostinger below).
 - Other sites: snapshot the login page first (no secret shown), then `zks capture login --origin <origin> --url <login page> --user <email> --user-selector <css> --password-selector <css> --submit-selector <selector> [--success-selector <css of something only the logged-in page shows>] --from <svc>/<account> (--isolated | --space ID --page p1)`.
-- A dialog opens on every login; tell the human it will ask and wait. Exit 3: denied, ask before retrying.
+- A dialog opens unless the human remembered that exact login (then `approval: "trusted"`); tell them it will ask and wait. Exit 3: denied, ask before retrying.
+- **Several accounts, or the same login more than once** (testing as patient, doctor, patient...): declare each one in `"logins"` of `zks.policy.json` (`{"patient": {"origin", "url", "user", "userSelector", "passwordSelector", "submitSelector", "from": "<svc>/<account>"}}`; optional `successSelector`, or `recipe` to fill fields), run `zks validate`, then `zks capture login --name patient --with doctor (--isolated | --space ID --page p1)`. One dialog lists all of them; **Remember...** (15 minutes or 1 hour) covers them all, **Approve this time** only `patient`. Tell the human that it is one dialog, which accounts it lists and that remembering is for test accounts; never tell them which button to press. Later logins use `--name doctor`.
+- Run the first login alone and wait for its answer before starting others: parallel logins each open a dialog. One browser profile keeps one session per site, so do not run tasks for different accounts of the same site in parallel there; do all the work of one account, then the next.
 - `loggedIn: true`: continue. `loggedIn: false` with `pending: "2fa"` or `"captcha"`: stop and tell the human to finish the 2FA or captcha in the browser, then continue. With `--isolated` the page stays open in the capture profile and the output names it (`space`, `page`): tell the human to finish the challenge there; do not claim or drive that space yourself. `pending: "unknown"`: the login did not go through (wrong password or selectors); snapshot the page (zks blanks the password field before reporting, so no password is shown), tell the human, do not loop. `login_redirected`: the page left the origin; report `finalOrigin` and do not retry blindly.
 - Prefer `--isolated` when a capture profile is configured; log out when the task is done.
 
@@ -108,7 +110,7 @@ Capture straight into the Keychain item the app expects. Example: a tool that re
 - Literal `value` is only for `sensitive: false` variables. Every `source` needs `"sensitive": true`; zks rejects a source on a non-sensitive variable. If in doubt, mark it sensitive.
 - Never use the Keychain service `zks` as a source: it holds zks's own tokens and is rejected. `zks capture` writes it only for `vercel`, `railway`, `supabase` and `sheets-hmac`, from their pinned origins, and never fills from it.
 - At most 20 writes per apply (`too_many_operations`), 420 characters per dialog line and 6000 per dialog (`dialog_too_long`); split with `--only` / `--target`.
-- Never edit `~/.config/zks/trust.json` or read the `zks`/`trust-hmac` Keychain item. Only the human adds trust, with **Remember...** in the dialog (15 minutes, 1 hour, 8 hours or always for a destination; 15 minutes or 1 hour for one exact `zks run` command); never tell them which time to pick, and expect the dialog again once a timed trust ends (`trustedUntil` in the output), and for any value not approved at that destination; you may run `zks trust list` and `zks trust remove <key>`.
+- Never edit `~/.config/zks/trust.json` or read the `zks`/`trust-hmac` Keychain item. Only the human adds trust, with **Remember...** in the dialog (15 minutes, 1 hour, 8 hours or always for a destination; 15 minutes or 1 hour for one exact `zks run` command or for logins); never tell them which time to pick, and expect the dialog again once a timed trust ends (`trustedUntil` in the output), and for any value not approved at that destination; you may run `zks trust list` and `zks trust remove <key>`.
 
 ## Workflow
 

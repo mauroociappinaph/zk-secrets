@@ -103,12 +103,16 @@ Security: a remembered place covers only the values approved there; places remem
 ### 3.6.2 — released 2026-12-22
 Security: the build of `zks deploy` runs in a macOS sandbox, only what was checked is published, and a remembered command covers its project folder (odd/tasks/zks-3.6.x-hardening.md T2, T3).
 
+### 3.7.0 — released 2026-12-25
+Fewer dialogs for logins: remember one exact login for 15 minutes or 1 hour, and approve several accounts of the policy in one dialog (odd/tasks/zks-3.7-remember-login.md). Asked by the owner ahead of the queue, which moved one number.
+
 ### Queue (approved by the owner on 2026-12-22, in this order, each one its own cut)
-- **3.7.0** (paused by the owner) `zks capture login` for Atlassian: logins in two steps and a recipe. Built and tested on the branch `feat/login-two-steps`; missing: one login with a real account, the review and the release.
-- **3.8.0** TOTP: `zks totp NAME` and filling the code into the pinned page without showing it. Replaces a script in `/tmp`.
-- **3.9.0** `zks deploy status`, `zks deploy rollback`, and the API/web compatibility check before a deploy: the live API must be the commit being deployed, or an ancestor with no change in the declared API paths.
-- **3.10.0** Compare the variables that should exist with the ones each destination has (names and dates, never values), and check that a provider credential works before using it.
-- **3.11.0** Named commands in the policy (`zks run <name>`). A name never widens an approval: the 3.5.0 fingerprint rules apply.
+- **3.8.0** (paused by the owner) `zks capture login` for Atlassian: logins in two steps and a recipe. Built and tested on the branch `feat/login-two-steps`; missing: one login with a real account, the review and the release.
+- **3.9.0** TOTP: `zks totp NAME` and filling the code into the pinned page without showing it. Replaces a script in `/tmp`.
+- **3.10.0** `zks deploy status`, `zks deploy rollback`, and the API/web compatibility check before a deploy: the live API must be the commit being deployed, or an ancestor with no change in the declared API paths.
+- **3.11.0** Compare the variables that should exist with the ones each destination has (names and dates, never values), and check that a provider credential works before using it.
+- **3.12.0** Named commands in the policy (`zks run <name>`). A name never widens an approval: the 3.5.0 fingerprint rules apply.
+- One browser session per account, so tasks for different users of one site can run at the same time (today they replace each other's session in one profile). No version yet: the owner approved only the two parts of 3.7.0. Cost while open: such tasks must run one after the other.
 
 ### Next
 Nothing else is queued. New findings go here with their version, why they were deferred, and their cost while open.

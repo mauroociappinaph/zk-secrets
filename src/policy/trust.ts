@@ -12,10 +12,11 @@ export const TRUST_HMAC_ACCOUNT = "trust-hmac";
 export const TRUST_DURATIONS_MS = { "15m": 15 * 60_000, "1h": 60 * 60_000, "8h": 8 * 60 * 60_000 } as const;
 export type TrustDuration = keyof typeof TRUST_DURATIONS_MS;
 
-/** What "Remember..." may remember, and for how long: a command never for more than 1 hour. */
+/** What "Remember..." may remember, and for how long: a command or a login never for more than 1 hour. */
 export const REMEMBER_CHOICES = {
   places: ["15m", "1h", "8h", "always"],
   command: ["15m", "1h"],
+  login: ["15m", "1h"],
 } as const satisfies Record<string, readonly (TrustDuration | "always")[]>;
 export type RememberKind = keyof typeof REMEMBER_CHOICES;
 
@@ -32,7 +33,7 @@ export interface TrustedDestination {
   addedBy: string;
   /** ISO time the trust ends at; absent for "always". Signed with the rest of the entry. */
   expiresAt?: string;
-  /** The values that may go to the place; absent for a command, and for a place saved before 3.6.1, which covers none. */
+  /** The values that may go to the place; absent for a command or a login, and for a place saved before 3.6.1, which covers none. */
   values?: TrustedValue[];
 }
 
@@ -59,7 +60,7 @@ const entry = (d: TrustedDestination): TrustedDestination => ({
   ...(d.values === undefined ? {} : { values: d.values.map(({ digest, name }) => ({ digest, name })) }),
 });
 
-/** ~/.config/zks/trust.json: destinations whose writes, and exact commands whose runs, skip the approval dialog. */
+/** ~/.config/zks/trust.json: destinations whose writes, and exact commands and logins, skip the approval dialog. */
 export interface TrustFile {
   version: 1;
   destinations: TrustedDestination[];
@@ -125,7 +126,34 @@ const COMMAND_KEY = /^run:[0-9a-f]{64}:([0-9a-f]{64}:)?(\/.*)$/s;
 /** The executable of a command key; null for any other key. */
 export const commandOfTrustKey = (key: string): string | null => COMMAND_KEY.exec(key)?.[2] ?? null;
 
+/** Everything a remembered `zks capture login` covers; any other value asks again. */
+export interface LoginIdentity {
+  origin: string;
+  url: string;
+  user: string;
+  userSelector: string;
+  passwordSelector: string;
+  submitSelector: string;
+  successSelector: string | null;
+  /** SERVICE/ACCOUNT of the password, and when that Keychain item last changed (ISO). */
+  item: string;
+  itemModified: string;
+  /** The separate browser profile, or null for a window of the agent's browser. */
+  profile: string | null;
+}
+/** The key of one exact login. The user is only in the digest: `zks trust list` never shows it. */
+export const loginTrustKey = (login: LoginIdentity): string =>
+  `login:${createHash("sha256").update(canonicalJson({ ...login })).digest("hex")}:${login.item}@${login.origin}`;
+const LOGIN_KEY = /^login:[0-9a-f]{64}:([^@]+)@(https?:\/\/.+)$/;
+/** "login at ORIGIN with SERVICE/ACCOUNT" for a login key; null for any other key. */
+export function loginOfTrustKey(key: string): string | null {
+  const match = LOGIN_KEY.exec(key);
+  return match ? `login at ${match[2]} with ${match[1]}` : null;
+}
+
 export function describeTrustKey(key: string): string {
+  const login = loginOfTrustKey(key);
+  if (login !== null) return `${login}, exact page, user, form and password`;
   const command = commandOfTrustKey(key);
   if (command !== null) {
     return COMMAND_KEY.exec(key)?.[1] === undefined
@@ -170,7 +198,8 @@ export function describeTrustKey(key: string): string {
 }
 
 /** A place saved before 3.6.1 says nothing about which values were approved there, so it covers none. */
-export const coversNothing = (d: TrustedDestination): boolean => d.values === undefined && commandOfTrustKey(d.key) === null;
+export const coversNothing = (d: TrustedDestination): boolean =>
+  d.values === undefined && commandOfTrustKey(d.key) === null && loginOfTrustKey(d.key) === null;
 
 /** canonicalJson sorts the top-level keys; each entry is built with its keys already sorted. */
 function signedText(destinations: TrustedDestination[]): string {
@@ -236,6 +265,33 @@ export async function saveTrust(io: TrustIo, destinations: TrustedDestination[])
   } finally {
     key.dispose();
   }
+}
+
+/**
+ * Trusts from now on a command, logins, or the values approved at each place, and returns when that ends (undefined: never).
+ * trust.json is read again here, so what `zks trust remove` dropped while the dialog was open stays dropped. Ended
+ * entries are dropped too, and so is what this approval replaces: a command, a login, a place saved before 3.6.1, and an
+ * older value of the same name at the same place.
+ */
+export async function rememberTrust(
+  store: TrustStore,
+  approved: Array<{ key: string; values?: TrustedValue[] }>,
+  time: TrustDuration | "always",
+  agent: string,
+  now: Date,
+): Promise<string | undefined> {
+  const until = time === "always" ? {} : { expiresAt: new Date(now.getTime() + TRUST_DURATIONS_MS[time]).toISOString() };
+  const keep = (d: TrustedDestination): TrustedDestination[] => {
+    const replaced = approved.find((a) => a.key === d.key);
+    if (!isTrustActive(d, now.getTime()) || (replaced && d.values === undefined)) return [];
+    const values = d.values?.filter((v) => !replaced?.values?.some((r) => r.name === v.name));
+    return values === undefined ? [d] : values.length === 0 ? [] : [{ ...d, values }];
+  };
+  await updateTrust(store, (destinations) => [
+    ...destinations.flatMap(keep),
+    ...approved.map((a) => ({ ...a, addedAt: now.toISOString(), addedBy: agent, ...until })),
+  ]);
+  return until.expiresAt;
 }
 
 /** Reads, changes and writes trust.json under its lock, so a change another process makes meanwhile is never undone. */

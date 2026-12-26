@@ -97,6 +97,10 @@ export interface LoginDialogInput {
   changed: boolean;
   /** Isolated browser profile id, or the browser window the page lives in. */
   browser: { isolated: true; profile: string } | { isolated: false; space: string; page: string };
+  /** False when the login always asks (Deny / Approve only): zks cannot tell whether a password changed. */
+  rememberable: boolean;
+  /** The logins "Remember..." covers besides this one; they do not start now. */
+  others: Array<{ name: string; url: string; user: string; item: string; from: string; changed: boolean }>;
 }
 
 export type ConfigChange =
@@ -107,7 +111,7 @@ export type ConfigChange =
 
 export interface Messages {
   buttons: Buttons;
-  /** The list "Remember..." opens: for how long the new values, or the command, stop asking. */
+  /** The list "Remember..." opens: for how long the new values, the command or the logins stop asking. */
   remember: { prompts: Record<RememberKind, string>; choices: Record<TrustDuration | "always", string> };
   /** Words for a place or a source inside a line. */
   andMore(n: number): string;
@@ -418,6 +422,7 @@ const EN: Messages = {
     prompts: {
       places: "Stop asking for the values marked NEW, at those places, for how long? Another value, a rotation or a clipboard read still asks.",
       command: "Stop asking for this exact command for how long? If its arguments, its values or any file of its project folder change, it asks again, also when the command itself changes one.",
+      login: "Stop asking for the logins this dialog lists for how long? If a page, a user name, a form or a saved password changes, it asks again.",
     },
     choices: { "15m": "15 minutes", "1h": "1 hour", "8h": "8 hours", always: "Always" },
   },
@@ -602,7 +607,15 @@ const EN: Messages = {
         `Password: the one saved in the Keychain as ${i.item}. zks types it into the password box and submits the form.`,
         i.changed ? `It was saved from ${placeOf("en", i.from)}, but it was changed after that.` : `It was saved from ${placeOf("en", i.from)}.`,
         `Browser: ${browser}. The login stays open there afterwards.`,
-        "zks asks every time.",
+        ...(i.rememberable && i.others.length > 0
+          ? [
+              `"${EN.buttons.remember}" also covers these logins, which do not start now:`,
+              ...i.others.map((o) => `- ${o.name}: user name ${o.user}, page ${o.url}, password saved as ${o.item} (from ${placeOf("en", o.from)}${o.changed ? ", but changed after that" : ""})`),
+            ]
+          : []),
+        i.rememberable
+          ? `"${EN.buttons.remember}" stops asking, for the time you choose, while the page, the user name, the form, the saved password and the browser profile stay the same. Until then zks can log in again without asking: use it for test accounts, not for real ones.`
+          : "zks asks every time.",
       ],
     };
   },
@@ -621,6 +634,7 @@ const ES: Messages = {
     prompts: {
       places: "¿Durante cuánto tiempo dejar de preguntar por los valores marcados NUEVO, en esos lugares? Otro valor, una rotación o una lectura del portapapeles vuelve a preguntar.",
       command: "¿Durante cuánto tiempo dejar de preguntar por este comando exacto? Si cambian sus argumentos, sus valores o cualquier archivo de la carpeta del proyecto, vuelve a preguntar, también cuando lo cambia el propio comando.",
+      login: "¿Durante cuánto tiempo dejar de preguntar por los inicios de sesión de este aviso? Si cambia una página, un usuario, un formulario o una contraseña guardada, vuelve a preguntar.",
     },
     choices: { "15m": "15 minutos", "1h": "1 hora", "8h": "8 horas", always: "Siempre" },
   },
@@ -804,7 +818,15 @@ const ES: Messages = {
         `Contraseña: la guardada en el Llavero como ${i.item}. zks la escribe en el campo de contraseña y envía el formulario.`,
         i.changed ? `Se guardó desde ${placeOf("es", i.from)}, pero se modificó después.` : `Se guardó desde ${placeOf("es", i.from)}.`,
         `Navegador: ${browser}. La sesión queda abierta ahí después.`,
-        "zks pregunta cada vez.",
+        ...(i.rememberable && i.others.length > 0
+          ? [
+              `"${ES.buttons.remember}" también cubre estos inicios de sesión, que no empiezan ahora:`,
+              ...i.others.map((o) => `- ${o.name}: usuario ${o.user}, página ${o.url}, contraseña guardada como ${o.item} (desde ${placeOf("es", o.from)}${o.changed ? ", pero se modificó después" : ""})`),
+            ]
+          : []),
+        i.rememberable
+          ? `"${ES.buttons.remember}" deja de preguntar, por el tiempo elegido, mientras no cambien la página, el usuario, el formulario, la contraseña guardada ni el perfil del navegador. Hasta entonces zks puede volver a iniciar sesión sin preguntar: conviene para cuentas de prueba, no para cuentas reales.`
+          : "zks pregunta cada vez.",
       ],
     };
   },

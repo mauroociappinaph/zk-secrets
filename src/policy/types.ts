@@ -185,6 +185,20 @@ export interface DeployConfig {
   healthUrl?: string;
 }
 
+/** A website login by name, for `zks capture login --name`: the non-secret flags of capture login. A recipe fills what is absent. */
+export interface LoginConfig {
+  recipe?: string;
+  origin?: string;
+  url?: string;
+  user: string;
+  userSelector?: string;
+  passwordSelector?: string;
+  submitSelector?: string;
+  successSelector?: string;
+  /** Keychain item of the password, SERVICE/ACCOUNT. */
+  from: string;
+}
+
 export interface Policy {
   version: 1;
   project: string;
@@ -193,6 +207,7 @@ export interface Policy {
   /** Optional grouping of targets by environment name (e.g., dev, staging, prod). */
   environments?: Record<string, { targets: string[] }>;
   deploy?: DeployConfig;
+  logins?: Record<string, LoginConfig>;
 }
 
 /** One variable written to one target. */

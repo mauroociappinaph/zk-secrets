@@ -26,9 +26,10 @@ import {
   describeTrustKey,
   isTrustActive,
   loadTrust,
+  loginOfTrustKey,
   REMEMBER_CHOICES,
+  rememberTrust,
   saveTrust,
-  TRUST_DURATIONS_MS,
   trustKeyOf,
   updateTrust,
   valueDigest,
@@ -63,7 +64,7 @@ import { detectPolicy } from "./init/detect.ts";
 import { bashCompletion, zshCompletion, fishCompletion } from "./completions/index.ts";
 import { SourceError, clearClipboard, createResolver, readCa } from "./sources/resolve.ts";
 import { sweepDbCredentials } from "./sources/db-credential.ts";
-import { CAPTURE_PROFILE, capture } from "./services/capture-service.ts";
+import { CAPTURE_PROFILE, capture, captureLogin, checkLogins } from "./services/capture-service.ts";
 import { deploy } from "./services/deploy-service.ts";
 
 import {
@@ -157,6 +158,8 @@ const FLAGS_WITH_VALUE = [
   "--submit-selector",
   "--success-selector",
   "--recipe",
+  "--name",
+  "--with",
   "--older-than",
   "--output",
   "--format",
@@ -199,6 +202,9 @@ const COMMAND_FLAGS: Record<string, string[]> = {
     "--url",
   ],
   "capture login": [
+    "--name",
+    "--with",
+    "--policy",
     "--origin",
     "--url",
     "--user",
@@ -336,7 +342,10 @@ async function loadPolicy(deps: Deps, path: string | undefined): Promise<Policy>
   } catch {
     throw new PolicyError([`policy: ${file} is not valid JSON`]);
   }
-  return withAbsolutePaths(validatePolicy(parsed), deps.cwd);
+  const policy = validatePolicy(parsed);
+  const issues = checkLogins(policy.logins ?? {});
+  if (issues.length > 0) throw new PolicyError(issues);
+  return withAbsolutePaths(policy, deps.cwd);
 }
 
 /** File targets are resolved against cwd once, so the dialog, trust key and sink use one absolute path. */
@@ -400,28 +409,6 @@ async function approvalDialog(
 
 function trustIo(deps: Deps): TrustStore {
   return { keychain: deps.keychain, readTrust: deps.readTrust, writeTrust: deps.writeTrust, lockTrust: deps.lockTrust, randomBytes: deps.randomBytes };
-}
-
-/**
- * Trusts from now on a command, or the values approved at each place, and returns when that ends (undefined: never).
- * trust.json is read again here, so what `zks trust remove` dropped while the dialog was open stays dropped. Ended
- * entries are dropped too, and so is what this approval replaces: a command, a place saved before 3.6.1, and an
- * older value of the same name at the same place.
- */
-async function rememberTrust(deps: Deps, approved: Array<{ key: string; values?: TrustedValue[] }>, time: TrustDuration | "always", agent: string): Promise<string | undefined> {
-  const now = deps.now();
-  const until = time === "always" ? {} : { expiresAt: new Date(now.getTime() + TRUST_DURATIONS_MS[time]).toISOString() };
-  const keep = (d: TrustedDestination): TrustedDestination[] => {
-    const replaced = approved.find((a) => a.key === d.key);
-    if (!isTrustActive(d, now.getTime()) || (replaced && d.values === undefined)) return [];
-    const values = d.values?.filter((v) => !replaced?.values?.some((r) => r.name === v.name));
-    return values === undefined ? [d] : values.length === 0 ? [] : [{ ...d, values }];
-  };
-  await updateTrust(trustIo(deps), (destinations) => [
-    ...destinations.flatMap(keep),
-    ...approved.map((a) => ({ ...a, addedAt: now.toISOString(), addedBy: agent, ...until })),
-  ]);
-  return until.expiresAt;
 }
 
 export async function run(argv: string[], deps: Deps): Promise<RunOutput> {
@@ -504,6 +491,11 @@ async function dispatch(argv: string[], deps: Deps, redactor: Redactor): Promise
     case "trust":
       return trust(deps, sub, arg);
     case "capture":
+      if (sub === "login") {
+        // Only a login by name reads the policy.
+        const policy = flags.has("--name") ? await loadPolicy(deps, flags.get("--policy")) : null;
+        return captureLogin(deps, flags, policy?.logins);
+      }
       return capture(deps, sub, flags, redactor, arg);
     case "db-credential":
       return dbCredential(deps, sub, arg, flags);
@@ -957,7 +949,7 @@ async function runCommand(
       if (time !== undefined) {
         let trustError = newKey === null ? "the command was not remembered: its folder is too large, too slow or not readable to check; this run was still approved" : "";
         if (newKey !== null) {
-          await rememberTrust(deps, [{ key: newKey }], time, agent).catch(() => (trustError = "could not remember the command; this run was still approved"));
+          await rememberTrust(trustIo(deps), [{ key: newKey }], time, agent, deps.now()).catch(() => (trustError = "could not remember the command; this run was still approved"));
         }
         // The child owns stdout, so this goes to stderr as one JSON line.
         if (trustError) process.stderr.write(`zks: ${JSON.stringify({ trustError })}\n`);
@@ -1631,7 +1623,7 @@ async function writeOperations(
           const names = new Set(newOps.filter((op) => trustKeyOf(op) === key).map((op) => op.name));
           return { key, values: [...names].map((name) => ({ name, digest: digests.get(name)! })) };
         });
-        const trustedUntil = await rememberTrust(deps, approved, decision, agent);
+        const trustedUntil = await rememberTrust(trustIo(deps), approved, decision, agent, deps.now());
         trustChange = { trusted: newKeys, ...(trustedUntil ? { trustedUntil } : {}) };
       } catch {
         trustChange = { trustError: "could not save the trusted destinations; this apply was still approved" };
@@ -2228,8 +2220,8 @@ async function audit(deps: Deps, sub: string | undefined, flags: Map<string, str
             backupOlder: backupHead.count < current.count,
             backupRecords: backupHead.count,
             currentRecords: current.count,
-            // A command key starts with a 64-character digest that would hide its executable.
-            places: places.slice(0, 15).map((key) => shownText(commandOfTrustKey(key) ?? key, 80)),
+            // A command or login key starts with a 64-character digest that would hide what it is.
+            places: places.slice(0, 15).map((key) => shownText(commandOfTrustKey(key) ?? loginOfTrustKey(key) ?? key, 80)),
             morePlaces: Math.max(0, places.length - 15),
             placesCount: places.length,
           });
@@ -2355,8 +2347,8 @@ async function trust(deps: Deps, sub: string | undefined, key: string | undefine
         valid: state.valid,
         destinations: state.destinations.map((d) => ({
           ...d,
-          // The names only; a command has none (its digest covers its values).
-          ...(commandOfTrustKey(d.key) === null ? { values: d.values?.map((v) => v.name) ?? [] } : {}),
+          // The names only; a command or a login has none (its digest covers them).
+          ...(commandOfTrustKey(d.key) === null && loginOfTrustKey(d.key) === null ? { values: d.values?.map((v) => v.name) ?? [] } : {}),
           ...(d.expiresAt === undefined ? {} : { expired: !isTrustActive(d, deps.now().getTime()) }),
           description: describeTrustKey(d.key) + (coversNothing(d) ? "; saved by an older zks, it covers no value: every write there asks again" : ""),
         })),

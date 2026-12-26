@@ -30,6 +30,7 @@ const HTTPS_URL = /^https:\/\/[\x21-\x7E]{1,190}$/;
 /** Lower case, at least two labels, no scheme, port, path or trailing dot. */
 const DOMAIN_NAME = /^(?=.{4,253}$)[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?(?:\.[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?)+$/;
 const DEPLOY_FIELDS = ["provider", "teamId", "projectId", "branch", "domain", "cli", "variables", "commitVariable", "healthUrl"];
+const LOGIN_FIELDS = ["recipe", "origin", "url", "user", "userSelector", "passwordSelector", "submitSelector", "successSelector", "from"];
 const GIT_BRANCH = /^[A-Za-z0-9_.\/-]{1,250}$/;
 const GITHUB_ENVIRONMENT = /^[A-Za-z0-9_.-]{1,255}$/;
 const RAILWAY_ID = /^[A-Za-z0-9-]{1,64}$/;
@@ -167,10 +168,30 @@ export function validatePolicy(input: unknown): Policy {
     validateVariable(name, spec, targets, variables, issues);
   }
   validateCycles(variables, issues);
+  if (input.logins !== undefined) validateLogins(input.logins, issues);
   if (input.deploy !== undefined) validateDeploy(input.deploy, input as unknown as Policy, variables, issues);
 
   if (issues.length > 0) throw new PolicyError(issues);
   return input as unknown as Policy;
+}
+
+/** The shape only; what each field may hold is checked as the flag it stands for (checkLogins). */
+function validateLogins(logins: unknown, issues: string[]): void {
+  if (!isObject(logins)) {
+    issues.push("logins: must be an object");
+    return;
+  }
+  for (const [name, login] of Object.entries(logins)) {
+    if (!TARGET_KEY.test(name)) issues.push(`logins.${name}: name must match ${TARGET_KEY}`);
+    if (!isObject(login)) {
+      issues.push(`logins.${name}: must be an object`);
+      continue;
+    }
+    for (const [field, value] of Object.entries(login)) {
+      if (!LOGIN_FIELDS.includes(field)) issues.push(`logins.${name}.${field}: unknown field`);
+      else if (typeof value !== "string") issues.push(`logins.${name}.${field}: must be a string`);
+    }
+  }
 }
 
 function validateDeploy(deploy: unknown, policy: Policy, variables: Json, issues: string[]): void {
