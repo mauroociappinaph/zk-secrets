@@ -137,6 +137,21 @@ Usage:
                                               (revoke, asks first). Prints user names only; audited
                                               (action revoke, user=<name> per record, no passwords). The
                                               housekeeping sweep inside apply is not audited
+  zks vault status                            Say whether other programs can read the Keychain items zks knows:
+                                              state off, on, locked or unsupported, and the names of the
+                                              protected and plain ones (never a value)
+  zks vault on                                Make the key of the vault, which macOS gives only to the zks
+                                              launcher. New items and the trust and audit keys of zks are
+                                              protected from then on; remembered approvals ask once more.
+                                              Like protect, it refuses while an older zks runs
+  zks vault protect SERVICE/ACCOUNT... | --all [--except SERVICE/ACCOUNT,...]
+                                              Encrypt items with that key, checking each one and putting the
+                                              old value back on any failure; --all: every item of vault
+                                              status, the tokens of zks included. Another tool that reads the
+                                              item by itself then gets only encrypted text
+  zks vault unprotect SERVICE/ACCOUNT...      Make items readable by every program again; always asks
+  zks vault unlock                            After an upgrade macOS gives the key to the new launcher only once
+                                              you type the login password and choose "Always Allow"
   zks trust list                              Show trusted destinations, the values each one covers (another
                                               value, or another source for the same name, asks again), and
                                               remembered commands and logins
@@ -203,6 +218,12 @@ zks/cpanel_<user>_<host>[_<port>] only with --origin https://<host>[:<port>]; ne
 or a file;
 replacing an item asks first,
 and a replaced item gets its old value back when the capture fails.
+
+Vault: zks opens protected items by itself (vault_locked: the message says what helps; vault_damaged: the value was moved or
+damaged, store it again; vault_key_missing: the key was deleted, so a new item is refused; old_zks_running: end that
+process first). A write keeps an item protected or plain. --plain in capture read, fill, clipboard and file
+leaves a NEW item readable by other programs, for a tool that reads the Keychain by itself. With the vault on, the
+output of a capture says protected true or false.
 
 Exit codes: 0 ok, 1 a write or check failed, 2 usage or policy error, 3 not approved.
 `;

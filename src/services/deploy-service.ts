@@ -20,7 +20,7 @@ import { MAX_LINES, sanitizeLine } from "../gate/dialog.ts";
 import { resolveMessages } from "../gate/messages.ts";
 import { SAFE_PATH, resolveExecutable } from "../platform/exec.ts";
 import { SYSTEM_LIBEXEC, zksPaths } from "../platform/paths.ts";
-import { SANDBOX_EXEC, sandboxProfile } from "../platform/sandbox.ts";
+import { HIDDEN_TEMP_PREFIX, SANDBOX_EXEC, sandboxProfile } from "../platform/sandbox.ts";
 import { secondLimits, stampEntry, stampTree } from "../platform/stamp.ts";
 import { PolicyError } from "../policy/validate.ts";
 import type { DeployConfig, Policy, VariableSpec } from "../policy/types.ts";
@@ -56,8 +56,7 @@ const MAX_SUBJECT = 120;
 /** The credentials file the Vercel CLI reads in its --global-config folder: {"token": "..."}. */
 const CLI_CREDENTIALS = "auth.json";
 const PULLED_VARIABLES = ".env.production.local";
-/** Temporary folders that hold the token; the build cannot reach one, so its own folder has another name. */
-const CREDENTIALS_FOLDER = "zks-deploy-";
+/** The folder of the build itself; one named HIDDEN_TEMP_PREFIX holds the token, and the build cannot reach it. */
 const BUILD_FOLDER = "zks-build-";
 /** Hidden from the build, under the home folder: the Keychain, the logins zks uses and those that open the same accounts. */
 const CREDENTIALS = [
@@ -344,7 +343,7 @@ async function buildProfile(ctx: Context): Promise<string> {
   const [cli, ...programs] = await Promise.all([ctx.vercel, ctx.git, resolveExecutable("node", "/", SAFE_PATH), process.execPath].map((path) => realpath(path ?? "").catch(() => null)));
   const profile = sandboxProfile({
     hidden: [configDir, stateDir, installDir, launcher, SYSTEM_LIBEXEC, ...CREDENTIALS.map((path) => join(home, path))],
-    hiddenPrefix: join(tmpdir(), CREDENTIALS_FOLDER),
+    hiddenPrefix: join(tmpdir(), HIDDEN_TEMP_PREFIX),
     readOnly: [
       join(home, "Library", "LaunchAgents"),
       ...git,
@@ -455,7 +454,7 @@ async function publish(ctx: Context, before: AliasJob | null, redactor: Redactor
 
   /** Runs one CLI command in its own config folder, which exists only meanwhile and holds the token or nothing. The build runs in the sandbox. */
   const cli = async (command: "pull" | "build" | "deploy", args: string[], extra: Record<string, string>, token: string | null, umask?: number): Promise<string> => {
-    const folder = mkdtempSync(join(tmpdir(), command === "build" ? BUILD_FOLDER : CREDENTIALS_FOLDER));
+    const folder = mkdtempSync(join(tmpdir(), command === "build" ? BUILD_FOLDER : HIDDEN_TEMP_PREFIX));
     const line = [ctx.vercel, command, ...args, "--global-config", folder];
     const [program, ...rest] = (command === "build" ? [SANDBOX_EXEC, "-p", ctx.profile, ...line] : line) as [string, ...string[]];
     let res;
@@ -493,7 +492,7 @@ async function publish(ctx: Context, before: AliasJob | null, redactor: Redactor
       // The CLI asks git about the commit: it finds this one first, which starts the real git in the sandbox of the
       // build, where the token cannot be read. The folder has the name of those that hold the token, so the build
       // cannot reach it.
-      const folder = mkdtempSync(join(tmpdir(), CREDENTIALS_FOLDER));
+      const folder = mkdtempSync(join(tmpdir(), HIDDEN_TEMP_PREFIX));
       try {
         writeFileSync(join(folder, "profile"), ctx.profile!, { mode: 0o600 });
         writeFileSync(join(folder, "git"), `#!/bin/sh\nexec ${[SANDBOX_EXEC, "-f", join(folder, "profile"), ctx.git].map(shellQuote).join(" ")} "$@"\n`, { mode: 0o700 });

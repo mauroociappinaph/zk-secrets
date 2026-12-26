@@ -2,8 +2,9 @@
 # Installs zks for the current macOS user:
 #   ~/.local/libexec/zks/<version>/   read-only app (dist, bin, production node_modules, sbom.cdx.json) and
 #                                     tools.json: absolute paths of ego-browser, gh, op and docker
-#   ~/.local/bin/zks                  launcher with node, home and install path baked in; runs
-#                                     node through `env -i` with a fixed PATH
+#   ~/.local/bin/zks                  launcher with node, home and install path baked in; runs node with a fixed
+#                                     environment. A signed program built from launcher/ when Apple's command
+#                                     line tools are there (see zks vault), a shell script otherwise
 #   ~/.config/zks/integrity.json      digest of the install, checked by `zks doctor`
 #   ~/.agents/skills/zks-secrets/     agent skill
 #   ~/AGENTS.md                       global rule between <!-- zks:begin --> and <!-- zks:end -->
@@ -143,7 +144,17 @@ isolated_npm() {
 
 TMP_DIR="$(mktemp -d)"
 BUILD_TMP=""
-trap 'rm -rf "$TMP_DIR"; [ -z "$BUILD_TMP" ] || rm -rf "$BUILD_TMP"' EXIT INT TERM
+finish() {
+  put_back
+  rm -rf "$TMP_DIR"
+  [ -z "$BUILD_TMP" ] || rm -rf "$BUILD_TMP"
+}
+# Nothing to put back until the old app is set aside (see previous:begin).
+put_back() { :; }
+trap finish EXIT
+# A signal must end the script, not only clean up and go on.
+trap 'exit 130' INT
+trap 'exit 143' TERM
 # The build runs as the user, so under sudo its scratch is the user's own; root keeps $TMP_DIR.
 if [ "$(id -u)" = 0 ]; then BUILD_TMP="$(as_user mktemp -d)"; else BUILD_TMP="$TMP_DIR"; fi
 
@@ -156,10 +167,39 @@ as_user npm run build
 [ -f dist/cli.js ] || die "build did not produce dist/cli.js"
 
 printf '==> Installing into %s\n' "$DEST"
-if [ -e "$DEST" ]; then
-  chmod -R u+w "$DEST"
-  rm -rf "$DEST"
-fi
+# previous:begin (test/launcher.test.ts runs this part and the one of the launcher)
+# The old app waits next to the new one until the new launcher is in place. An install that stops before puts it back,
+# so the old launcher keeps working; one that was cut (a power loss) is put back by the next.
+remove_app() {
+  if [ -e "$1" ]; then
+    chmod -R u+w "$1"
+    rm -rf "$1"
+  fi
+}
+PREVIOUS="$LIBEXEC/.previous-${DEST##*/}"
+REPLACING=0
+put_back() {
+  [ "$REPLACING" = 1 ] || return 0
+  REPLACING=0
+  remove_app "$DEST"
+  if [ -e "$PREVIOUS" ]; then mv "$PREVIOUS" "$DEST"; fi
+}
+# Left by an install that was cut while it deleted an app nobody used any more.
+for cut in "$LIBEXEC"/.old-*; do remove_app "$cut"; done
+for cut in "$LIBEXEC"/.previous-*; do
+  if [ -e "$cut" ]; then
+    remove_app "$LIBEXEC/${cut##*/.previous-}"
+    mv "$cut" "$LIBEXEC/${cut##*/.previous-}"
+  fi
+done
+if [ -e "$DEST" ]; then mv "$DEST" "$PREVIOUS"; fi
+REPLACING=1
+# The protected launcher is never replaced by the shell one: its protected items would not open any more.
+PROTECTED=0
+for installed in "$LAUNCHER" "$USER_LAUNCHER"; do
+  if /usr/bin/codesign -dv "$installed" 2>&1 | grep -q '^Identifier=zks-launcher$'; then PROTECTED=1; fi
+done
+# previous:end
 # A system install must be readable by the user: files 644/755 before they turn read-only.
 if [ "$MODE" = system ]; then umask 022; fi
 mkdir -p "$DEST"
@@ -177,30 +217,6 @@ fi
 chmod 755 "$DEST/bin/zks"
 DEST="$(cd "$DEST" && pwd -P)"
 case "$DEST" in *[!A-Za-z0-9/._@+-]*) die "unsupported character in install path $DEST" ;; esac
-
-printf '==> Writing launcher %s\n' "$LAUNCHER"
-mkdir -p "$BIN_DIR"
-if [ -e "$LAUNCHER" ] || [ -L "$LAUNCHER" ]; then
-  chmod u+w "$LAUNCHER" 2>/dev/null || true
-  rm -f "$LAUNCHER"
-fi
-cat >"$LAUNCHER" <<EOF
-#!/bin/sh
-# zks launcher written by install.sh. Do not edit: reinstall with ./install.sh instead.
-# node runs through env -i with only HOME, USER, LOGNAME, LANG, a fixed PATH and the
-# self-declared agent label; node, home and the app path were fixed at install time.
-ulimit -c 0
-if [ -n "\${PI_SESSION_ID:-}" ]; then ZKS_LABEL="pi:\$PI_SESSION_ID"; else ZKS_LABEL="\${AI_AGENT:-}"; fi
-exec /usr/bin/env -i HOME="$USER_HOME" USER="$USER_NAME" LOGNAME="$USER_NAME" LANG=en_US.UTF-8 \\
-  PATH="$SAFE_PATH" ZKS_AGENT_LABEL="\$ZKS_LABEL" \\
-  "$NODE_BIN" --disable-warning=ExperimentalWarning "$DEST/dist/cli.js" "\$@"
-EOF
-chmod 555 "$LAUNCHER"
-if [ "$MODE" = system ]; then
-  chown root:wheel "$LAUNCHER"
-  (umask 022 && printf '%s\n' "$BIN_DIR" >/etc/paths.d/zks)
-  chown root:wheel /etc/paths.d/zks
-fi
 
 # zks never looks these up on PATH at run time: their absolute paths are fixed now, inside the
 # install, before it turns read-only, so the integrity digest covers them. Missing tool: null.
@@ -231,6 +247,80 @@ DOCKER_PATH="$(tool_path docker "$SAFE_PATH")"
 printf '{\n  "ego-browser": %s,\n  "gh": %s,\n  "op": %s,\n  "docker": %s\n}\n' "$EGO_PATH" "$GH_PATH" "$OP_PATH" "$DOCKER_PATH" >"$DEST/tools.json"
 chmod 444 "$DEST/tools.json"
 printf '    ego-browser: %s\n    gh: %s\n    op: %s\n    docker: %s\n' "$EGO_PATH" "$GH_PATH" "$OP_PATH" "$DOCKER_PATH"
+
+XCODE_SELECT=/usr/bin/xcode-select
+# launcher:begin (test/launcher.test.ts runs this part with fakes)
+# With Apple's command line tools the launcher is a small signed program (launcher/main.swift) that checks the app and
+# may hold the key of the vault, and node runs from a copy in the app that no debugger can read. Without them it is a
+# shell script and `zks vault` is not available. This comes after the last file of the app: its digest is compiled in.
+LAUNCHER_KIND=script
+WHY=""
+# Builds $TMP_DIR/zks and proves that it starts; otherwise WHY says what failed.
+build_native() {
+  "$XCODE_SELECT" -p >/dev/null 2>&1 || {
+    WHY="swiftc and codesign are missing; run xcode-select --install and install again"
+    return 1
+  }
+  WHY="$(/bin/sh "$REPO/launcher/build.sh" node "$NODE_BIN" "$TMP_DIR/node" 2>&1)" || return 1
+  WHY="$(mv -f "$TMP_DIR/node" "$DEST/bin/node" 2>&1)" || return 1
+  NODE_BIN="$DEST/bin/node"
+  WHY="$(mkdir "$TMP_DIR/swift" 2>&1)" || return 1
+  DIGEST="$(ZKS_DEST="$DEST" "$NODE_BIN" --input-type=module -e '
+import { join } from "node:path";
+import { pathToFileURL } from "node:url";
+const { OWN_NODE, digestTree } = await import(pathToFileURL(join(process.env.ZKS_DEST, "dist/platform/integrity.js")).href);
+process.stdout.write(digestTree(process.env.ZKS_DEST, OWN_NODE).digest);
+' 2>"$TMP_DIR/swift/why")" || {
+    WHY="the digest of the app could not be made: $(cat "$TMP_DIR/swift/why")"
+    return 1
+  }
+  WHY="$(/bin/sh "$REPO/launcher/build.sh" launcher "$DEST" "$USER_HOME" "$USER_NAME" "$SAFE_PATH" "$DIGEST" zks "$TMP_DIR/swift" "$TMP_DIR/zks" 2>&1)" || return 1
+  # The old launcher is only replaced by one that works.
+  WHY="$("$TMP_DIR/zks" --version 2>&1)" || WHY="${WHY:-it ended without a word}"
+  [ "$WHY" = "$VERSION" ] || {
+    WHY="the new launcher does not start: $WHY"
+    return 1
+  }
+}
+if build_native; then
+  LAUNCHER_KIND=native
+elif [ "$PROTECTED" = 1 ]; then
+  die "the protected launcher could not be built, so nothing was replaced and the installed zks stays as it was: $WHY"
+else
+  printf '    no protected launcher, so zks vault is not available: %s\n' "$WHY"
+fi
+
+printf '==> Writing launcher %s\n' "$LAUNCHER"
+mkdir -p "$BIN_DIR"
+NEW_LAUNCHER="$BIN_DIR/.zks.new"
+rm -f "$NEW_LAUNCHER"
+if [ "$LAUNCHER_KIND" = native ]; then
+  cp "$TMP_DIR/zks" "$NEW_LAUNCHER"
+else
+  cat >"$NEW_LAUNCHER" <<EOF
+#!/bin/sh
+# zks launcher written by install.sh. Do not edit: reinstall with ./install.sh instead.
+# node runs through env -i with only HOME, USER, LOGNAME, LANG, a fixed PATH and the
+# self-declared agent label; node, home and the app path were fixed at install time.
+ulimit -c 0
+if [ -n "\${PI_SESSION_ID:-}" ]; then ZKS_LABEL="pi:\$PI_SESSION_ID"; else ZKS_LABEL="\${AI_AGENT:-}"; fi
+exec /usr/bin/env -i HOME="$USER_HOME" USER="$USER_NAME" LOGNAME="$USER_NAME" LANG=en_US.UTF-8 \\
+  PATH="$SAFE_PATH" ZKS_AGENT_LABEL="\$ZKS_LABEL" \\
+  "$NODE_BIN" --disable-warning=ExperimentalWarning "$DEST/dist/cli.js" "\$@"
+EOF
+fi
+chmod 555 "$NEW_LAUNCHER"
+if [ "$MODE" = system ]; then chown root:wheel "$NEW_LAUNCHER"; fi
+mv -f "$NEW_LAUNCHER" "$LAUNCHER"
+# From here on the new app is the one in use.
+REPLACING=0
+if [ -e "$PREVIOUS" ]; then mv "$PREVIOUS" "$LIBEXEC/.old-${DEST##*/}"; fi
+remove_app "$LIBEXEC/.old-${DEST##*/}"
+if [ "$MODE" = system ]; then
+  (umask 022 && printf '%s\n' "$BIN_DIR" >/etc/paths.d/zks)
+  chown root:wheel /etc/paths.d/zks
+fi
+# launcher:end
 
 if [ "$MODE" = system ]; then
   chown -R root:wheel "$DEST"
@@ -331,4 +421,11 @@ case ":$PATH:" in
   *) printf '\nAdd %s to your PATH, for example in ~/.zshrc:\n  export PATH="%s:$PATH"\n' "$BIN_DIR" "$BIN_DIR" ;;
 esac
 printf '\nNext: ask your agent to set up secrets; it creates and captures provider tokens itself with zks capture.\n'
+# This script never makes macOS ask for the password: only the person runs the command that does.
+case "$DOCTOR" in
+  *'"vault": "locked"'*)
+    printf '\nThe vault is locked: macOS gives its key only to the launcher that made it, and this one is new.\n'
+    printf 'Run: zks vault unlock\nType your login password when macOS asks and choose "Always Allow". Until then zks cannot open protected items.\n'
+    ;;
+esac
 [ "$INSTALL_STATUS" = "ok" ] || die "install status is \"$INSTALL_STATUS\", expected \"ok\""

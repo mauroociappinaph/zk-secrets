@@ -1,5 +1,4 @@
 import { randomBytes } from "node:crypto";
-import { readFileSync } from "node:fs";
 import { mkdir, readFile, writeFile } from "node:fs/promises";
 import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
@@ -13,7 +12,9 @@ import { ZKS_KEYCHAIN_SERVICE, createKeychain, type Keychain } from "../platform
 import { SYSTEM_LIBEXEC, installLayout, zksPaths } from "../platform/paths.ts";
 import { fixPermissions } from "../platform/permissions.ts";
 import { NO_PINS, TOOLS_FILE, TOOL_NAMES, parseToolPins, pinnedExec, resolveTools, sha256File, type ToolPaths, type ToolPins } from "../platform/tools.ts";
-import { createTrustFile } from "../policy/trust-file.ts";
+import { createTrustFile, lockVaultFile } from "../policy/trust-file.ts";
+import { installedFile, type VaultHandoff } from "../vault/handoff.ts";
+import { createVault, isLocked, itemWasProtected, vaultWasOn } from "../vault/vault.ts";
 import { coversNothing, isTrustActive, loadTrust } from "../policy/trust.ts";
 import { TokenBucketRateLimiter } from "../rate-limit/rate-limiter.ts";
 import { TOKEN_ACCOUNTS, type Deps, type ZksConfig } from "../core/types.ts";
@@ -28,7 +29,7 @@ const appRoot = join(dirname(fileURLToPath(import.meta.url)), "..", "..");
 function loadTools(): { tools: ToolPaths; pins: ToolPins; source: "tools.json" | "safe-path" } {
   let text: string | null = null;
   try {
-    text = readFileSync(join(appRoot, TOOLS_FILE), "utf8");
+    text = installedFile(appRoot, TOOLS_FILE).toString("utf8");
   } catch (error) {
     if ((error as NodeJS.ErrnoException).code !== "ENOENT") text = "";
   }
@@ -61,7 +62,7 @@ export interface McpIdentity {
 
 /** Builds the same Deps as main.ts, but without macOS dialogs: human.approve always returns false,
  * so any operation requiring approval returns a structured not_approved result instead of a dialog. */
-export async function buildMcpDeps(identity: McpIdentity, keychainOverride?: Keychain): Promise<Deps> {
+export async function buildMcpDeps(identity: McpIdentity, keychainOverride?: Keychain, handoff: VaultHandoff = { state: "unsupported", key: null }): Promise<Deps> {
   const paths = zksPaths(identity.home);
   const readConfig = async (): Promise<ZksConfig> => {
     try {
@@ -77,8 +78,13 @@ export async function buildMcpDeps(identity: McpIdentity, keychainOverride?: Key
     warn: () => {},
   });
   // Tests pass their own Keychain: the real one needs macOS and would read the developer's items.
-  const keychain = keychainOverride ?? createKeychain(exec);
-  const pkg = JSON.parse(await readFile(join(appRoot, "package.json"), "utf8")) as { version: string };
+  const vault = createVault(keychainOverride ?? createKeychain(exec), handoff, {
+    lock: () => lockVaultFile(paths),
+    used: () => vaultWasOn(() => openAuditStore(paths.auditDb)),
+    recorded: (item) => itemWasProtected(() => openAuditStore(paths.auditDb), item),
+  });
+  const { keychain } = vault;
+  const pkg = JSON.parse(installedFile(appRoot, "package.json").toString("utf8")) as { version: string };
 
   const deps: Deps = {
     version: pkg.version,
@@ -89,6 +95,7 @@ export async function buildMcpDeps(identity: McpIdentity, keychainOverride?: Key
     exec,
     tools,
     keychain,
+    vault,
     human: {
       unattended: true,
       // The MCP server has no GUI: every approval is refused. This matches the contract
@@ -133,7 +140,7 @@ export async function buildMcpDeps(identity: McpIdentity, keychainOverride?: Key
       const store = openAuditStore(paths.auditDb);
       const audit = { ...store.verify(anchor ?? undefined), anchored: anchor !== null };
       store.close();
-      const trust = await loadTrust({ keychain, ...trustFile }).catch(() => ({ valid: false, destinations: [] }));
+      const trust = await loadTrust({ keychain, ...trustFile }).catch((error: unknown) => ({ valid: false, destinations: [], locked: isLocked(error) }));
       return {
         version: pkg.version,
         platform: process.platform,
@@ -159,7 +166,9 @@ export async function buildMcpDeps(identity: McpIdentity, keychainOverride?: Key
         tokens,
         audit: { path: paths.auditDb, ...audit },
         mirror: { sheetsWebhook: Boolean((await readConfig()).sheets?.webhookUrl) },
-        trust: trust.valid ? "ok" : "invalid",
+        trust: trust.valid ? "ok" : "locked" in trust && trust.locked ? "locked" : "invalid",
+        // Only once the vault was turned on, so the report of an install without it stays the same.
+        ...(vault.state !== "off" && vault.state !== "unsupported" ? { vault: vault.state } : {}),
         // A place may have several entries, one per approval.
         trustedDestinations: new Set(trust.destinations.filter((d) => isTrustActive(d, Date.now()) && !coversNothing(d)).map((d) => d.key)).size,
       };

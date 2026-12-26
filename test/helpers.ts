@@ -14,12 +14,14 @@ import { createFileIo } from "../src/platform/files.ts";
 import type { Keychain } from "../src/platform/keychain.ts";
 import type { ToolPaths } from "../src/platform/tools.ts";
 import { zksPaths } from "../src/platform/paths.ts";
-import { lockTrustFile } from "../src/policy/trust-file.ts";
+import { lockTrustFile, lockVaultFile } from "../src/policy/trust-file.ts";
 import type { RememberKind, TrustFile } from "../src/policy/trust.ts";
 import type { Deps, ZksConfig } from "../src/run.ts";
 import { TokenBucketRateLimiter } from "../src/rate-limit/rate-limiter.ts";
 import { SecretBuffer } from "../src/secret/secret-buffer.ts";
 import { createSinks } from "../src/sinks/index.ts";
+import type { VaultHandoff } from "../src/vault/handoff.ts";
+import { createVault, itemWasProtected, vaultWasOn } from "../src/vault/vault.ts";
 import type { AwsClient, AwsClientFactory } from "../src/sinks/types.ts";
 
 export const CANARY = "zks-canary-7f3a9c2e51d4";
@@ -207,6 +209,8 @@ export function harness(
     fetch?: Parameters<typeof fakeFetch>[0];
     exec?: Parameters<typeof fakeExec>[0];
     aws?: Parameters<typeof fakeAws>[0];
+    /** What the launcher handed over; by default no protected launcher started zks. */
+    vault?: VaultHandoff;
   } = {},
 ): TestHarness {
   const dir = tempDir();
@@ -219,6 +223,11 @@ export function harness(
   const fetch = fakeFetch(options.fetch ?? providerResponse);
   const aws = fakeAws(options.aws);
   const keychain = fakeKeychain(options.keychain);
+  const vault = createVault(keychain.keychain, options.vault ?? { state: "unsupported", key: null }, {
+    lock: () => lockVaultFile(zksPaths(home)),
+    used: () => vaultWasOn(() => h.deps.openAudit()),
+    recorded: (item) => itemWasProtected(() => h.deps.openAudit(), item),
+  });
   const human = fakeHuman({ approve: options.approve, prompt: options.prompt, decision: options.decision });
   const h: TestHarness = {
     dir,
@@ -248,7 +257,8 @@ export function harness(
     now: () => new Date("2026-11-04T12:00:00.000Z"),
     exec: exec.exec,
     tools: { ...TEST_TOOLS },
-    keychain: keychain.keychain,
+    keychain: vault.keychain,
+    vault,
     human: human.human,
     lang: options.lang ?? "en",
     fetch: fetch.fetch,

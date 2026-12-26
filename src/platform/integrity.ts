@@ -9,15 +9,18 @@ export interface IntegrityManifest {
   files: number;
 }
 
-/** Walks root and returns one SHA-256 over every file path and content, in sorted order. */
-export function digestTree(root: string): { digest: string; files: number } {
+/** The copy of node of a protected install: macOS checks its signature while it runs, so the launcher does not read it. */
+export const OWN_NODE = "bin/node";
+
+/** Walks root and returns one SHA-256 over every file path and content, in sorted order; `except` is left out. */
+export function digestTree(root: string, except?: string): { digest: string; files: number } {
   const paths: string[] = [];
   const walk = (dir: string) => {
     for (const entry of readdirSync(dir).sort()) {
       const full = join(dir, entry);
       const stat = statSync(full);
       if (stat.isDirectory()) walk(full);
-      else if (stat.isFile()) paths.push(full);
+      else if (stat.isFile() && relative(root, full) !== except) paths.push(full);
     }
   };
   walk(root);

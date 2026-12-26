@@ -7,6 +7,20 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+- **`zks vault`: Keychain items that other programs of your user cannot read.** `vault on` makes a key that macOS gives only to the zks launcher; `vault protect SERVICE/ACCOUNT...` or `--all [--except ...]` encrypts items with it, `vault unprotect` puts them back (always asks), `vault status` lists them and `vault unlock` is needed once after each upgrade. zks opens protected items by itself and shows no new prompt. It refuses while an older zks runs (`old_zks_running`), because that one would take encrypted text for a value. New errors: `vault_locked`, `vault_damaged`, `vault_key_missing`, `vault_busy`, `item_changed`. It is off until you turn it on.
+- `--plain` in `zks capture read`, `fill`, `clipboard` and `file`: with the vault on, leave a new item readable by a tool that uses the Keychain by itself. With the vault on, the output of a capture says `protected`.
+
+### Changed
+- With Apple's command line tools and the Node of nodejs.org, `./install.sh` builds a small signed launcher and runs zks with its own copy of Node, which other programs cannot debug. Before each command the launcher reads the installed files once, refuses with `install_modified` when one changed (`start_failed` when it could not check them), and runs exactly the bytes it checked, from memory (about 0.07 s): a file changed afterwards, or a module outside the install, is never used. macOS ends any other program in the place of that Node; this needs macOS 14.4. Otherwise the shell launcher of always is installed, except over a protected one: then the install stops and leaves the old one working.
+
+### Security
+- With the vault on, zks believes only a protected `zks/trust-hmac` and `zks/audit-head`. `vault on` protects both and forgets the remembered approvals, which ask once more. For protected items, the audit record that lets `fill --from` skip the dialog carries a proof that other programs cannot make.
+- The build of `zks deploy` cannot start the launcher or reach the sockets of a capture.
+
+### Fixed
+- A plain value too long for `security` (about 2,000 bytes) is refused before the Keychain is touched. Before, zks reported the failure but a cut value could stay in a new item.
+
 ## [3.8.0] - 2026-12-25
 
 ### Added
