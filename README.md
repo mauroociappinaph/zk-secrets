@@ -72,6 +72,7 @@ Newest first; the full history is in [CHANGELOG.md](./CHANGELOG.md).
 
 | Feature (version) | What it does | Where to read |
 | --- | --- | --- |
+| Remember logins (3.7.0) | **Remember...** for one exact `zks capture login`, 15 minutes or 1 hour, and logins by name in the policy, so several accounts are approved in one dialog | [Login](#login-capture-login) |
 | Confined build and folder checks (3.6.2) | The build of `zks deploy` runs in a macOS sandbox with no access to the Keychain, the zks folders, the Vercel token or your other logins; a remembered command also covers its whole project folder | [Deploy](#deploy), [Run](#run) |
 | Remember exact values (3.6.1) | A remembered place covers only the values you approved there; any other secret, or another source for the same name, asks | [Trusted destinations](#trusted-destinations) |
 | `zks deploy` (3.6.0) | Publish a commit on Vercel with one dialog: checks the output for secrets and source maps, publishes only when ready, and puts the previous version back when the health check fails. Not yet run against a real Vercel project | [Deploy](#deploy) |
@@ -160,7 +161,10 @@ zks capture login --origin ORIGIN --url URL --user USERNAME --user-selector CSS 
                   --submit-selector SELECTOR --from SERVICE/ACCOUNT [--success-selector CSS] [--recipe NAME]
                   [--agent LABEL] (--isolated | --space ID --page LABEL)
                                             Log the browser into a site with a stored password
-                                            (never shown); always asks first
+                                            (never shown); asks first, unless you remembered that login
+zks capture login --name NAME [--with NAME,NAME] [--policy FILE] [--agent LABEL] (--isolated | --space ID --page LABEL)
+                                            Same, for logins declared in the policy; one dialog can
+                                            cover several accounts
 zks capture clipboard --store SERVICE/ACCOUNT
                                             Store the macOS clipboard in a Keychain item, then clear it
                                             if unchanged; always asks first
@@ -387,7 +391,7 @@ Other dialogs, in the same style (the text is the same in both languages, transl
 | `zks capture clipboard`, `capture file` | `zks wants to save what is on the clipboard in the Keychain as SERVICE/ACCOUNT.` (or the file and its size). With an existing item: `zks wants to REPLACE the secret saved ...`. |
 | `zks capture read`/`fill` over an existing item | `zks wants to REPLACE the secret saved in the Keychain as SERVICE/ACCOUNT.` and where the new value comes from. |
 | `zks capture fill --from` | `zks wants to type the secret saved as SERVICE/ACCOUNT into the website https://....`, where it was saved from. |
-| `zks capture login` | `zks wants to log in to https://....` with the page, user name, where the password comes from and the browser. |
+| `zks capture login` | `zks wants to log in to https://....` with the page, user name, where the password comes from and the browser. **Remember...** offers 15 minutes or 1 hour, and with `--with` it also covers the other logins the dialog lists. |
 | `zks auth set`/`delete` | `Paste the vercel token. It is saved in the macOS Keychain and never shown again.` / `zks wants to delete the saved vercel token from the Keychain.` |
 | `zks audit import` / `restore` | `zks wants to add N records from a file to its audit log` / `zks wants to REPLACE its audit log, its list of remembered places and its tamper check with the ones in a backup.` with WARNING lines first when the backup is older or differs. |
 | `zks config set`/`unset` | `zks wants to send a copy of its audit log (names, places and times, never values) to this Google Sheets address: ...`, or to use/stop using a separate browser profile for captures. |
@@ -415,10 +419,11 @@ Places remembered before 3.6.1 do not say which values you approved: they cover 
 | `dotenv:<absolute path>` | that one `.env` file |
 | `cpanel:<user>@<origin>:<path>` | that one `.env` file of that cPanel account |
 | `run:<sha256>:<absolute executable>` | not a destination: that one exact `zks run` command, for 15 minutes or 1 hour (see [Run](#run)) |
+| `login:<sha256>:<service>/<account>@<origin>` | not a destination: that one exact `zks capture login`, for 15 minutes or 1 hour (see [Login](#login-capture-login)) |
 
 Keys trusted before this format (`vercel:<teamId>`) no longer match any write; `zks trust list` describes them as an old Vercel key format and `zks trust remove <key>` drops them. The keys live in `~/.config/zks/trust.json` (mode `600`), signed with HMAC-SHA256 by a key in the Keychain item `zks`/`trust-hmac`. A file that is unparsable or whose signature does not match trusts nothing: every write asks again and `apply` and `doctor` report `trust: "invalid"`. `zks trust list` shows the keys and, in `values`, the names each one covers; `zks trust remove <key>` drops every entry of that key without a dialog. Remember, remove and `zks audit restore` change the file one at a time under a lock (`~/.local/state/zks/trust.lock`) and replace it whole, so a remove is never undone by another zks process and an interrupted write leaves the old file. A lock that is not free in 5 seconds is an error and nothing is remembered. A `trust.json` that is a symlink is refused when zks has to change it.
 
-A timed trust stores its end as `expiresAt`, inside the signed entry: changing or removing it invalidates the whole file. `apply` reports it as `trustedUntil`. From that moment its values are NEW again and the next apply asks; using the place does not extend the time. `zks trust list` shows `expiresAt` and `expired` for timed entries (expired ones are dropped the next time a place is remembered); `zks trust remove <key>` ends one early. The time is measured with the Mac's clock. zks 3.3.0 and older cannot verify a file with a timed entry, nor 3.6.0 and older one with `values`: they trust nothing and ask every time.
+A timed trust stores its end as `expiresAt`, inside the signed entry: changing or removing it invalidates the whole file. `apply` reports it as `trustedUntil`. From that moment its values are NEW again and the next apply asks; using the place does not extend the time. `zks trust list` shows `expiresAt` and `expired` for timed entries (expired ones are dropped the next time a place is remembered); `zks trust remove <key>` ends one early. The time is measured with the Mac's clock. zks 3.6.2 and older list a remembered login as an unknown destination and never use it. zks 3.3.0 and older cannot verify a file with a timed entry, nor 3.6.0 and older one with `values`: they trust nothing and ask every time.
 
 ## Rotate
 
@@ -736,13 +741,55 @@ zks capture login --origin https://app.example.com --url https://app.example.com
   --success-selector "[data-test=dashboard]" --from example/password --space 7 --page p1
 ```
 
-- The approval dialog opens on **every** login (no Remember..., no trust): it names the website, the page, the user name, the Keychain entry and what happens ("zks types it into the password box and submits the form"), where the password was saved from, and the browser (window and page, or the separate profile). Denial exits 3, is audited `denied` and reads nothing. A dialog line over 420 characters is `dialog_too_long` (exit 2): shorten `--url`, `--user` or the `--from` item name.
+- The approval dialog opens unless you remembered that exact login (see [Remembered logins](#remembered-logins)): it names the website, the page, the user name, the Keychain entry and what happens ("zks types it into the password box and submits the form"), where the password was saved from, and the browser (window and page, or the separate profile). Denial exits 3, is audited `denied` and reads nothing. A dialog line over 420 characters is `dialog_too_long` (exit 2): shorten `--url`, `--user` or the `--from` item name.
 - The script (same guarantees as `fill --from`): goes to `--url` (on `--origin`; a pinned `zks` item is never used, any other origin is allowed because you approve it), checks the origin, sets the user field (exactly one non-password input) to the username, then fills the password field through fill's path (one `<input type="password">`, Keychain read inside ego, typed through the keyboard, never in the script, argv, env, output or audit), clicks `--submit-selector` and waits up to 15 s for the page to settle. A failure before the submit blanks the password field and leaves the page on `about:blank`. A pending result with the password field still on the page (the click did not submit, or the form came back) blanks that field before zks reports; the page itself stays.
 - Result, exit 0: `{ok: true, command: "capture", mode: "login", origin, from, loggedIn, finalOrigin, pending?, auditId, mirror}`. `loggedIn` is true when `--success-selector` is given and found (it wins over captcha and code-input detection), or, without it, when the password field is gone and no one-time-code input or captcha shows. A captcha frame or code input counts only if it appeared after the submit or the page changed (another URL, or the password field is gone); one already on the login page (an invisible reCAPTCHA, a phone field) does not. Otherwise `loggedIn: false` with `pending`: `captcha` (an iframe whose host contains `captcha`, or a `/recaptcha/` frame), `2fa` (an `input` of type `tel` or `number`, or `autocomplete="one-time-code"`) or `unknown` (the password field is still there on the same page after 15 s: wrong password, or the page did not react). Pending is not an error: the human finishes the 2FA or captcha in the browser. With `--isolated`, a pending login keeps its page open in the capture profile (`task.finish({ keep: [page] })`) and the output adds `space` (`zks-capture-<hex>`) and `page`, so the human finishes the challenge there; a logged-in or failed isolated login closes the space as before. Give `--success-selector` when the logged-in page has number or phone inputs, or they read as `2fa`.
 - Leaving `--origin` during the flow (a login wall on another origin, an SSO hop) is `login_redirected` (exit 1) with `finalOrigin` (the origin only, never the path). Other errors as `fill`: `not_found` (item, user field or submit), `not_password_field`, `keychain_failed`, `browser_failed`, `isolated_profile_*`.
 - Recipes: `--recipe NAME` fills the flags you did not give; explicit flags win. `zks capture recipes` lists them as JSON. `hostgator` (`https://www.hostgator.com/my-account/login`, `#userLoginName`, `#password`, `button[type=submit]`; the form was checked on the live page, the login itself was not run); `cpanel` (your own host, so it needs `--origin`; `--url` defaults to `<origin>/`; `#user`, `#pass`, `#login_submit`); `github` (`https://github.com/login`, `#login_field`, `#password`, `input[type=submit]`); `vercel` (`https://vercel.com/login`, `input[name=email]`, `input[name=password]`, `button[type=submit]`); `railway` (`https://railway.com/login`, `input[name=email]`, `input[name=password]`, `button[type=submit]`); `supabase` (`https://supabase.com/dashboard/sign-in`, `input[type=email]`, `input[type=password]`, `button[type=submit]`); `netlify` (`https://app.netlify.com/login`, `input[name=email]`, `input[name=password]`, `button[type=submit]`); `cloudflare` (`https://dash.cloudflare.com/login`, `input[name=email]`, `input[name=password]`, `button[type=submit]`); `hostinger` (hPanel, `https://auth.hostinger.com/login`, `input[type=email]`, `input[type=password]`, `button[type=submit]`; the form could not be inspected, and a successful login lands on `https://hpanel.hostinger.com`, another origin, so it ends `login_redirected` until recipes can declare a landing origin). With `hostinger`, use `--space ID --page p1`, not `--isolated` (an isolated `login_redirected` closes its space). `login_redirected` with `finalOrigin` exactly `https://hpanel.hostinger.com` only means probably logged in: snapshot the page and continue only if it shows the hPanel dashboard and no login form; any other `finalOrigin`, or a login form, is a failure. The password was typed only into auth.hostinger.com. All are `verified: false`: the selectors come from public documentation and are confirmed on the first real run; if one does not match, pass that flag explicitly.
 - Audit: `provider: "capture"`, `action: "capture"`, `sourceKind: "capture-login"`, `target: <origin>`, `variableName: "<service>/<account>"`, result `applied` (the form was submitted, logged in or pending), `denied` or `failed`. The username is not recorded.
 - Honest limit: the logged-in session then lives in that browser profile, and an agent driving the profile can use it. Prefer `--isolated` (the session stays in the capture profile, not the agent's; the space is closed afterwards, except the page of a pending login, which stays open for the human to finish the 2FA or captcha in that profile) and log out when done. The username appears in the dialog and in the script piped to ego.
+
+#### Remembered logins
+
+An agent that tests an app as several users logs in many times. Declare those accounts once in `zks.policy.json` (names, never passwords):
+
+```json
+{
+  "logins": {
+    "patient": {
+      "origin": "https://staging.example.com",
+      "url": "https://staging.example.com/login",
+      "user": "patient@example.com",
+      "userSelector": "#email",
+      "passwordSelector": "#password",
+      "submitSelector": "button[type=submit]",
+      "from": "example-staging/patient"
+    },
+    "doctor": {
+      "origin": "https://staging.example.com",
+      "url": "https://staging.example.com/login",
+      "user": "doctor@example.com",
+      "userSelector": "#email",
+      "passwordSelector": "#password",
+      "submitSelector": "button[type=submit]",
+      "from": "example-staging/doctor"
+    }
+  }
+}
+```
+
+```sh
+zks capture login --name patient --with doctor --space 7 --page p1   # one dialog, both accounts
+zks capture login --name doctor --space 7 --page p1                  # no dialog while it is remembered
+```
+
+- `logins` goes next to `targets` and `variables`. Fields: `user` and `from` (required), `origin`, `url`, `userSelector`, `passwordSelector`, `submitSelector`, `successSelector` and `recipe`, which fills the ones you leave out. They follow the rules of the flags of the same name, and `zks validate` checks them. `--name` cannot be mixed with those flags.
+- **Approve this time** covers only the login being started. **Remember...** covers it and every login of `--with`, for 15 minutes or 1 hour, never always. It also works without a policy, for the one login of the flags.
+- A remembered login is exact: another website, page, user name, selector, Keychain item, a new password in that item, or another browser profile asks again. The browser window does not matter. An item whose modification time zks cannot read is never remembered. If one login of `--with` has such an item, the dialog offers only **Deny** and **Approve**, for the login being started.
+- A login that did not ask says `approval: "trusted"` and is audited the same way; the one you remembered says `trustedUntil`. `zks trust list` shows remembered logins without the user name and `zks trust remove <key>` ends one early.
+- **What you accept:** until the time ends, any agent on this Mac can log in again with those accounts without asking. Use it for test accounts, not for real ones.
+- Start the first login alone and wait for your answer: logins started at the same time, before anything is remembered, each open a dialog.
+- One browser profile holds one session per website. Logging in as `doctor` ends the session of `patient` there, so do not run tasks for different accounts of one site at the same time in one profile.
 
 - Every capture is audited: `provider: "keychain"`, `action: "capture"`, `target: "<service>/<account>"`, `environment: <origin>`, `sourceKind: capture-read|capture-generate|capture-from`, result `applied`, `failed` or `denied` (a login is recorded as above). Like `apply`, every capture then pushes pending records to the Sheets mirror (best effort) and reports it in `mirror`.
 

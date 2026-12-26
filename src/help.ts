@@ -77,11 +77,16 @@ Usage:
                     --submit-selector SELECTOR --from SERVICE/ACCOUNT [--success-selector CSS] [--recipe NAME]
                     [--agent LABEL] (--isolated | --space ID --page LABEL)
                                               Log the browser into a site: sets the user field, types the
-                                              stored password (never shown), submits; always asks first.
+                                              stored password (never shown), submits. Asks first, unless you
+                                              remembered that exact login for 15 minutes or 1 hour.
                                               Exit 0 with loggedIn true, or false with pending 2fa|captcha|
                                               unknown (the human finishes in the browser; --isolated keeps
                                               that page open and adds space and page); login_redirected
                                               (exit 1) when the page leaves --origin
+  zks capture login --name NAME [--with NAME,NAME] [--policy FILE] [--agent LABEL] (--isolated | --space ID --page LABEL)
+                                              Same, for a login declared in "logins" of the policy; the dialog
+                                              also lists the ones of --with, so Remember... covers them all.
+                                              Approving only this time covers just NAME
   zks capture clipboard --store SERVICE/ACCOUNT
                                               Store the macOS clipboard in a Keychain item (one trailing
                                               newline dropped), then clear the clipboard if unchanged;
@@ -129,8 +134,8 @@ Usage:
                                               housekeeping sweep inside apply is not audited
   zks trust list                              Show trusted destinations, the values each one covers (another
                                               value, or another source for the same name, asks again), and
-                                              remembered commands
-  zks trust remove <key>                      Stop trusting a destination (every value) or command (no dialog needed)
+                                              remembered commands and logins
+  zks trust remove <key>                      Stop trusting a destination (every value), command or login (no dialog needed)
   zks config show
   zks config set sheets-webhook <url>         Apps Script /exec URL for the audit mirror
   zks config unset sheets-webhook
