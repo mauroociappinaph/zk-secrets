@@ -383,6 +383,19 @@ test("S3: without a code submit selector the page submits by itself, also while 
   assert.deepEqual(away.result, { ok: false, code: "login_redirected", finalOrigin: "https://sso.example" });
 });
 
+test("S5: a page that submits by itself, refuses the code and empties its input is pending 2fa, and the page stays", async () => {
+  const res = await login({ onType: (site) => { for (const n of site.nodes) if (n instanceof FakeInput) n.value = ""; } }, { submit: null });
+  assert.deepEqual(res.result, PENDING("2fa"));
+  assert.ok(!res.events.includes("goto:about:blank"));
+});
+
+test("S9: only a login with a code gets the longer process timeout", async () => {
+  const { captureTimeout } = await import("../src/capture/run.ts");
+  const base = { url: "u", user: "u", userSelector: "#u", submitSelector: "#s", successSelector: null };
+  const code = { service: "s", account: "a", selector: "#c", submitSelector: null };
+  assert.deepEqual([captureTimeout({}), captureTimeout({ login: base }), captureTimeout({ login: { ...base, code } })], [120_000, 120_000, 180_000]);
+});
+
 test("S3: a code input already on the login page counts only once the page changed", async () => {
   const same = await login({ extra: [new FakeInput("#code")], onClick: () => undefined });
   assert.deepEqual([same.result, same.items, same.site.typed.length], [PENDING("unknown"), ["site/password"], 1]);

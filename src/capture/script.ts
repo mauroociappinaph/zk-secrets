@@ -451,10 +451,11 @@ function prepareCode({ selector, expected }) {
   return document.activeElement === node ? "ready" : "browser_failed";
 }
 
-/** Runs after typing: whether the input holds 6 digits; null when the page already moved on. */
-function holdsCode({ selector, expected }) {
+/** Runs after typing: whether the input holds 6 digits; null when the page already moved on, or took the code and emptied its input. */
+function holdsCode({ selector, expected, submitsItself }) {
   const nodes = document.querySelectorAll(selector);
   if (document.location.origin !== expected || nodes.length === 0) return null;
+  if (submitsItself && nodes.length === 1 && nodes[0].value === "") return null;
   return nodes.length === 1 && String(nodes[0].value).replace(/\\D/g, "").length === 6;
 }
 
@@ -487,7 +488,7 @@ async function enterCode(page) {
     // A page that submits by itself may be gone already, even during this check: settle judges it.
     let holds = null;
     try {
-      holds = await page.evaluate(holdsCode, target);
+      holds = await page.evaluate(holdsCode, { ...target, submitsItself: C.submitSelector === null });
     } catch {}
     if (holds === false) return { ok: false, code: "browser_failed" };
     if (holds === true && C.submitSelector !== null) {

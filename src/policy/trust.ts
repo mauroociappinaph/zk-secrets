@@ -155,7 +155,7 @@ export function loginOfTrustKey(key: string): string | null {
 
 export function describeTrustKey(key: string): string {
   const login = loginOfTrustKey(key);
-  if (login !== null) return `${login}, exact page, user, form and password`;
+  if (login !== null) return `${login}, exact page, user, form and secrets`;
   const command = commandOfTrustKey(key);
   if (command !== null) {
     return COMMAND_KEY.exec(key)?.[1] === undefined
