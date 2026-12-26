@@ -9,10 +9,10 @@ import { join, basename, dirname, relative, resolve as resolvePath, sep, isAbsol
 import { isUtf8 } from "node:buffer";
 import { UNKNOWN_PLACE, resolveMessages } from "../gate/messages.ts";
 import { LOGIN_RECIPES, loginRecipe } from "../capture/recipes.ts";
-import { runCapture, runLogin } from "../capture/run.ts";
-import { CAPTURE_WAIT_MS, ISOLATED_PAGE, type CaptureErrorCode, type CaptureOutcome, type LoginPending, type LoginScriptSpec } from "../capture/script.ts";
+import { runCapture, runLogin, type ProtectedValues } from "../capture/run.ts";
+import { CAPTURE_WAIT_MS, ISOLATED_PAGE, type CaptureErrorCode, type CaptureOutcome, type CaptureScriptSpec, type LoginOutcome, type LoginPending, type LoginScriptSpec } from "../capture/script.ts";
 import type { FileInfo } from "../platform/files.ts";
-import { ZKS_KEYCHAIN_SERVICE } from "../platform/keychain.ts";
+import { ZKS_KEYCHAIN_SERVICE, type SetOptions } from "../platform/keychain.ts";
 import { REMEMBER_CHOICES, isTrustActive, loadTrust, loginTrustKey, rememberTrust } from "../policy/trust.ts";
 import type { LoginConfig } from "../policy/types.ts";
 import { MAX_DIALOG_LINES } from "../core/limits.ts";
@@ -20,6 +20,7 @@ import type { ApprovalMode, AuditResult, AuditStore, CaptureSourceKind } from ".
 import { Redactor } from "../secret/redactor.ts";
 import { SecretBuffer } from "../secret/secret-buffer.ts";
 import { SourceError, clearClipboard, generatePassword, pasteClipboard } from "../sources/resolve.ts";
+import { VaultError, vaultRecorded } from "../vault/vault.ts";
 import { cpanelTokenOrigin } from "../sinks/cpanel.ts";
 import { json, saveAnchor } from "../core/output.ts";
 import {
@@ -71,10 +72,26 @@ export const MAX_CAPTURE_FILE = 65536;
 /** A path the dialog can show on one line: printable, no control characters. */
 export const CAPTURE_FILE_PATH = /^[^\x00-\x1f\x7f]{1,1024}$/;
 
+/** Failures of the vault every kind of capture may report. */
+type VaultFailure = "vault_locked" | "vault_damaged" | "vault_key_missing" | "vault_busy";
+const VAULT_ERRORS: Record<VaultFailure, string> = {
+  vault_locked: "the Keychain item is protected and zks does not have the key of the vault",
+  vault_damaged: "the protected value of the Keychain item does not open: it was moved, damaged or made with another key. If other protected items do not open either, another program touched the Keychain: do not store new values and run `zks vault status` (README, Vault)",
+  vault_key_missing:
+    "the new Keychain item would be stored without protection: the vault was turned on before, but this zks has no key for it; run `zks vault status` " +
+    "(off: `zks vault on` says what to do; unsupported: install zks again with Apple's command line tools), or add --plain if another program must read the item",
+  vault_busy: "another zks process is changing protected items; try again",
+};
+type KeychainFailure = { code: VaultFailure; message: string } | { code: "keychain_failed" };
+/** What a failed Keychain access is reported as: the vault says itself what helps. */
+const keychainFailure = (error: unknown): KeychainFailure =>
+  error instanceof VaultError && Object.hasOwn(VAULT_ERRORS, error.code) ? { code: error.code as VaultFailure, message: error.message } : { code: "keychain_failed" };
+
 /** Clipboard failure codes */
-export type ClipboardFailure = "clipboard_empty" | "clipboard_unavailable" | "keychain_failed" | "not_approved" | "restore_failed";
+export type ClipboardFailure = VaultFailure | "clipboard_empty" | "clipboard_unavailable" | "keychain_failed" | "not_approved" | "restore_failed";
 
 export const CLIPBOARD_ERRORS: Record<ClipboardFailure, string> = {
+  ...VAULT_ERRORS,
   clipboard_empty: "the clipboard is empty; nothing was stored",
   clipboard_unavailable: "the clipboard could not be read (pbpaste); nothing was stored",
   keychain_failed: "the macOS Keychain did not accept the item",
@@ -83,9 +100,10 @@ export const CLIPBOARD_ERRORS: Record<ClipboardFailure, string> = {
 };
 
 /** File failure codes */
-export type FileFailure = "file_invalid" | "file_not_found" | "keychain_failed" | "not_approved" | "restore_failed";
+export type FileFailure = VaultFailure | "file_invalid" | "file_not_found" | "keychain_failed" | "not_approved" | "restore_failed";
 
 export const FILE_ERRORS: Record<FileFailure, string> = {
+  ...VAULT_ERRORS,
   file_invalid: "the file cannot be stored; nothing was stored or deleted",
   file_not_found: "the file does not exist; nothing was stored",
   keychain_failed: "the macOS Keychain did not accept the item; the file was kept",
@@ -95,12 +113,14 @@ export const FILE_ERRORS: Record<FileFailure, string> = {
 
 /** Capture failure codes */
 export type CaptureFailure =
+  | VaultFailure
   | CaptureErrorCode
   | "not_approved"
   | "isolated_profile_unset"
   | "restore_failed";
 
 export const CAPTURE_ERRORS: Record<CaptureFailure, string> = {
+  ...VAULT_ERRORS,
   origin_mismatch: "the page is not on --origin; nothing was read or filled",
   not_found: "the element or the Keychain item was not found",
   not_password_field: "the selector does not match exactly one password input in the page's main frame; nothing was filled",
@@ -132,6 +152,8 @@ export interface CaptureRequest {
   /** The item written (read, fill --generate or --generate-password) or filled (fill --from). */
   service: string;
   account: string;
+  /** --plain: a new item stays readable by other programs although the vault is on. */
+  plain: boolean;
   /** What fill generates: random bytes (--generate) or a password (--generate-password); null otherwise. */
   generate: { bytes: number } | { length: number; symbols: string | undefined } | null;
 }
@@ -270,6 +292,7 @@ export async function captureClipboard(deps: Deps, flags: Map<string, string>, r
     throw new UsageError("capture clipboard cannot use the Keychain service zks; use `zks auth set` for provider tokens");
   }
   const store = `${service}/${account}`;
+  const options = { plain: flags.has("--plain") };
   const base = { command: "capture", mode: "clipboard", store };
   const audit = deps.openAudit();
   try {
@@ -280,7 +303,7 @@ export async function captureClipboard(deps: Deps, flags: Map<string, string>, r
     ) => {
       const errorCode = "code" in outcome ? outcome.code : "";
       const itemModified =
-        result === "applied" ? ((await deps.keychain.modifiedAt(service, account).catch(() => null))?.toISOString() ?? "") : "";
+        result === "applied" ? await storedAt(deps, service, account, "") : "";
       const entry = audit.append({
         ts: deps.now().toISOString(),
         actorHuman: deps.user,
@@ -305,6 +328,7 @@ export async function captureClipboard(deps: Deps, flags: Map<string, string>, r
           ok: true,
           ...base,
           length: outcome.length,
+          ...(await protectedField(deps, service, account)),
           clipboardCleared: outcome.cleared,
           auditId: entry.auditId,
           mirror,
@@ -322,6 +346,8 @@ export async function captureClipboard(deps: Deps, flags: Map<string, string>, r
       });
     };
 
+    const missing = await missingKey(deps, audit, [{ service, account }], options);
+    if (missing !== null) return await finish("failed", missing);
     // Always one dialog before the clipboard is read: the replace dialog for an existing item.
     let previous: SecretBuffer | null = null;
     const exists = await deps.keychain.has(service, account);
@@ -335,9 +361,9 @@ export async function captureClipboard(deps: Deps, flags: Map<string, string>, r
     }
     if (exists) {
       try {
-        previous = await deps.keychain.get(service, account);
-      } catch {
-        return await finish("failed", { code: "keychain_failed" });
+        previous = await previousValue(deps, service, account);
+      } catch (error) {
+        return await finish("failed", keychainFailure(error));
       }
       if (previous !== null) redactor.register(previous);
     }
@@ -353,9 +379,11 @@ export async function captureClipboard(deps: Deps, flags: Map<string, string>, r
     redactor.register(value);
     try {
       try {
-        await deps.keychain.set(service, account, value);
-      } catch {
-        if (previous === null) return await finish("failed", { code: "keychain_failed" });
+        await deps.keychain.set(service, account, value, options);
+      } catch (error) {
+        const failure = keychainFailure(error);
+        // The vault refuses before it writes: there is nothing to put back.
+        if (previous === null || error instanceof VaultError) return await finish("failed", failure);
         try {
           await deps.keychain.set(service, account, previous);
           return await finish("failed", { code: "keychain_failed", restored: true });
@@ -375,6 +403,43 @@ export async function captureClipboard(deps: Deps, flags: Map<string, string>, r
     audit.close();
   }
 }
+
+/** Whether an item may be protected. Before the vault is turned on nothing about it is asked, and no item is read for it. */
+const vaultUsed = (deps: Deps, audit: AuditStore): boolean =>
+  !["off", "unsupported"].includes(deps.vault.state) || vaultRecorded(audit);
+
+/** Asked before a dialog: vault_locked when one of the items needs the key of the vault and zks does not have it. */
+async function missingKey(deps: Deps, audit: AuditStore, items: Array<{ service: string; account: string }>, options?: SetOptions): Promise<KeychainFailure | null> {
+  if (deps.vault.state === "on" || !vaultUsed(deps, audit)) return null;
+  try {
+    for (const { service, account } of items) await deps.vault.protects(service, account, options);
+    return null;
+  } catch (error) {
+    return keychainFailure(error);
+  }
+}
+
+/** The modification time of the item just stored, for its audit record; "" when the Keychain does not say. */
+const storedAt = (deps: Deps, service: string, account: string, origin: string): Promise<string> =>
+  deps.keychain
+    .modifiedAt(service, account)
+    .then((time) => deps.vault.stamp(service, account, origin, time))
+    .catch(() => "");
+
+/** The value an approved replacement would put back; null when there is none, or when it is damaged and nobody can use it. */
+const previousValue = (deps: Deps, service: string, account: string): Promise<SecretBuffer | null> =>
+  deps.keychain.get(service, account).catch((error: unknown) => {
+    if (keychainFailure(error).code === "vault_damaged") return null;
+    throw error;
+  });
+
+/** The value of a protected item, for the browser script; undefined for a plain one, which the script reads by itself. */
+const protectedValue = async (deps: Deps, { service, account }: { service: string; account: string }): Promise<SecretBuffer | undefined> =>
+  (await deps.vault.isProtected(service, account)) ? ((await deps.keychain.get(service, account)) ?? undefined) : undefined;
+
+/** What a capture says about its item, only with the vault on. */
+const protectedField = async (deps: Deps, service: string, account: string): Promise<{ protected?: boolean }> =>
+  deps.vault.state === "on" ? { protected: await deps.vault.isProtected(service, account) } : {};
 
 const errnoOf = (error: unknown): string | undefined => (error as { code?: unknown })?.code as string | undefined;
 
@@ -399,6 +464,7 @@ export async function captureFile(deps: Deps, flags: Map<string, string>, path: 
     throw new UsageError("capture file cannot use the Keychain service zks; use `zks auth set` for provider tokens");
   }
   const store = `${service}/${account}`;
+  const options = { plain: flags.has("--plain") };
   const base = { command: "capture", mode: "file", store };
   const audit = deps.openAudit();
   try {
@@ -409,7 +475,7 @@ export async function captureFile(deps: Deps, flags: Map<string, string>, path: 
     ) => {
       const errorCode = "code" in outcome ? outcome.code : "";
       const itemModified =
-        result === "applied" ? ((await deps.keychain.modifiedAt(service, account).catch(() => null))?.toISOString() ?? "") : "";
+        result === "applied" ? await storedAt(deps, service, account, "") : "";
       const entry = audit.append({
         ts: deps.now().toISOString(),
         actorHuman: deps.user,
@@ -434,6 +500,7 @@ export async function captureFile(deps: Deps, flags: Map<string, string>, path: 
           ok: true,
           ...base,
           length: outcome.length,
+          ...(await protectedField(deps, service, account)),
           fileDeleted: outcome.deleted,
           auditId: entry.auditId,
           mirror,
@@ -489,6 +556,8 @@ export async function captureFile(deps: Deps, flags: Map<string, string>, path: 
     if (info.links > 1) return await invalid(file, "has other hard links");
     if (info.size > MAX_CAPTURE_FILE) return await invalid(file, `is larger than ${MAX_CAPTURE_FILE} bytes`);
 
+    const missing = await missingKey(deps, audit, [{ service, account }], options);
+    if (missing !== null) return await finish("failed", missing);
     // Always one dialog before the file is read: the replace dialog for an existing item.
     let previous: SecretBuffer | null = null;
     const exists = await deps.keychain.has(service, account);
@@ -512,9 +581,9 @@ export async function captureFile(deps: Deps, flags: Map<string, string>, path: 
     }
     if (exists) {
       try {
-        previous = await deps.keychain.get(service, account);
-      } catch {
-        return await finish("failed", { code: "keychain_failed" });
+        previous = await previousValue(deps, service, account);
+      } catch (error) {
+        return await finish("failed", keychainFailure(error));
       }
       if (previous !== null) redactor.register(previous);
     }
@@ -539,9 +608,11 @@ export async function captureFile(deps: Deps, flags: Map<string, string>, path: 
     try {
       redactor.register(value);
       try {
-        await deps.keychain.set(service, account, value);
-      } catch {
-        if (previous === null) return await finish("failed", { code: "keychain_failed" });
+        await deps.keychain.set(service, account, value, options);
+      } catch (error) {
+        const failure = keychainFailure(error);
+        // The vault refuses before it writes: there is nothing to put back.
+        if (previous === null || error instanceof VaultError) return await finish("failed", failure);
         try {
           await deps.keychain.set(service, account, previous);
           return await finish("failed", { code: "keychain_failed", restored: true });
@@ -610,6 +681,7 @@ export function parseCapture(sub: string | undefined, flags: Map<string, string>
     selector,
     click,
     origin,
+    plain: flags.has("--plain"),
   };
 
   if (sub === "read") {
@@ -650,6 +722,7 @@ export function parseCapture(sub: string | undefined, flags: Map<string, string>
     throw new UsageError(error instanceof Error ? error.message : String(error));
   }
   if (service.toLowerCase() === ZKS_KEYCHAIN_SERVICE) throw new UsageError("capture fill cannot use the Keychain service zks");
+  if (!generating && common.plain) throw new UsageError("--plain needs --store");
   if (!generating) return { mode: "fill", sourceKind: "capture-from", service, account, generate: null, ...common };
   if (generatePasswordLength !== undefined) {
     const length = Number(generatePasswordLength);
@@ -702,7 +775,7 @@ export async function capture(
       // fill --from must match exactly to stay silent.
       const itemModified =
         result === "applied" && req.sourceKind !== "capture-from"
-          ? ((await deps.keychain.modifiedAt(req.service, req.account).catch(() => null))?.toISOString() ?? "")
+          ? await storedAt(deps, req.service, req.account, req.origin ?? "")
           : "";
       const entry = audit.append({
         ts: deps.now().toISOString(),
@@ -724,7 +797,7 @@ export async function capture(
       const anchorError = await saveAnchor(deps, audit);
       const mirror = await deps.mirror.sync(audit);
       if (!("code" in outcome)) {
-        return json(EXIT_OK, { ok: true, ...base, length: outcome.length, auditId: entry.auditId, mirror, ...anchorError });
+        return json(EXIT_OK, { ok: true, ...base, length: outcome.length, ...(await protectedField(deps, req.service, req.account)), auditId: entry.auditId, mirror, ...anchorError });
       }
       return json(result === "denied" ? EXIT_DENIED : EXIT_FAILED, {
         ok: false,
@@ -743,16 +816,18 @@ export async function capture(
     const profileId = req.isolated ? captureProfile(await deps.readConfig()) : null;
     if (req.isolated && profileId === null) return await finish("failed", { code: "isolated_profile_unset" });
     let existed = false;
+    if (req.sourceKind === "capture-from" && !(await deps.keychain.has(req.service, req.account))) return await finish("failed", { code: "not_found" });
+    const missing = await missingKey(deps, audit, [req], req);
+    if (missing !== null) return await finish("failed", missing);
 
     if (req.sourceKind === "capture-from") {
-      if (!(await deps.keychain.has(req.service, req.account))) return await finish("failed", { code: "not_found" });
       // Silent only into the origin the item was last captured or generated from.
       // ...and only while the item is unchanged since that capture (a later replacement
       // outside zks could be any secret).
       const recorded = audit.lastCapture(store);
       const modified = await deps.keychain.modifiedAt(req.service, req.account);
       // The item must still carry exactly the modification time recorded by that capture.
-      const unchanged = recorded !== null && modified !== null && recorded.itemModified !== "" && modified.toISOString() === recorded.itemModified;
+      const unchanged = recorded !== null && (await deps.vault.unchanged(req.service, req.account, recorded, modified));
       if (recorded === null || recorded.origin !== req.origin || !unchanged) {
         approval = "dialog";
         const from = recorded?.origin || UNKNOWN_PLACE;
@@ -775,14 +850,22 @@ export async function capture(
       if (!(await deps.human.approve(replace.title, replace.lines))) return await finish("denied", { code: "not_approved" });
     }
 
+    // Whether the item is, or will be, one that only zks can open.
+    let sealed: boolean;
+    try {
+      sealed = vaultUsed(deps, audit) && (await deps.vault.protects(req.service, req.account, req));
+    } catch (error) {
+      return await finish("failed", keychainFailure(error));
+    }
+
     // An approved replacement keeps the old value in memory only, to write it back if the capture
     // does not end ok (a read stores from inside the script, so this runs after the script returns).
     let previous: SecretBuffer | null = null;
     if (existed) {
       try {
-        previous = await deps.keychain.get(req.service, req.account);
-      } catch {
-        return await finish("failed", { code: "keychain_failed" });
+        previous = await previousValue(deps, req.service, req.account);
+      } catch (error) {
+        return await finish("failed", keychainFailure(error));
       }
       if (previous !== null) redactor.register(previous);
     }
@@ -798,9 +881,9 @@ export async function capture(
         }
       };
       /** A failure after the item may have been replaced: restore first, then audit it. */
-      const fail = async (code: CaptureFailure) => {
-        if (previous === null) return await finish("failed", { code });
-        if (await restore()) return await finish("failed", { code, restored: true });
+      const fail = async (code: CaptureFailure, said: { message?: string } = {}) => {
+        if (previous === null || !written.maybe) return await finish("failed", { code, ...said });
+        if (await restore()) return await finish("failed", { code, ...said, restored: true });
         return await finish("failed", {
           code: "restore_failed",
           message:
@@ -809,6 +892,8 @@ export async function capture(
         });
       };
 
+      // The script itself writes a plain item, and does not say how far it came.
+      const written = { maybe: req.mode === "read" && !sealed };
       let outcome: CaptureOutcome;
       try {
         if (req.generate !== null) {
@@ -823,15 +908,20 @@ export async function capture(
           }
           redactor.register(value);
           try {
-            await deps.keychain.set(req.service, req.account, value);
-          } catch {
-            return await fail("keychain_failed");
+            written.maybe = true;
+            await deps.keychain.set(req.service, req.account, value, req);
+          } catch (error) {
+            return error instanceof VaultError ? await finish("failed", keychainFailure(error)) : await fail("keychain_failed");
           } finally {
             value.dispose();
           }
         }
-        outcome = await captureStep(deps, egoBrowser, req, profileId);
+        outcome = await captureStep(deps, egoBrowser, req, profileId, sealed, redactor, written);
       } catch (error) {
+        if (error instanceof VaultError) {
+          const { code, ...said } = keychainFailure(error);
+          return await fail(code, said);
+        }
         // A thrown error is still reported as before, after the old value is back.
         if (!(await restore())) return await fail("browser_failed");
         throw error;
@@ -1007,7 +1097,7 @@ async function loginFacts(deps: Deps, audit: AuditStore, req: LoginRequest, prof
     item,
     codeItem,
     from: recorded?.origin || UNKNOWN_PLACE,
-    changed: recorded !== null && (recorded.itemModified === "" || modified === null || modified.toISOString() !== recorded.itemModified),
+    changed: recorded !== null && !(await deps.vault.unchanged(req.service, req.account, recorded, modified)),
     trustKey: modified === null || codeModified === null ? null : loginTrustKey({ ...identity, itemModified: modified.toISOString(), ...code }),
   };
 }
@@ -1099,6 +1189,9 @@ export async function captureLogin(deps: Deps, flags: Map<string, string>, login
       return await finish("failed", { code: "not_found", message: `the Keychain item of login "${other.name}" was not found` });
     }
 
+    const missing = await missingKey(deps, audit, req.code === undefined ? [req] : [req, req.code]);
+    if (missing !== null) return await finish("failed", missing);
+
     const { from, changed, trustKey } = await loginFacts(deps, audit, req, profileId);
     // A trust.json that cannot be read or verified remembers nothing: the dialog opens.
     const trust = deps.human.unattended ? [] : (await loadTrust(deps).catch(() => ({ destinations: [] }))).destinations;
@@ -1145,7 +1238,8 @@ export async function captureLogin(deps: Deps, flags: Map<string, string>, login
     }
 
     const spaceName = req.isolated ? `zks-capture-${(deps.randomBytes ?? nodeRandomBytes)(8).toString("hex")}` : null;
-    const outcome = await runLogin(deps.exec, egoBrowser, {
+    const values: ProtectedValues = {};
+    const spec: CaptureScriptSpec = {
       mode: "login",
       space: req.space,
       page: req.page,
@@ -1157,7 +1251,21 @@ export async function captureLogin(deps: Deps, flags: Map<string, string>, login
       waitMs: CAPTURE_WAIT_MS,
       ...(profileId !== null && spaceName !== null ? { isolated: { profileId, url: req.url, name: spaceName } } : {}),
       login: { url: req.url, user: req.user, userSelector: req.userSelector, submitSelector: req.submitSelector, successSelector: req.successSelector, code: req.code },
-    });
+    };
+    let outcome: LoginOutcome;
+    try {
+      if (vaultUsed(deps, audit)) {
+        values.value = await protectedValue(deps, req);
+        if (req.code !== undefined) values.code = await protectedValue(deps, req.code);
+      }
+      outcome = await runLogin(deps.exec, egoBrowser, spec, values);
+    } catch (error) {
+      if (!(error instanceof VaultError)) throw error;
+      return await finish("failed", keychainFailure(error));
+    } finally {
+      values.value?.dispose();
+      values.code?.dispose();
+    }
     if (outcome.ok) {
       // A pending isolated login left its page open in the capture profile: name it for the human.
       const left = outcome.pending !== undefined && outcome.pending !== "unknown" && spaceName !== null ? { space: spaceName, page: ISOLATED_PAGE } : undefined;
@@ -1176,9 +1284,36 @@ export async function captureLogin(deps: Deps, flags: Map<string, string>, login
   }
 }
 
-/** Runs zks's capture script for req; the value never leaves it. */
-export function captureStep(deps: Deps, egoBrowser: string, req: CaptureRequest, profileId: string | null): Promise<CaptureOutcome> {
-  return runCapture(deps.exec, egoBrowser, {
+/** Runs zks's capture script for req; the value never leaves it, except to zks itself when the item is protected (`sealed`). */
+async function captureStep(
+  deps: Deps,
+  egoBrowser: string,
+  req: CaptureRequest,
+  profileId: string | null,
+  sealed: boolean,
+  redactor: Redactor,
+  written: { maybe: boolean },
+): Promise<CaptureOutcome> {
+  let stored = false;
+  let refused: VaultError | null = null;
+  const values: ProtectedValues = {};
+  if (sealed && req.mode === "read") {
+    values.store = async (value) => {
+      redactor.register(value);
+      try {
+        await deps.keychain.set(req.service, req.account, value, req);
+      } catch (error) {
+        if (error instanceof VaultError) refused = error;
+        else written.maybe = true;
+        throw error;
+      }
+      written.maybe = true;
+      stored = true;
+    };
+  } else if (sealed) {
+    values.value = await protectedValue(deps, req);
+  }
+  const spec: CaptureScriptSpec = {
     mode: req.mode,
     space: req.space,
     page: req.page,
@@ -1197,5 +1332,14 @@ export function captureStep(deps: Deps, egoBrowser: string, req: CaptureRequest,
           },
         }
       : {}),
-  });
+  };
+  try {
+    const outcome = await runCapture(deps.exec, egoBrowser, spec, values);
+    // The script only knows that it was not stored; the vault said why.
+    if (refused !== null) throw refused;
+    // The script cannot say it stored a value that never arrived.
+    return outcome.ok && values.store && !stored ? { ok: false, code: "keychain_failed" } : outcome;
+  } finally {
+    values.value?.dispose();
+  }
 }

@@ -3,6 +3,8 @@ import { basename, dirname, join } from "node:path";
 
 /** The macOS tool that starts a command under a sandbox profile; every process it starts inherits it, also one that leaves the group. */
 export const SANDBOX_EXEC = "/usr/bin/sandbox-exec";
+/** Start of the name of every temporary folder of zks that a confined build must not reach: tokens and value sockets. */
+export const HIDDEN_TEMP_PREFIX = "zks-deploy-";
 
 export interface Confinement {
   /** Files and folders that cannot be read or written. */
@@ -46,7 +48,7 @@ export function sandboxProfile({ hidden, hiddenPrefix, readOnly }: Confinement):
   return [
     "(version 1)",
     "(allow default)",
-    `(deny file-read* file-write* ${hidden.map((path) => subpath(realPlace(path))).join(" ")} (prefix ${quote(realPlace(hiddenPrefix))}))`,
+    `(deny file-read* file-write* process-exec* network-outbound ${hidden.map((path) => subpath(realPlace(path))).join(" ")} (prefix ${quote(realPlace(hiddenPrefix))}))`,
     ...(readOnly.length > 0 ? [`(deny file-write* ${readOnly.map((path) => subpath(realPlace(path))).join(" ")})`] : []),
     `(deny file-write-unlink file-clone ${[...new Set(places)].map(literal).join(" ")})`,
     `(deny process-exec* ${PROGRAMS.map(literal).join(" ")})`,

@@ -134,6 +134,8 @@ export interface Messages {
   promptValue(name: string): Dialog;
   promptToken(account: string): Dialog;
   deleteToken(account: string): Dialog;
+  /** `zks vault unprotect`: the items any program could read afterwards. */
+  unprotect(items: string[]): Dialog;
   importAudit(input: ImportDialogInput): Dialog;
   restoreAudit(input: RestoreDialogInput): Dialog;
   configChange(change: ConfigChange): Dialog;
@@ -488,6 +490,15 @@ const EN: Messages = {
     title: "zks: approve deleting a token",
     lines: [`zks wants to delete the saved ${account} token from the Keychain. Until you save it again (zks auth set ${account}), zks cannot use ${account}.`],
   }),
+  unprotect: (items) => ({
+    title: "zks: approve removing a protection",
+    lines: [
+      `zks wants to remove the protection of ${one(items.length, "secret", "secrets")} saved in the Keychain:`,
+      ...items.map((item) => `- ${item}`),
+      "",
+      `Risk: afterwards any program on this Mac that runs with your user can read them without asking. Approve only if one of your tools needs to read them by itself; otherwise choose "${EN.buttons.deny}".`,
+    ],
+  }),
   importAudit(i) {
     return {
       title: "zks: approve adding audit records",
@@ -700,6 +711,15 @@ const ES: Messages = {
   deleteToken: (account) => ({
     title: "zks: aprobar borrar un token",
     lines: [`zks quiere borrar del Llavero el token guardado de ${account}. Hasta que se guarde de nuevo (zks auth set ${account}), zks no podrá usar ${account}.`],
+  }),
+  unprotect: (items) => ({
+    title: "zks: aprobar quitar una protección",
+    lines: [
+      `zks quiere quitar la protección de ${one(items.length, "secreto guardado", "secretos guardados")} en el Llavero:`,
+      ...items.map((item) => `- ${item}`),
+      "",
+      `Riesgo: después, cualquier programa de esta Mac que se ejecute con su usuario podrá leerlos sin preguntar. Aprobar solo si alguna herramienta propia necesita leerlos por su cuenta; si no, elegir "${ES.buttons.deny}".`,
+    ],
   }),
   importAudit(i) {
     return {

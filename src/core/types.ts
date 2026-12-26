@@ -13,6 +13,7 @@ import type { Provider } from "../policy/types.ts";
 import type { TokenBucketRateLimiter } from "../rate-limit/rate-limiter.ts";
 import type { AwsClientFactory, Sink } from "../sinks/types.ts";
 import type { DbConnect } from "../sources/db-credential.ts";
+import type { Vault } from "../vault/vault.ts";
 
 // Shared types and constants of the command layer. A leaf module: it imports nothing from run.ts,
 // mcp/ or services/, so none of them can form an import cycle through it.
@@ -49,7 +50,9 @@ export interface Deps {
   exec: Exec;
   /** Absolute paths of ego-browser, gh and op (tools.json of the install); never a PATH lookup. */
   tools: ToolPaths;
+  /** Always the keychain of `vault`: it opens protected items and keeps them protected. */
   keychain: Keychain;
+  vault: Vault;
   human: HumanChannel;
   /** Language of the approval dialogs (the Mac's language, found the first time a dialog is shown, see memoizedLanguage); English when absent. */
   lang?: LangSource;

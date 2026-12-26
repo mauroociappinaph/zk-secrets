@@ -1,5 +1,4 @@
 import { randomBytes } from "node:crypto";
-import { readFileSync } from "node:fs";
 import { mkdir, readFile, writeFile } from "node:fs/promises";
 import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
@@ -15,7 +14,10 @@ import { ZKS_KEYCHAIN_SERVICE, createKeychain } from "./platform/keychain.ts";
 import { SYSTEM_LIBEXEC, installLayout, zksPaths } from "./platform/paths.ts";
 import { fixPermissions } from "./platform/permissions.ts";
 import { NO_PINS, TOOLS_FILE, TOOL_NAMES, parseToolPins, pinnedExec, resolveTools, sha256File, type ToolPaths, type ToolPins } from "./platform/tools.ts";
-import { createTrustFile } from "./policy/trust-file.ts";
+import { createTrustFile, lockVaultFile } from "./policy/trust-file.ts";
+import { installedFile, type VaultHandoff } from "./vault/handoff.ts";
+import { launcherActions } from "./vault/launcher.ts";
+import { createVault, isLocked, itemWasProtected, vaultWasOn } from "./vault/vault.ts";
 import { coversNothing, isTrustActive, loadTrust } from "./policy/trust.ts";
 import { TOKEN_ACCOUNTS, run, type Deps, type ZksConfig } from "./run.ts";
 import { createAwsClientFactory } from "./sinks/aws-clients.ts";
@@ -28,7 +30,7 @@ const appRoot = join(dirname(fileURLToPath(import.meta.url)), "..");
 function loadTools(): { tools: ToolPaths; pins: ToolPins; source: "tools.json" | "safe-path" } {
   let text: string | null = null;
   try {
-    text = readFileSync(join(appRoot, TOOLS_FILE), "utf8");
+    text = installedFile(appRoot, TOOLS_FILE).toString("utf8");
   } catch (error) {
     if ((error as NodeJS.ErrnoException).code !== "ENOENT") text = "";
   }
@@ -61,7 +63,7 @@ export interface Identity {
 }
 
 /** Runs zks after cli.ts has sanitized process.env. */
-export async function main(identity: Identity): Promise<number> {
+export async function main(identity: Identity, handoff: VaultHandoff): Promise<number> {
   process.umask(0o077);
   const paths = zksPaths(identity.home);
   const readConfig = async (): Promise<ZksConfig> => {
@@ -78,10 +80,16 @@ export async function main(identity: Identity): Promise<number> {
     hashFile: sha256File,
     warn: (line) => void process.stderr.write(line),
   });
-  const keychain = createKeychain(exec);
+  const vault = createVault(createKeychain(exec), handoff, {
+    ...launcherActions(exec, installLayout(appRoot, identity.home).launcher, identity.agentId),
+    lock: () => lockVaultFile(paths),
+    used: () => vaultWasOn(() => openAuditStore(paths.auditDb)),
+    recorded: (item) => itemWasProtected(() => openAuditStore(paths.auditDb), item),
+  });
+  const { keychain } = vault;
   // The launcher runs node with a clean environment, so the language comes from the Mac's preferences, read only when a dialog is about to be shown.
   const lang = process.platform === "darwin" ? memoizedLanguage(exec) : "en";
-  const pkg = JSON.parse(await readFile(join(appRoot, "package.json"), "utf8")) as { version: string };
+  const pkg = JSON.parse(installedFile(appRoot, "package.json").toString("utf8")) as { version: string };
 
   const deps: Deps = {
     version: pkg.version,
@@ -92,6 +100,7 @@ export async function main(identity: Identity): Promise<number> {
     exec,
     tools,
     keychain,
+    vault,
     human: createMacDialogs(exec, process.platform, lang),
     lang,
     fetch: globalThis.fetch,
@@ -124,7 +133,7 @@ export async function main(identity: Identity): Promise<number> {
       const store = openAuditStore(paths.auditDb);
       const audit = { ...store.verify(anchor ?? undefined), anchored: anchor !== null };
       store.close();
-      const trust = await loadTrust({ keychain, ...trustFile }).catch(() => ({ valid: false, destinations: [] }));
+      const trust = await loadTrust({ keychain, ...trustFile }).catch((error: unknown) => ({ valid: false, destinations: [], locked: isLocked(error) }));
       return {
         version: pkg.version,
         platform: process.platform,
@@ -152,7 +161,9 @@ export async function main(identity: Identity): Promise<number> {
         tokens,
         audit: { path: paths.auditDb, ...audit },
         mirror: { sheetsWebhook: Boolean((await readConfig()).sheets?.webhookUrl) },
-        trust: trust.valid ? "ok" : "invalid",
+        trust: trust.valid ? "ok" : "locked" in trust && trust.locked ? "locked" : "invalid",
+        // Only once the vault was turned on, so the report of an install without it stays the same.
+        ...(vault.state !== "off" && vault.state !== "unsupported" ? { vault: vault.state } : {}),
         // A place may have several entries, one per approval.
         trustedDestinations: new Set(trust.destinations.filter((d) => isTrustActive(d, Date.now()) && !coversNothing(d)).map((d) => d.key)).size,
       };
@@ -162,7 +173,7 @@ export async function main(identity: Identity): Promise<number> {
     randomBytes,
     home: identity.home,
     fileIo: createFileIo(),
-    mcpStdio: async (mcpIdentity) => (await import("./mcp/server.ts")).mcpStdio(mcpIdentity),
+    mcpStdio: async (mcpIdentity) => (await import("./mcp/server.ts")).mcpStdio(mcpIdentity, handoff),
   };
 
   const out = await run(process.argv.slice(2), deps);

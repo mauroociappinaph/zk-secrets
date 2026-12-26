@@ -1,3 +1,5 @@
+import type { SocketAddress } from "../vault/socket.ts";
+
 /** How long the script waits for the element (and, for read, for it to hold a value). */
 export const CAPTURE_WAIT_MS = 15_000;
 /** The only line of ego-browser output zks reads. */
@@ -70,7 +72,66 @@ export interface CaptureScriptSpec {
   isolated?: { profileId: string; url: string; name: string };
   /** Required for login; `waitMs` also bounds how long the script waits for the page to settle after submit. */
   login?: LoginScriptSpec;
+  /**
+   * The one-use sockets of the protected items of this script (src/vault/socket.ts): `value` gives the item to fill,
+   * `code` the one of the verification code, `store` takes the captured value. An item without one goes through
+   * /usr/bin/security, and a script without any is the same as before the vault existed.
+   */
+  sockets?: { value?: SocketAddress; code?: SocketAddress; store?: SocketAddress };
 }
+
+/** Replaces the write through /usr/bin/security when the item will be protected. */
+const STORE_THROUGH_SOCKET = `  if (SOCKETS.store) {
+    const bytes = Buffer.from(value, "utf8");
+    value = null;
+    const answer = await exchange(SOCKETS.store, sealed(SOCKETS.store, "take", bytes));
+    bytes.fill(0);
+    return answer !== null && answer.toString() === "ok" ? { ok: true, length } : { ok: false, code: "keychain_failed" };
+  }
+`;
+
+/** The script's side of src/vault/socket.ts. */
+const SOCKET_FUNCTIONS = `/** Sends the token and a frame to a socket of zks and returns the whole answer; null when it fails. */
+function exchange(at, frame) {
+  return new Promise((resolve) => {
+    const parts = [];
+    const socket = connect(at.path);
+    socket.setTimeout(15000, () => socket.destroy());
+    socket.on("connect", () => socket.write(Buffer.concat([Buffer.from(at.token), frame])));
+    socket.on("data", (part) => parts.push(part));
+    socket.on("error", () => resolve(null));
+    socket.on("close", () => resolve(Buffer.concat(parts)));
+  });
+}
+
+function sealed(at, use, bytes) {
+  const iv = randomBytes(12);
+  const cipher = createCipheriv("aes-256-gcm", Buffer.from(at.key, "hex"), iv).setAAD(Buffer.from(use));
+  const text = Buffer.concat([cipher.update(bytes), cipher.final()]);
+  const length = Buffer.alloc(4);
+  length.writeUInt32BE(28 + text.length);
+  return Buffer.concat([length, iv, cipher.getAuthTag(), text]);
+}
+
+/** Like storedValue; a protected item comes from the socket of zks, never from the Keychain. */
+async function protectedValue(at, service, account) {
+  if (!at) return storedValue(service, account);
+  const frame = await exchange(at, Buffer.alloc(0));
+  let bytes = null;
+  try {
+    if (frame.length < 32 || frame.readUInt32BE(0) !== frame.length - 4) return { ok: false, code: "keychain_failed" };
+    const open = createDecipheriv("aes-256-gcm", Buffer.from(at.key, "hex"), frame.subarray(4, 16)).setAAD(Buffer.from("give")).setAuthTag(frame.subarray(16, 32));
+    bytes = Buffer.concat([open.update(frame.subarray(32)), open.final()]);
+    const value = new TextDecoder("utf-8", { fatal: true, ignoreBOM: true }).decode(bytes);
+    return value.length === 0 ? { ok: false, code: "not_found" } : { ok: true, value };
+  } catch {
+    return { ok: false, code: "keychain_failed" };
+  } finally {
+    if (bytes) bytes.fill(0);
+  }
+}
+
+`;
 
 /**
  * The body runs inside `ego-browser nodejs`. It never prints anything but the one marker line,
@@ -78,9 +139,9 @@ export interface CaptureScriptSpec {
  * /usr/bin/security: on stdin as hex for a write, on spawnSync stdout (kept in memory) for a read.
  * After a reveal click the page always navigates to about:blank, so a failure never leaves the
  * token on screen. A fill only sets one password input of the main frame, in one evaluate that
- * re-checks the document origin first.
+ * re-checks the document origin first. With `vault`, the values of protected items come from, or go to, a socket of zks.
  */
-const BODY = `
+const body = (vault: boolean): string => `
 const { spawnSync } = await import("node:child_process");
 const { Buffer } = await import("node:buffer");
 const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
@@ -156,7 +217,7 @@ async function readValue(page) {
   }, spec.selector);
   if (typeof value !== "string" || value.length === 0) return { ok: false, code: "not_found" };
   const length = value.length;
-  const command = Buffer.from(
+${vault ? STORE_THROUGH_SOCKET : ""}  const command = Buffer.from(
     "add-generic-password -U -s " + spec.service + " -a " + spec.account + " -X " + Buffer.from(value, "utf8").toString("hex") + "\\n",
     "utf8",
   );
@@ -257,7 +318,7 @@ function storedValue(service, account) {
   return { ok: true, value };
 }
 
-// The secret never enters page JavaScript as an evaluate argument: it is typed through the
+${vault ? SOCKET_FUNCTIONS : ""}// The secret never enters page JavaScript as an evaluate argument: it is typed through the
 // browser's input pipeline into the input that a secret-free evaluate focused, and the origin
 // is checked again right before the Keychain read and right before typing.
 async function fill(page) {
@@ -266,7 +327,7 @@ async function fill(page) {
   const prepared = pageResult(await page.evaluate(preparePassword, { selector: spec.selector, expected: spec.origin }));
   if (!prepared.ok) return prepared;
   if (!(await originMatches(page))) return { ok: false, code: "origin_mismatch" };
-  const stored = storedValue(spec.service, spec.account);
+  const stored = ${vault ? 'await protectedValue(SOCKETS.value, ' : "storedValue("}spec.service, spec.account);
   if (!stored.ok) return stored;
   let value = stored.value;
   stored.value = null;
@@ -470,7 +531,7 @@ async function enterCode(page) {
     const before = await loginState(page);
     if (before.away) return await redirected(page);
     const { createHmac } = await import("node:crypto");
-    const stored = storedValue(C.service, C.account);
+    const stored = ${vault ? 'await protectedValue(SOCKETS.code, ' : "storedValue("}C.service, C.account);
     if (!stored.ok) return stored;
     const secret = base32Bytes(stored.value);
     stored.value = null;
@@ -654,7 +715,12 @@ export function buildCaptureScript(spec: CaptureScriptSpec, security: string = S
   return (
     "// zks capture script (generated). Prints exactly one line: ZKS_RESULT <metadata json>.\n" +
     `const spec = ${JSON.stringify(embedded)};\nconst SECURITY = ${JSON.stringify(security)};\n` +
-    `const ISOLATED_PAGE = ${JSON.stringify(ISOLATED_PAGE)};\n${BODY}`
+    `const ISOLATED_PAGE = ${JSON.stringify(ISOLATED_PAGE)};\n` +
+    (spec.sockets
+      ? `const SOCKETS = ${JSON.stringify(spec.sockets)};\nconst { connect } = await import("node:net");\n` +
+        `const { createCipheriv, createDecipheriv, randomBytes } = await import("node:crypto");\n`
+      : "") +
+    body(spec.sockets !== undefined)
   );
 }
 

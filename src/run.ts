@@ -66,6 +66,8 @@ import { SourceError, clearClipboard, createResolver, readCa } from "./sources/r
 import { sweepDbCredentials } from "./sources/db-credential.ts";
 import { CAPTURE_PROFILE, capture, captureLogin, checkLogins } from "./services/capture-service.ts";
 import { deploy } from "./services/deploy-service.ts";
+import { vault } from "./services/vault-service.ts";
+import { VaultError, isLocked } from "./vault/vault.ts";
 
 import {
   EXIT_OK,
@@ -169,6 +171,7 @@ const FLAGS_WITH_VALUE = [
   "--input",
   "--template",
   "--input",
+  "--except",
 ];
 
 /** Options each command uses; any other option is refused. --help and --version are global. */
@@ -190,7 +193,7 @@ const COMMAND_FLAGS: Record<string, string[]> = {
   "audit import": ["--input", "--project"],
   "audit backup": ["--output"],
   "audit restore": ["--input"],
-  "capture read": ["--space", "--page", "--selector", "--store", "--click", "--origin", "--isolated", "--url"],
+  "capture read": ["--space", "--page", "--selector", "--store", "--click", "--origin", "--isolated", "--url", "--plain"],
   "capture fill": [
     "--space",
     "--page",
@@ -203,6 +206,7 @@ const COMMAND_FLAGS: Record<string, string[]> = {
     "--origin",
     "--isolated",
     "--url",
+    "--plain",
   ],
   "capture login": [
     "--name",
@@ -226,8 +230,9 @@ const COMMAND_FLAGS: Record<string, string[]> = {
     "--page",
   ],
   "capture recipes": [],
-  "capture clipboard": ["--store"],
-  "capture file": ["--store"],
+  "capture clipboard": ["--store", "--plain"],
+  "capture file": ["--store", "--plain"],
+  "vault protect": ["--all", "--except"],
   "db-credential sweep": ["--policy", "--all"],
   mcp: [],
   completions: [],
@@ -239,6 +244,7 @@ const SUBCOMMANDS: Record<string, string[]> = {
   trust: ["list", "remove"],
   capture: ["read", "fill", "login", "recipes", "clipboard", "file"],
   "db-credential": ["sweep"],
+  vault: ["status", "on", "unlock", "protect", "unprotect"],
 };
 const COMMANDS = ["init", "validate", "plan", "apply", "rotate", "run", "dev", "deploy", "check", "inventory", "where", "doctor", "completions", "mcp", ...Object.keys(SUBCOMMANDS)];
 
@@ -263,7 +269,7 @@ function parseArgs(argv: string[]): ParsedArgs {
         "zks never accepts secret values on the command line; declare a source in zks.policy.json or use `zks auth set`",
       );
     }
-    if (flag === "--detect" || flag === "--isolated" || flag === "--fix" || flag === "--check" || flag === "--all") {
+    if (flag === "--detect" || flag === "--isolated" || flag === "--fix" || flag === "--check" || flag === "--all" || flag === "--plain") {
       if (inline !== undefined) throw new UsageError(`option ${flag} takes no value`);
       flags.set(flag, "true");
       continue;
@@ -314,6 +320,8 @@ function positionalLimit(command: string, sub: string | undefined): number | und
       return 2;
     case "db-credential":
       return sub === "sweep" ? 3 : undefined;
+    case "vault":
+      return sub === "status" || sub === "on" || sub === "unlock" ? 2 : undefined;
     default:
       return undefined;
   }
@@ -428,7 +436,7 @@ export async function run(argv: string[], deps: Deps): Promise<RunOutput> {
       return json(EXIT_USAGE, { ok: false, error: { code: "invalid_policy", message: "invalid policy", issues: error.issues } });
     }
     const message = redactor.scrub(error instanceof Error ? error.message : String(error));
-    return json(EXIT_FAILED, { ok: false, error: { code: "internal", message } });
+    return json(EXIT_FAILED, { ok: false, error: { code: error instanceof VaultError ? error.code : "internal", message } });
   } finally {
     redactor.clear();
   }
@@ -503,6 +511,8 @@ async function dispatch(argv: string[], deps: Deps, redactor: Redactor): Promise
         return captureLogin(deps, flags, policy?.logins);
       }
       return capture(deps, sub, flags, redactor, arg);
+    case "vault":
+      return vault(deps, sub, positionals.slice(2), flags);
     case "db-credential":
       return dbCredential(deps, sub, arg, flags);
     case "completions": {
@@ -551,6 +561,7 @@ function notFixable(fix: PermissionFix, report: Record<string, unknown>): NotFix
   if (field(report, "trust") === "invalid") {
     out.push({ check: "trust", status: "invalid", command: "zks trust list, then choose \"Remember...\" in the next apply to sign trust.json again" });
   }
+  if (field(report, "vault") === "locked") out.push({ check: "vault", status: "locked", command: "zks vault unlock" });
   if (field(field(report, "audit"), "ok") === false) out.push({ check: "audit", status: "broken", command: "zks audit verify" });
   const tokens = field(report, "tokens");
   for (const account of TOKEN_ACCOUNTS) {
@@ -748,7 +759,7 @@ async function rotateCheck(
       }
       found = result.time;
     } catch (error) {
-      const reason = error instanceof SinkError ? error.message : "the provider check failed";
+      const reason = error instanceof SinkError || error instanceof VaultError ? error.message : "the provider check failed";
       checks.push({ ...base, status: "unknown", reason: redactor.scrub(reason).slice(0, 300) });
       continue;
     }
@@ -1568,7 +1579,11 @@ async function writeOperations(
     });
   }
 
-  const trustState = await loadTrust(trustIo(deps));
+  // Without the key of the vault nothing is remembered, and the human is asked.
+  const trustState = await loadTrust(trustIo(deps)).catch((error: unknown) => {
+    if (isLocked(error)) return { valid: false, destinations: [], locked: true };
+    throw error;
+  });
   // A timed trust that ran out counts as not trusted: its place is NEW again.
   const nowMs = deps.now().getTime();
   const active = trustState.destinations.filter((d) => isTrustActive(d, nowMs));
@@ -1592,7 +1607,7 @@ async function writeOperations(
       });
     }
   }
-  const trustReport = trustState.valid ? {} : { trust: "invalid" as const };
+  const trustReport = trustState.valid ? {} : { trust: "locked" in trustState ? "locked" : "invalid" };
 
   const agent = opts.agent;
   const extra = opts.extra;
@@ -1695,7 +1710,7 @@ async function writeOperations(
                 tools: deps.tools,
               }));
             } catch (error) {
-              const code = error instanceof SinkError ? error.code : "provider_error";
+              const code = error instanceof SinkError || error instanceof VaultError ? error.code : "provider_error";
               const message = redactor.scrub(error instanceof Error ? error.message : String(error)).slice(0, 300);
               const entry = record(op, "failed", { errorCode: code });
               results.push(toResult(op, entry, "failed", undefined, { code, message }));
@@ -2020,9 +2035,14 @@ async function audit(deps: Deps, sub: string | undefined, flags: Map<string, str
         return json(EXIT_OK, { ok: true, records: store.list({ limit, project: flags.get("--project") }) });
       }
       case "verify": {
-        const anchor = await readAuditAnchor(deps.keychain);
+        let unchecked: { anchorError?: string } = {};
+        const anchor = await readAuditAnchor(deps.keychain).catch((error: unknown) => {
+          if (!isLocked(error)) throw error;
+          unchecked = { anchorError: "the audit anchor could not be checked, so records missing from the end would not be noticed: it is protected and zks does not have the key of the vault; run `zks vault unlock`" };
+          return null;
+        });
         const result = store.verify(anchor ?? undefined);
-        return json(result.ok ? EXIT_OK : EXIT_FAILED, { ...result, anchored: anchor !== null });
+        return json(result.ok ? EXIT_OK : EXIT_FAILED, { ...result, anchored: anchor !== null, ...unchecked });
       }
       case "sync": {
         const mirror = await deps.mirror.sync(store);
