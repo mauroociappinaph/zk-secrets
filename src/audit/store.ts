@@ -128,8 +128,13 @@ export function openAuditStore(dbPath: string): AuditStore {
   const lastHash = db.prepare("SELECT hash FROM audit ORDER BY seq DESC LIMIT 1");
   const countRows = db.prepare("SELECT COUNT(*) AS n FROM audit");
   const lastCapture = db.prepare(
-    "SELECT environment, ts, provider_version FROM audit WHERE action = 'capture' AND result = 'applied' AND target = ? " +
+    "SELECT environment, ts, provider_version FROM audit WHERE action IN ('capture', 'protect', 'unprotect') AND result = 'applied' AND target = ? " +
       "AND source_kind IN ('capture-read', 'capture-generate') ORDER BY seq DESC LIMIT 1",
+  );
+  const keychainItems = db.prepare("SELECT DISTINCT target FROM audit WHERE provider = 'keychain' AND result = 'applied' AND action IN ('capture', 'protect', 'unprotect')");
+  const lastStored = db.prepare(
+    "SELECT action, provider_version FROM audit WHERE provider = 'keychain' AND result = 'applied' AND target = ? " +
+      "AND (action IN ('protect', 'unprotect') OR (action = 'capture' AND source_kind <> 'capture-from')) ORDER BY seq DESC LIMIT 1",
   );
   const writtenDestinations = db.prepare(
     "SELECT a.provider, a.target, a.environment, a.variable_name, a.ts, g.writes FROM audit a JOIN (" +
@@ -287,8 +292,14 @@ export function openAuditStore(dbPath: string): AuditStore {
       const row = lastCapture.get(target) as Row | undefined;
       return row === undefined
         ? null
-        : { origin: String(row.environment ?? ""), ts: String(row.ts ?? ""), itemModified: String(row.provider_version ?? "") };
+        : // A time alone is always stored as it is; with the proof of a protected item it may be compressed.
+          { origin: String(row.environment ?? ""), ts: String(row.ts ?? ""), itemModified: decompressText(String(row.provider_version ?? "")) };
     },
+    lastStored(target) {
+      const row = lastStored.get(compressText(target)) as Row | undefined;
+      return row === undefined ? null : { action: String(row.action), providerVersion: decompressText(String(row.provider_version ?? "")) };
+    },
+    keychainItems: () => (keychainItems.all() as Row[]).map((row) => decompressText(String(row.target))).sort(),
     writtenDestinations(project): WrittenDestination[] {
       return (writtenDestinations.all(project) as Row[]).map((row) => ({
         provider: String(row.provider ?? ""),

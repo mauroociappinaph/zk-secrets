@@ -2,12 +2,13 @@ import { userInfo } from "node:os";
 import { createInterface } from "node:readline";
 import { mcpRun, buildMcpDeps, type Deps, type McpIdentity } from "./deps.ts";
 import { callTool, MCP_TOOLS } from "./tools.ts";
+import type { VaultHandoff } from "../vault/handoff.ts";
 
 /** Minimal stdio MCP server: initialize, tools/list, tools/call. All other methods return method_not_found. */
 
 const MCP_VERSION = "2024-11-05";
 const SERVER_NAME = "zks";
-const SERVER_VERSION = "3.8.0";
+const SERVER_VERSION = "3.9.0";
 
 interface JsonRpcRequest {
   jsonrpc: "2.0";
@@ -85,8 +86,8 @@ export async function handleRequest(req: JsonRpcRequest, deps: Deps, initialized
 }
 
 /** Read newline-delimited JSON-RPC requests from stdin, write responses to stdout. */
-export async function mcpStdio(identity: McpIdentity): Promise<number> {
-  const deps = await buildMcpDeps(identity);
+export async function mcpStdio(identity: McpIdentity, handoff?: VaultHandoff): Promise<number> {
+  const deps = await buildMcpDeps(identity, undefined, handoff);
   const rl = createInterface({ input: process.stdin, output: process.stdout, terminal: false });
   let initialized = false;
 

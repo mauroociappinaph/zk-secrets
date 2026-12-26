@@ -31,16 +31,20 @@ export function createTrustFile(paths: ZksPaths): Pick<TrustStore, "readTrust" |
   };
 }
 
+export const lockTrustFile = (paths: ZksPaths): (() => void) => lockFile(paths, paths.trustLock, "trust.json");
+/** Held by every write of the Keychain while the vault is on, so a conversion never undoes one. */
+export const lockVaultFile = (paths: ZksPaths): (() => void) => lockFile(paths, paths.vaultLock, "protected items");
+
 /** An exclusive SQLite lock, waited for at most 5 s; the system drops it when the process ends, however it ends. */
-export function lockTrustFile(paths: ZksPaths): () => void {
+function lockFile(paths: ZksPaths, file: string, what: string): () => void {
   mkdirSync(paths.stateDir, { recursive: true, mode: 0o700 });
-  const lock = new DatabaseSync(paths.trustLock);
+  const lock = new DatabaseSync(file);
   try {
     lock.exec("PRAGMA busy_timeout=5000; BEGIN EXCLUSIVE");
   } catch (error) {
     lock.close();
-    if (!/locked|busy/i.test(String(error))) throw new Error(`cannot lock trust.json with ${paths.trustLock}; nothing was changed`, { cause: error });
-    throw new Error("another zks process is changing trust.json; nothing was changed, try again");
+    if (!/locked|busy/i.test(String(error))) throw new Error(`cannot lock ${what} with ${file}; nothing was changed`, { cause: error });
+    throw new Error(`another zks process is changing ${what}; nothing was changed, try again`);
   }
   return () => lock.close();
 }

@@ -3,9 +3,16 @@ import type { Exec } from "./exec.ts";
 
 export const ZKS_KEYCHAIN_SERVICE = "zks";
 
+export interface SetOptions {
+  /** Leave a new item readable by other programs although the vault is on (see src/vault/vault.ts). */
+  plain?: boolean;
+  /** The value is already encrypted by the vault. */
+  sealed?: boolean;
+}
+
 export interface Keychain {
   get(service: string, account: string): Promise<SecretBuffer | null>;
-  set(service: string, account: string, value: SecretBuffer): Promise<void>;
+  set(service: string, account: string, value: SecretBuffer, options?: SetOptions): Promise<void>;
   remove(service: string, account: string): Promise<boolean>;
   has(service: string, account: string): Promise<boolean>;
   /** Last modification time from the item's attributes (never its value); null when missing. */
@@ -13,6 +20,8 @@ export interface Keychain {
 }
 
 const KEYCHAIN_ITEM_NOT_FOUND = 44;
+/** With its newline: `security -i` cuts a longer line and runs the rest as other commands, after storing a cut value. */
+const MAX_COMMAND_LINE = 4096;
 
 /**
  * The password from `security find-generic-password -g` (stderr): `password: "text"` when every
@@ -53,12 +62,23 @@ export function createKeychain(exec: Exec): Keychain {
       if (parsed === null) throw new Error(`keychain read failed for ${service}/${account} (unparsable output)`);
       return SecretBuffer.adopt(parsed);
     },
-    async set(service, account, value) {
+    async set(service, account, value, options) {
+      if (options?.sealed) {
+        // Encrypted, so it may travel in argv, which has room for values that `security -i` would cut.
+        const res = await exec("/usr/bin/security", ["add-generic-password", "-U", "-s", service, "-a", account, "-w", value.reveal()]);
+        if (res.code !== 0 || res.stderr.length > 0) throw new Error(`keychain write failed for ${service}/${account}`);
+        return;
+      }
       // `security -i` reads commands from stdin; -X takes hex so no quoting of the value is needed.
-      const hex = Buffer.from(value.reveal(), "utf8").toString("hex");
+      const bytes = value.copyBytes();
       const command = Buffer.from(
-        `add-generic-password -U -s ${quoteForSecurityShell(service)} -a ${quoteForSecurityShell(account)} -X ${hex}\n`,
+        `add-generic-password -U -s ${quoteForSecurityShell(service)} -a ${quoteForSecurityShell(account)} -X ${bytes.toString("hex")}\n`,
       );
+      bytes.fill(0);
+      if (command.length > MAX_COMMAND_LINE) {
+        command.fill(0);
+        throw new Error(`keychain write failed for ${service}/${account}: the value is too long`);
+      }
       const res = await exec("/usr/bin/security", ["-i"], { input: command });
       command.fill(0);
       if (res.code !== 0 || res.stderr.length > 0) {

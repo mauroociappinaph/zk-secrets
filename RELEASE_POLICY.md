@@ -109,13 +109,16 @@ Fewer dialogs for logins: remember one exact login for 15 minutes or 1 hour, and
 ### 3.8.0 — released 2026-12-25
 `zks capture login` types the 6-digit verification code of a login with the same approval as its password, without showing it (odd/tasks/zks-3.8-login-code.md).
 
+### 3.9.0 — released 2026-12-26
+`zks vault`: Keychain items hold encrypted text that only zks can open, and macOS gives the key only to the zks launcher (odd/tasks/zks-3.9-vault.md). Asked by the owner ahead of the queue, which moved one number. Not done: an independent attack test of the launcher; until then, protect the items of zks first and the others after some days of use. Cost while open: a flaw there would give the vault key to a program of the same user, the situation of every item before 3.9.0.
+
 ### Dropped
 - Atlassian login in two steps (owner, 2026-12-26): the Atlassian MCP covers the tickets. The code stays on the local branch `feat/login-two-steps`.
 
 ### Queue (approved by the owner on 2026-12-22, in this order, each one its own cut)
-- **3.9.0** `zks deploy status`, `zks deploy rollback`, and the API/web compatibility check before a deploy: the live API must be the commit being deployed, or an ancestor with no change in the declared API paths.
-- **3.10.0** Compare the variables that should exist with the ones each destination has (names and dates, never values), and check that a provider credential works before using it.
-- **3.11.0** Named commands in the policy (`zks run <name>`). A name never widens an approval: the 3.5.0 fingerprint rules apply.
+- **3.10.0** `zks deploy status`, `zks deploy rollback`, and the API/web compatibility check before a deploy: the live API must be the commit being deployed, or an ancestor with no change in the declared API paths.
+- **3.11.0** Compare the variables that should exist with the ones each destination has (names and dates, never values), and check that a provider credential works before using it.
+- **3.12.0** Named commands in the policy (`zks run <name>`). A name never widens an approval: the 3.5.0 fingerprint rules apply.
 - One browser session per account, so tasks for different users of one site can run at the same time (today they replace each other's session in one profile). No version yet: the owner approved only the two parts of 3.7.0. Cost while open: such tasks must run one after the other.
 
 ### Next
