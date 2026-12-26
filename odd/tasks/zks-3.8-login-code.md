@@ -14,8 +14,9 @@ S8 Output adds `codeFrom: "SERVICE/ACCOUNT"` when configured; the audit record p
 S9 Without the new options: script behavior, output, dialog and audit stay as they are.
 
 ## Tasks
-- [ ] T1 S1-S9: src, tests, help, README, skill/SKILL.md, CHANGELOG `## [Unreleased]`. Risk: item 2.
-- [ ] T2 release 3.8.0, sync, install, HisMia logins file.
+- [x] T1 S1-S9: src, tests, help, README, skill/SKILL.md, CHANGELOG `## [Unreleased]`. Risk: item 2.
+- [x] T2 release 3.8.0, sync, install, HisMia logins file.
 
 ## Log
 L1 user: "Si entonces hacelo asi y segui con el TOPT y borra todas las copias de trabajo wt- que estan obsoletas"
+L2 Evidence for T1: commit 43f19c3 and the fix after it; a real ego-browser run against a local page (right code: logged in; wrong code: pending 2fa, field empty); independent verification S1-S9 met; native review approved, its findings fixed in the same release. Not verified: the real dialog, the real Keychain item and hismia.com.
